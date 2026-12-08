@@ -1,0 +1,424 @@
+"""Design Review Audits & Physical Pin-Side Intelligence.
+
+Combines high-signal ideas from:
+- Konnect-EDA (`audit_decoupling`, `audit_pullups_and_buses`, `audit_power_rails`, `audit_bom_health`)
+- Backplane / KiStack (`inspect_pin_sides` — exact package side, pad coordinates, pitch, escape direction)
+- Copperhead / Fang (3-valued `PASS / FAIL / UNDECIDED` engineering verdicts)
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import statistics
+from typing import Any
+
+from kipy.board_types import Track
+from kipy.util.units import to_mm
+
+from tools.ipc_client import connect, fp_by_ref
+from tools.schematic import _extract_schematic_data, _find_project_schematics
+
+_POWER_NET_RE = re.compile(
+    r"(^|/|\+|\-)(3v3|3\.3v|5v|12v|24v|1v8|2v5|vcc|vdd|vbat|vbus|vin|vsys|avdd|dvdd|vref|pvdd|vcore)",
+    re.IGNORECASE,
+)
+_GND_NET_RE = re.compile(r"(^|/)(gnd|agnd|dgnd|pgnd|vss|gnd_)", re.IGNORECASE)
+
+
+def _is_power_net(name: str) -> bool:
+    if not name or _GND_NET_RE.search(name):
+        return False
+    return bool(_POWER_NET_RE.search(name)) or name.startswith("+")
+
+
+def _is_gnd_net(name: str) -> bool:
+    return bool(name and _GND_NET_RE.search(name))
+
+
+def _load_schematic_maps() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
+    """Return (symbols_by_ref, pin_names_by_ref[ref][pin_num] = pin_name)."""
+    _, sheets = _find_project_schematics()
+    syms: dict[str, dict[str, Any]] = {}
+    pin_names: dict[str, dict[str, str]] = {}
+    for sh in sheets:
+        data = _extract_schematic_data(sh)
+        lib_pins = data.get("lib_pins") or {}
+        for s in data.get("symbols") or []:
+            ref = s["reference"]
+            syms[ref] = s
+            p_map: dict[str, str] = {}
+            for p in lib_pins.get(s.get("lib_id", ""), []):
+                p_map[str(p["number"])] = str(p["name"])
+            pin_names[ref] = p_map
+    return syms, pin_names
+
+
+def audit_decoupling(max_distance_mm: float = 8.0) -> str:
+    """Audit IC power pins vs. decoupling capacitors on BOTH schematic connectivity and live PCB placement distance.
+
+    Args:
+        max_distance_mm: Maximum acceptable Euclidean distance (mm) from an IC power pin to its nearest cap (default 8.0).
+    """
+    _, board = connect()
+    syms, pin_names = _load_schematic_maps()
+
+    caps_by_rail: dict[str, list[dict[str, Any]]] = {}
+    ics: list[Any] = []
+    for fp in board.get_footprints():
+        ref = fp.reference_field.text.value if fp.reference_field else ""
+        if not ref or not fp.definition:
+            continue
+        if ref.startswith("C") and ref[1:2].isdigit():
+            nets = [p.net.name for p in fp.definition.pads if p.net and p.net.name]
+            pwr_nets = [n for n in nets if _is_power_net(n)]
+            gnd_nets = [n for n in nets if _is_gnd_net(n)]
+            if pwr_nets and gnd_nets:
+                for p in fp.definition.pads:
+                    pn = p.net.name if p.net and p.net.name else ""
+                    if pn in pwr_nets:
+                        caps_by_rail.setdefault(pn, []).append(
+                            {
+                                "ref": ref,
+                                "value": fp.value_field.text.value if fp.value_field else "",
+                                "x": to_mm(p.position.x),
+                                "y": to_mm(p.position.y),
+                            }
+                        )
+        elif ref.startswith("U") and ref[1:2].isdigit():
+            ics.append(fp)
+
+    findings: list[dict[str, Any]] = []
+    passes = 0
+    fails = 0
+    undecided = 0
+
+    for fp in sorted(ics, key=lambda f: f.reference_field.text.value):
+        ref = fp.reference_field.text.value
+        val = fp.value_field.text.value if fp.value_field else ""
+        p_map = pin_names.get(ref, {})
+        for p in fp.definition.pads:
+            net = p.net.name if p.net and p.net.name else ""
+            if not _is_power_net(net):
+                continue
+            px, py = to_mm(p.position.x), to_mm(p.position.y)
+            cands = caps_by_rail.get(net) or []
+            if not cands:
+                fails += 1
+                findings.append(
+                    {
+                        "verdict": "FAIL",
+                        "ic": ref,
+                        "value": val,
+                        "pin": p.number,
+                        "pin_name": p_map.get(str(p.number), ""),
+                        "rail": net,
+                        "nearest_cap": None,
+                        "distance_mm": None,
+                        "issue": f"No decoupling capacitor found connecting {net} to GND!",
+                    }
+                )
+                continue
+            best = min(cands, key=lambda c: math.hypot(c["x"] - px, c["y"] - py))
+            dist = round(math.hypot(best["x"] - px, best["y"] - py), 2)
+            ok = dist <= max_distance_mm
+            if ok:
+                passes += 1
+            else:
+                fails += 1
+                findings.append(
+                    {
+                        "verdict": "FAIL",
+                        "ic": ref,
+                        "value": val,
+                        "pin": p.number,
+                        "pin_name": p_map.get(str(p.number), ""),
+                        "rail": net,
+                        "nearest_cap": f"{best['ref']} ({best['value']})",
+                        "distance_mm": dist,
+                        "issue": f"Nearest cap {best['ref']} is {dist} mm away (> {max_distance_mm} mm limit).",
+                    }
+                )
+
+    verdict = "FAIL" if fails else ("UNDECIDED" if (passes == 0 and undecided == 0) else "PASS")
+    return json.dumps(
+        {
+            "verdict": verdict,
+            "max_distance_mm": max_distance_mm,
+            "ics_checked": len(ics),
+            "power_pins_passing": passes,
+            "power_pins_failing": fails,
+            "issues": findings[:30],
+        },
+        indent=2,
+    )
+
+
+def audit_pullups_and_buses() -> str:
+    """Audit I2C (SDA/SCL), RESET/NRST/EN, and open-drain IRQ/INT lines for proper pull-up resistors."""
+    _, board = connect()
+    net_pads: dict[str, list[tuple[str, str, str]]] = {}
+    resistor_nets: dict[str, list[str]] = {}
+
+    for fp in board.get_footprints():
+        ref = fp.reference_field.text.value if fp.reference_field else ""
+        val = fp.value_field.text.value if fp.value_field else ""
+        if not ref or not fp.definition:
+            continue
+        r_nets = []
+        for p in fp.definition.pads:
+            n = p.net.name if p.net and p.net.name else ""
+            if n:
+                net_pads.setdefault(n, []).append((ref, str(p.number), val))
+                r_nets.append(n)
+        if ref.startswith("R") and ref[1:2].isdigit():
+            resistor_nets[ref] = r_nets
+
+    target_re = re.compile(r"(sda|scl|i2c|nrst|reset|rst|en$|irq|int$|alert|fault|pgood)", re.IGNORECASE)
+    results: list[dict[str, Any]] = []
+    fails = 0
+    passes = 0
+
+    for net, pads in sorted(net_pads.items()):
+        if not target_re.search(net) or _is_power_net(net) or _is_gnd_net(net):
+            continue
+        pullups = []
+        pulldowns = []
+        for ref, _, val in pads:
+            if ref in resistor_nets:
+                other = [n for n in resistor_nets[ref] if n != net]
+                if any(_is_power_net(n) for n in other):
+                    pullups.append(f"{ref} ({val}) -> {[n for n in other if _is_power_net(n)][0]}")
+                elif any(_is_gnd_net(n) for n in other):
+                    pulldowns.append(f"{ref} ({val}) -> GND")
+        is_i2c = bool(re.search(r"(sda|scl|i2c)", net, re.IGNORECASE))
+        if pullups:
+            passes += 1
+            verdict = "PASS"
+            note = f"Pull-up present: {', '.join(pullups)}"
+        elif is_i2c:
+            fails += 1
+            verdict = "FAIL"
+            note = "I2C open-drain line has NO pull-up resistor to a power rail!"
+        else:
+            verdict = "UNDECIDED"
+            note = (
+                f"Only pull-down ({', '.join(pulldowns)}) — verify active-high vs active-low intent."
+                if pulldowns
+                else "No external pull-up/pull-down resistor found (confirm if internal MCU pull is relied on)."
+            )
+        results.append(
+            {
+                "net": net,
+                "verdict": verdict,
+                "connected_parts": sorted({r for r, _, _ in pads}),
+                "pullups": pullups,
+                "pulldowns": pulldowns,
+                "note": note,
+            }
+        )
+
+    overall = "FAIL" if fails else ("PASS" if passes else "UNDECIDED")
+    return json.dumps(
+        {"verdict": overall, "buses_checked": len(results), "failing": fails, "details": results},
+        indent=2,
+    )
+
+
+def audit_power_rails() -> str:
+    """Audit power and ground rails: trace widths, via stitching, bulk capacitance, and isolated GND domains."""
+    _, board = connect()
+    tracks_by_net: dict[str, list[float]] = {}
+    vias_by_net: dict[str, int] = {}
+    for tr in board.get_tracks():
+        if isinstance(tr, Track) and tr.net and tr.net.name:
+            tracks_by_net.setdefault(tr.net.name, []).append(to_mm(tr.width))
+    for v in board.get_vias():
+        if v.net and v.net.name:
+            vias_by_net[v.net.name] = vias_by_net.get(v.net.name, 0) + 1
+    zone_nets = {z.net.name for z in board.get_zones() if z.net and z.net.name}
+
+    caps_by_rail: dict[str, list[str]] = {}
+    pads_by_net: dict[str, int] = {}
+    for fp in board.get_footprints():
+        ref = fp.reference_field.text.value if fp.reference_field else ""
+        val = fp.value_field.text.value if fp.value_field else ""
+        if not ref or not fp.definition:
+            continue
+        p_nets = [p.net.name for p in fp.definition.pads if p.net and p.net.name]
+        for n in p_nets:
+            pads_by_net[n] = pads_by_net.get(n, 0) + 1
+        if ref.startswith("C") and ref[1:2].isdigit():
+            for n in set(p_nets):
+                if _is_power_net(n):
+                    caps_by_rail.setdefault(n, []).append(f"{ref}:{val}")
+
+    rails: list[dict[str, Any]] = []
+    warnings = 0
+    for net in sorted(pads_by_net.keys()):
+        if not (_is_power_net(net) or _is_gnd_net(net)):
+            continue
+        widths = tracks_by_net.get(net) or []
+        min_w = round(min(widths), 3) if widths else None
+        med_w = round(statistics.median(widths), 3) if widths else None
+        has_zone = net in zone_nets
+        flags = []
+        if _is_power_net(net) and min_w is not None and min_w < 0.3 and not has_zone:
+            flags.append(f"Narrow power trace ({min_w} mm < 0.30 mm recommended for power rails)")
+            warnings += 1
+        if _is_power_net(net) and not caps_by_rail.get(net) and pads_by_net[net] >= 3:
+            flags.append("No capacitors attached to this power rail")
+            warnings += 1
+        rails.append(
+            {
+                "net": net,
+                "kind": "GND" if _is_gnd_net(net) else "POWER",
+                "pad_count": pads_by_net[net],
+                "has_copper_pour": has_zone,
+                "track_segments": len(widths),
+                "min_width_mm": min_w,
+                "median_width_mm": med_w,
+                "via_count": vias_by_net.get(net, 0),
+                "capacitors": caps_by_rail.get(net, [])[:10],
+                "flags": flags,
+            }
+        )
+
+    gnd_domains = [r["net"] for r in rails if r["kind"] == "GND"]
+    return json.dumps(
+        {
+            "verdict": "FAIL" if warnings > 0 else "PASS",
+            "rail_count": len(rails),
+            "ground_domains": gnd_domains,
+            "warning_count": warnings,
+            "rails": rails,
+        },
+        indent=2,
+    )
+
+
+def audit_bom_health() -> str:
+    """Audit BOM completeness across Schematic & live PCB: missing MPN/LCSC/values/footprints, unannotated refs, DNP sync."""
+    _, board = connect()
+    syms, _ = _load_schematic_maps()
+    pcb_fps = fp_by_ref(board)
+
+    issues: list[dict[str, Any]] = []
+    missing_lcsc_or_mpn = 0
+    missing_fp = 0
+    unannotated = 0
+    val_mismatches = 0
+
+    for ref, s in sorted(syms.items()):
+        if "?" in ref:
+            unannotated += 1
+            issues.append({"ref": ref, "issue": "Unannotated symbol reference ('?')"})
+        if not s.get("footprint"):
+            missing_fp += 1
+            issues.append({"ref": ref, "issue": "Missing footprint assignment in schematic"})
+        props = {k.lower(): v for k, v in (s.get("properties") or {}).items()}
+        has_part_id = any(
+            props.get(k) for k in ("lcsc", "lcsc part", "lcsc#", "mpn", "manufacturer_part_number", "part number", "digikey")
+        )
+        if not has_part_id:
+            missing_lcsc_or_mpn += 1
+        if ref in pcb_fps:
+            pcb_val = pcb_fps[ref].value_field.text.value if pcb_fps[ref].value_field else ""
+            if pcb_val and s.get("value") and pcb_val != s["value"]:
+                val_mismatches += 1
+                issues.append({"ref": ref, "issue": f"Value mismatch: SCH='{s['value']}' vs PCB='{pcb_val}'"})
+
+    verdict = "FAIL" if (unannotated or missing_fp or val_mismatches) else (
+        "UNDECIDED" if missing_lcsc_or_mpn else "PASS"
+    )
+    return json.dumps(
+        {
+            "verdict": verdict,
+            "schematic_symbol_count": len(syms),
+            "pcb_footprint_count": len(pcb_fps),
+            "unannotated_count": unannotated,
+            "missing_footprint_count": missing_fp,
+            "value_mismatch_count": val_mismatches,
+            "missing_mpn_or_lcsc_count": missing_lcsc_or_mpn,
+            "issues": issues[:30],
+        },
+        indent=2,
+    )
+
+
+def inspect_pin_sides(reference: str) -> str:
+    """Report physical package side (North/South/East/West/Center), exact pad (x, y) mm, schematic pin name,
+    connected net, and outward escape direction for every pin of an IC or connector.
+    """
+    _, board = connect()
+    by_ref = fp_by_ref(board)
+    fp = by_ref.get(reference)
+    if fp is None or not fp.definition:
+        return json.dumps({"status": "error", "error": f"Footprint '{reference}' not found on live PCB."})
+
+    _, pin_names = _load_schematic_maps()
+    p_map = pin_names.get(reference, {})
+    cx, cy = to_mm(fp.position.x), to_mm(fp.position.y)
+
+    xs = [to_mm(p.position.x) for p in fp.definition.pads]
+    ys = [to_mm(p.position.y) for p in fp.definition.pads]
+    if not xs:
+        return json.dumps({"status": "error", "error": f"Footprint '{reference}' has no pads."})
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    mid_x = (min_x + max_x) / 2.0
+    mid_y = (min_y + max_y) / 2.0
+    span_x = max(0.01, max_x - min_x)
+    span_y = max(0.01, max_y - min_y)
+
+    by_side: dict[str, list[dict[str, Any]]] = {"North": [], "South": [], "West": [], "East": [], "Center": []}
+    for p in fp.definition.pads:
+        px, py = to_mm(p.position.x), to_mm(p.position.y)
+        nx = (px - mid_x) / (span_x / 2.0)
+        ny = (py - mid_y) / (span_y / 2.0)
+        if abs(nx) < 0.35 and abs(ny) < 0.35:
+            side = "Center"
+        elif abs(nx) >= abs(ny):
+            side = "East" if nx > 0 else "West"
+        else:
+            side = "South" if ny > 0 else "North"
+        by_side[side].append(
+            {
+                "pin": str(p.number),
+                "sch_name": p_map.get(str(p.number), ""),
+                "net": p.net.name if p.net and p.net.name else "",
+                "x_mm": round(px, 3),
+                "y_mm": round(py, 3),
+            }
+        )
+
+    for s in ("North", "South"):
+        by_side[s].sort(key=lambda d: d["x_mm"])
+    for s in ("West", "East"):
+        by_side[s].sort(key=lambda d: d["y_mm"])
+
+    return json.dumps(
+        {
+            "reference": reference,
+            "value": fp.value_field.text.value if fp.value_field else "",
+            "center_mm": [round(cx, 3), round(cy, 3)],
+            "pad_bbox_mm": {
+                "x_min": round(min_x, 3),
+                "x_max": round(max_x, 3),
+                "y_min": round(min_y, 3),
+                "y_max": round(max_y, 3),
+            },
+            "sides": {k: v for k, v in by_side.items() if v},
+        },
+        indent=2,
+    )
+
+
+DESIGN_REVIEW_TOOLS = [
+    audit_decoupling,
+    audit_pullups_and_buses,
+    audit_power_rails,
+    audit_bom_health,
+    inspect_pin_sides,
+]

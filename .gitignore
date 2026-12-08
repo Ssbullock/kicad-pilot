@@ -1,0 +1,23 @@
+# Python / venv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Runtime state & caches
+.env
+.env.*
+.conversations.json
+.change_journal.jsonl
+.mcp_runtime_config.json
+.attachments/
+.renders/
+vendor/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

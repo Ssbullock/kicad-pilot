@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+WITH_ROUTER=0
+SKIP_PLUGIN=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --with-router) WITH_ROUTER=1 ;;
+    --mcp-only|--skip-plugin) SKIP_PLUGIN=1 ;;
+    -h|--help)
+      echo "Usage: ./install.sh [--with-router] [--mcp-only]"
+      echo "  --with-router   Also clone and build drandyhaas/KiCadRoutingTools (Rust A* autorouter)"
+      echo "  --mcp-only      Install the MCP server venv only (skip KiCad docked AI Chat plugin)"
+      exit 0
+      ;;
+  esac
+done
+
+echo "==> Installing KiCad Pilot from: $REPO_DIR"
+
+# 1. Create Python virtual environment and install dependencies
+if [ ! -d "$REPO_DIR/.venv" ]; then
+  echo "==> Creating Python virtualenv (.venv)..."
+  "$PYTHON_BIN" -m venv "$REPO_DIR/.venv"
+fi
+VENV_PY="$REPO_DIR/.venv/bin/python"
+"$VENV_PY" -m pip install --upgrade pip >/dev/null
+echo "==> Installing Python dependencies..."
+"$VENV_PY" -m pip install -r "$REPO_DIR/requirements.txt"
+
+# 2. Verify MCP server loads cleanly
+echo "==> Verifying MCP server..."
+"$VENV_PY" -c "import sys; sys.path.insert(0, '$REPO_DIR'); import mcp_server; from tools import ALL_TOOLS; print(f'    Loaded kicad-pilot MCP server ({len(ALL_TOOLS)} tools)')"
+
+# 3. Write ~/.kicad-pilot/config.json so the KiCad docked AI Chat plugin finds this install automatically
+mkdir -p "$HOME/.kicad-pilot"
+"$VENV_PY" -c "
+import json, pathlib
+cfg = {'install_dir': '$REPO_DIR', 'python': '$VENV_PY'}
+pathlib.Path.home().joinpath('.kicad-pilot', 'config.json').write_text(json.dumps(cfg, indent=2))
+"
+echo "==> Wrote $HOME/.kicad-pilot/config.json"
+
+# 4. Install native docked AI Chat plugin into KiCad 10.0 / 9.0 scripting/plugins
+if [ "$SKIP_PLUGIN" -eq 0 ]; then
+  PLUGIN_SRC="$REPO_DIR/plugin/kicad_ai_chat_plugin.py"
+  INSTALLED_ANY=0
+  if [ "$(uname -s)" = "Darwin" ]; then
+    KICAD_CANDIDATES=(
+      "$HOME/Documents/KiCad/10.0/scripting/plugins"
+      "$HOME/Documents/KiCad/9.0/scripting/plugins"
+    )
+  else
+    KICAD_CANDIDATES=(
+      "$HOME/.local/share/kicad/10.0/scripting/plugins"
+      "$HOME/.local/share/kicad/9.0/scripting/plugins"
+    )
+  fi
+
+  for dir in "${KICAD_CANDIDATES[@]}"; do
+    parent_dir="$(dirname "$(dirname "$dir")")"
+    if [ -d "$parent_dir" ]; then
+      mkdir -p "$dir"
+      cp "$PLUGIN_SRC" "$dir/kicad_ai_chat_plugin.py"
+      echo "==> Installed docked 'AI Chat' plugin -> $dir/kicad_ai_chat_plugin.py"
+      INSTALLED_ANY=1
+    fi
+  done
+
+  if [ "$INSTALLED_ANY" -eq 0 ]; then
+    echo "NOTE: Could not find an existing KiCad 9.0/10.0 user folder."
+    echo "      Copy $PLUGIN_SRC manually into your KiCad scripting/plugins/ folder."
+  fi
+fi
+
+# 5. Optional: Install KiCadRoutingTools for Rust A* & Dubins diff-pair autorouting
+if [ "$WITH_ROUTER" -eq 1 ]; then
+  KRT_DIR="$REPO_DIR/vendor/KiCadRoutingTools"
+  mkdir -p "$REPO_DIR/vendor"
+  if [ ! -d "$KRT_DIR" ]; then
+    echo "==> Cloning drandyhaas/KiCadRoutingTools..."
+    git clone --depth 1 https://github.com/drandyhaas/KiCadRoutingTools.git "$KRT_DIR"
+  fi
+  if [ -f "$KRT_DIR/requirements.txt" ]; then
+    "$VENV_PY" -m pip install -r "$KRT_DIR/requirements.txt" || true
+  fi
+  if command -v cargo >/dev/null 2>&1 && [ -d "$KRT_DIR/rust_router" ]; then
+    echo "==> Building KiCadRoutingTools Rust extension..."
+    (cd "$KRT_DIR/rust_router" && "$VENV_PY" -m pip install maturin >/dev/null && maturin develop --release) || \
+      echo "WARN: Rust build failed — pure Python router fallback will still work."
+  else
+    echo "NOTE: Rust (cargo) not found; skipping native rust_router build."
+  fi
+fi
+
+cat <<EOF
+
+====================================================================
+  KiCad Pilot is ready!
+====================================================================
+
+1. In KiCad 9/10, enable the IPC API:
+   Preferences -> Plugins -> [x] Enable KiCad API
+
+2. To open the docked 'AI Chat' panel inside KiCad:
+   PCB Editor -> Tools -> External Plugins -> AI Chat
+   (It automatically docks in Schematic Editor too!)
+
+3. Plug the 'kicad-pilot' MCP server into your AI agent:
+
+   --- Claude Code CLI ---
+   claude mcp add kicad-pilot -- "$VENV_PY" "$REPO_DIR/mcp_server.py"
+
+   --- Cursor / Antigravity / MCP JSON ---
+   {
+     "mcpServers": {
+       "kicad-pilot": {
+         "command": "$VENV_PY",
+         "args": ["$REPO_DIR/mcp_server.py"]
+       }
+     }
+   }
+
+   --- OpenAI Codex (~/.codex/config.toml) ---
+   [mcp_servers.kicad-pilot]
+   command = "$VENV_PY"
+   args = ["$REPO_DIR/mcp_server.py"]
+
+EOF

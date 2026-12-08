@@ -1,0 +1,4 @@
+# Add to ~/.codex/config.toml
+[mcp_servers.kicad-pilot]
+command = "/ABSOLUTE/PATH/TO/kicad-pilot/.venv/bin/python"
+args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]

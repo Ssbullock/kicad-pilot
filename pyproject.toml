@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kicad-pilot"
+version = "0.1.0"
+description = "87-tool KiCad 9/10 MCP engineering harness + native docked AI Chat plugin for PCB & Schematic editors"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "kicad-python>=0.5.0",
+    "mcp>=1.2.0",
+    "starlette>=0.40.0",
+    "uvicorn>=0.30.0",
+    "sse-starlette>=2.0.0",
+    "python-multipart>=0.0.9",
+    "pydantic>=2.7.0",
+    "pillow>=10.0.0",
+    "pypdf>=4.0.0",
+    "requests>=2.31.0",
+    "numpy>=1.26.0",
+    "shapely>=2.0.0",
+    "scipy>=1.13.0",
+]
+
+[project.scripts]
+kicad-pilot-mcp = "mcp_server:main"

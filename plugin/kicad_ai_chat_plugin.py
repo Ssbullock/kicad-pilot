@@ -1,0 +1,847 @@
+"""Native Docked AI Chat Panel for BOTH KiCad 9/10 PCB Editor AND Schematic Editor.
+
+- Embeds a native WebView (`wx.html2.WebView`) inside KiCad's `wxAuiManager`
+- Auto-docks into the Schematic Editor (`Eeschema`) too when opened in the same KiCad session,
+  sharing the exact same live conversation & cross-probing between Schematic and PCB!
+- Crash-safe timer & window teardown (uses ownerless `wx.Timer` subclasses + `EVT_WINDOW_DESTROY`
+  + `EVT_CLOSE` guards so closing / discarding changes in KiCad NEVER dereferences freed C++ frames)
+- Detects PCB Editor close with Discard Changes vs Save (comparing `.kicad_pcb` disk mtime) and
+  notifies the AI Chat backend so discarded changes are automatically marked rejected in chat.
+"""
+
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+import pcbnew
+import wx
+import wx.aui
+import wx.html2
+
+SERVER_URL = os.environ.get("KICAD_PILOT_URL", "http://127.0.0.1:8765")
+PCB_PANE_NAME = "KiCadAIChatPane"
+SCH_PANE_NAME = "KiCadAIChatSchPane"
+
+
+def _resolve_install_dir() -> str:
+    """Locate the KiCad Pilot installation directory across macOS, Linux, and Windows."""
+    env_dir = os.environ.get("KICAD_PILOT_DIR", "").strip()
+    if env_dir and os.path.isfile(os.path.join(os.path.expanduser(env_dir), "server.py")):
+        return os.path.expanduser(env_dir)
+
+    cfg_path = os.path.join(os.path.expanduser("~"), ".kicad-pilot", "config.json")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            idir = os.path.expanduser(str(cfg.get("install_dir") or ""))
+            if idir and os.path.isfile(os.path.join(idir, "server.py")):
+                return idir
+        except Exception:
+            pass
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (
+        os.path.dirname(here),
+        os.path.join(os.path.expanduser("~"), "kicad-pilot"),
+        os.path.join(os.path.expanduser("~"), ".kicad-pilot"),
+    ):
+        if os.path.isfile(os.path.join(cand, "server.py")):
+            return cand
+    return os.path.dirname(here)
+
+
+def _resolve_venv_python(install_dir: str) -> str:
+    cfg_path = os.path.join(os.path.expanduser("~"), ".kicad-pilot", "config.json")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                py = os.path.expanduser(str(json.load(fh).get("python") or ""))
+            if py and os.path.isfile(py):
+                return py
+        except Exception:
+            pass
+    if sys.platform.startswith("win"):
+        cand = os.path.join(install_dir, ".venv", "Scripts", "python.exe")
+    else:
+        cand = os.path.join(install_dir, ".venv", "bin", "python")
+    return cand if os.path.isfile(cand) else sys.executable
+
+
+INSTALL_DIR = _resolve_install_dir()
+VENV_PYTHON = _resolve_venv_python(INSTALL_DIR)
+SERVER_SCRIPT = os.path.join(INSTALL_DIR, "server.py")
+
+_server_proc = None
+_sch_watcher_timer = None
+_active_timers = set()
+_app_exiting = False
+
+
+def _is_wx_alive(win) -> bool:
+    """Return True iff a wxPython wrapper still points to a live, non-deleting C++ window."""
+    if win is None:
+        return False
+    try:
+        if not bool(win):
+            return False
+        if hasattr(win, "IsBeingDeleted") and win.IsBeingDeleted():
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _stat_mtime_ns(path: str | None) -> int:
+    if not path:
+        return 0
+    try:
+        return int(os.stat(path).st_mtime_ns)
+    except Exception:
+        return 0
+
+
+def _post_json(endpoint: str, payload: dict, timeout: float = 0.45, blocking: bool = False) -> None:
+    def _send():
+        try:
+            body = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                f"{SERVER_URL}{endpoint}",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read()
+        except Exception:
+            pass
+
+    if blocking:
+        _send()
+    else:
+        threading.Thread(target=_send, daemon=True).start()
+
+
+class _SafeCallbackTimer(wx.Timer):
+    """Ownerless wx.Timer subclass that NEVER sends events to a C++ wxEvtHandler pointer.
+
+    In wxWidgets/wxPython, `wx.Timer(frame)` stores a raw C++ `m_owner` pointer. If `frame`
+    (e.g. `PcbFrame` or a child `wx.Panel`) is destroyed on close/discard before Python stops
+    the timer, macOS CoreFoundation fires `sipwxTimer::Notify -> wxEvtHandler::SafelyProcessEvent`
+    on freed memory (SIGSEGV). Subclassing `wx.Timer` with no owner (`m_owner == nullptr`) and
+    explicitly stopping on destroy eliminates that use-after-free completely.
+    """
+
+    def __init__(self, callback) -> None:
+        super().__init__()
+        self._callback = callback
+        self._stopped = False
+        _active_timers.add(self)
+
+    def stop_safely(self) -> None:
+        self._stopped = True
+        self._callback = None
+        _active_timers.discard(self)
+        try:
+            if self.IsRunning():
+                self.Stop()
+        except Exception:
+            pass
+
+    def Notify(self) -> None:
+        if self._stopped or _app_exiting:
+            self.stop_safely()
+            return
+        try:
+            app = wx.GetApp()
+            if app is None or not app.IsMainLoopRunning():
+                self.stop_safely()
+                return
+        except Exception:
+            self.stop_safely()
+            return
+        cb = self._callback
+        if cb is None:
+            self.stop_safely()
+            return
+        try:
+            cb()
+        except Exception:
+            pass
+
+
+def _stop_all_timers() -> None:
+    global _app_exiting, _sch_watcher_timer
+    _app_exiting = True
+    for t in list(_active_timers):
+        try:
+            t.stop_safely()
+        except Exception:
+            pass
+    _active_timers.clear()
+    _sch_watcher_timer = None
+
+
+atexit.register(_stop_all_timers)
+
+
+def _is_server_up() -> bool:
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/health", timeout=0.8) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _ensure_server_running() -> bool:
+    global _server_proc, INSTALL_DIR, VENV_PYTHON, SERVER_SCRIPT
+    if _is_server_up():
+        return True
+    INSTALL_DIR = _resolve_install_dir()
+    VENV_PYTHON = _resolve_venv_python(INSTALL_DIR)
+    SERVER_SCRIPT = os.path.join(INSTALL_DIR, "server.py")
+    if not os.path.isfile(SERVER_SCRIPT):
+        return False
+    kwargs = {}
+    if sys.platform.startswith("win"):
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    _server_proc = subprocess.Popen(
+        [VENV_PYTHON, SERVER_SCRIPT],
+        cwd=INSTALL_DIR,
+        env=os.environ.copy(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **kwargs,
+    )
+    for _ in range(40):
+        time.sleep(0.25)
+        if _is_server_up():
+            return True
+    return False
+
+
+def _is_dark_mode(win: wx.Window | None) -> bool:
+    try:
+        if wx.SystemSettings.GetAppearance().IsDark():
+            return True
+    except Exception:
+        pass
+    try:
+        if _is_wx_alive(win):
+            bg = win.GetBackgroundColour()
+            return (0.299 * bg.Red() + 0.587 * bg.Green() + 0.114 * bg.Blue()) < 128
+    except Exception:
+        pass
+    return True
+
+
+def _find_frame_by_kind(kind: str):
+    try:
+        if kind == "pcb":
+            frame = wx.FindWindowByName("PcbFrame")
+            if _is_wx_alive(frame):
+                return frame
+            for win in wx.GetTopLevelWindows():
+                if _is_wx_alive(win) and "PCB Editor" in (win.GetTitle() or ""):
+                    return win
+            return None
+        # Schematic Editor frame in KiCad 9/10
+        for name in ("SchematicFrame", "SchEditFrame"):
+            frame = wx.FindWindowByName(name)
+            if _is_wx_alive(frame):
+                return frame
+        for win in wx.GetTopLevelWindows():
+            if _is_wx_alive(win) and "Schematic Editor" in (win.GetTitle() or ""):
+                return win
+    except Exception:
+        pass
+    return None
+
+
+def _safe_get_board():
+    """Return pcbnew.GetBoard() ONLY when PcbFrame is live and not being deleted."""
+    pcb_frame = _find_frame_by_kind("pcb")
+    if not _is_wx_alive(pcb_frame):
+        return None
+    try:
+        return pcbnew.GetBoard()
+    except Exception:
+        return None
+
+
+def _get_live_board_path() -> str | None:
+    board = _safe_get_board()
+    if board is None:
+        return None
+    try:
+        fname = board.GetFileName() or ""
+        return fname if fname else None
+    except Exception:
+        return None
+
+
+class AIChatWebPanel(wx.Panel):
+    """Native WebView panel synced to KiCad's theme, board mentions, lifecycle, and live selection."""
+
+    def __init__(self, parent: wx.Window, editor: str = "pcb") -> None:
+        super().__init__(parent)
+        self._editor = editor
+        self._loaded = False
+        self._destroyed = False
+        self._last_sel = None
+        self._board_path: str | None = None
+        self._pre_close_mtime_ns: int = 0
+        self._closing_ts: float = 0.0
+        self._lifecycle_notified_close = False
+
+        owner = wx.GetTopLevelParent(parent) or parent
+        self._owner_frame = owner
+        self._initial_dark = _is_dark_mode(owner)
+
+        if self._editor == "pcb":
+            self._board_path = _get_live_board_path()
+
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        self._web = wx.html2.WebView.New(self)
+        sizer.Add(self._web, 1, wx.EXPAND)
+        self.SetSizer(sizer)
+
+        self._web.Bind(wx.html2.EVT_WEBVIEW_LOADED, self._on_loaded)
+        self.Bind(wx.EVT_SYS_COLOUR_CHANGED, self._on_theme_changed)
+        self.Bind(wx.EVT_SIZE, self._on_size)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
+
+        # Hook owner frame's EVT_CLOSE (always calling evt.Skip()) to snapshot disk mtime BEFORE
+        # KiCad's Save / Discard Changes / Cancel dialog runs.
+        if _is_wx_alive(owner):
+            try:
+                owner.Bind(wx.EVT_CLOSE, self._on_owner_frame_close)
+            except Exception:
+                pass
+
+        # Ownerless crash-safe 300ms timer (NEVER dereferences a freed wxPanel / PcbFrame!)
+        self._sel_timer = _SafeCallbackTimer(self._poll_selection)
+        self._sel_timer.Start(300)
+
+        threading.Thread(target=self._boot_and_load, daemon=True).start()
+
+    def _on_owner_frame_close(self, evt) -> None:
+        """Record pre-close disk mtime before KiCad shows Save / Discard Changes / Cancel."""
+        if not self._destroyed:
+            self._closing_ts = time.time()
+            if self._editor == "pcb":
+                bp = _get_live_board_path() or self._board_path
+                if bp:
+                    self._board_path = bp
+                    self._pre_close_mtime_ns = _stat_mtime_ns(bp)
+        evt.Skip()
+
+    def _on_destroy(self, evt) -> None:
+        """Stop all timers immediately before C++ destroys this panel, and notify backend on discard."""
+        if evt.GetEventObject() is not self:
+            evt.Skip()
+            return
+        try:
+            self._sel_timer.stop_safely()
+        except Exception:
+            pass
+        if _is_wx_alive(self._owner_frame):
+            try:
+                self._owner_frame.Unbind(wx.EVT_CLOSE, handler=self._on_owner_frame_close)
+            except Exception:
+                pass
+        if not self._destroyed:
+            self._destroyed = True
+            self._loaded = False
+            if self._editor == "pcb" and not self._lifecycle_notified_close:
+                self._lifecycle_notified_close = True
+                bp = self._board_path
+                post_mtime = _stat_mtime_ns(bp)
+                saved = bool(self._pre_close_mtime_ns and post_mtime and post_mtime > self._pre_close_mtime_ns)
+                # Blocking 0.3s localhost POST completes in ~1-2ms so it lands BEFORE KiCad.app exits!
+                _post_json(
+                    "/board/lifecycle",
+                    {
+                        "event": "closed",
+                        "editor": "pcb",
+                        "board_path": bp,
+                        "board_mtime_ns": post_mtime,
+                        "pre_close_mtime_ns": self._pre_close_mtime_ns,
+                        "saved": saved,
+                        "discarded": not saved,
+                        "pid": os.getpid(),
+                    },
+                    timeout=0.30,
+                    blocking=True,
+                )
+            elif self._editor == "schematic" and not self._lifecycle_notified_close:
+                self._lifecycle_notified_close = True
+                _post_json(
+                    "/board/lifecycle",
+                    {"event": "closed", "editor": "schematic", "pid": os.getpid()},
+                    timeout=0.25,
+                    blocking=True,
+                )
+        evt.Skip()
+
+    def _boot_and_load(self) -> None:
+        ok = _ensure_server_running()
+        if self._destroyed or _app_exiting:
+            return
+        wx.CallAfter(self._finish_load, ok, self._initial_dark)
+
+    def _finish_load(self, ok: bool, dark: bool) -> None:
+        if self._destroyed or not _is_wx_alive(self) or not _is_wx_alive(self._web):
+            return
+        theme = "dark" if dark else "light"
+        try:
+            if ok:
+                self._web.LoadURL(f"{SERVER_URL}/ui?theme={theme}&editor={self._editor}")
+            else:
+                bg = "#1e1e1e" if dark else "#ffffff"
+                fg = "#e0e0e0" if dark else "#1f2328"
+                self._web.SetPage(
+                    f"<html><body style='background:{bg};color:{fg};font-family:-apple-system,Segoe UI,sans-serif;padding:16px;font-size:13px;'>"
+                    "<b>AI Chat backend failed to start.</b><br><br>"
+                    "Run <code>./install.sh</code> (macOS/Linux) or <code>./install.ps1</code> (Windows) in your "
+                    "<code>kicad-pilot</code> directory, or start <code>server.py</code> manually.</body></html>",
+                    SERVER_URL,
+                )
+        except Exception:
+            pass
+
+    def _on_loaded(self, _evt) -> None:
+        if self._destroyed or not _is_wx_alive(self) or not _is_wx_alive(self._web):
+            return
+        self._loaded = True
+        self._push_theme()
+        self._push_board_mentions()
+        self._push_selection(force=True)
+        if self._editor == "pcb":
+            bp = _get_live_board_path() or self._board_path
+            if bp:
+                self._board_path = bp
+            _post_json(
+                "/board/lifecycle",
+                {
+                    "event": "opened",
+                    "editor": "pcb",
+                    "board_path": self._board_path,
+                    "board_mtime_ns": _stat_mtime_ns(self._board_path),
+                    "pid": os.getpid(),
+                },
+                timeout=0.5,
+                blocking=False,
+            )
+
+    def _push_board_mentions(self) -> None:
+        if self._destroyed or not self._loaded or not _is_wx_alive(self._web):
+            return
+        try:
+            board = _safe_get_board()
+            if board is None:
+                return
+            fname = board.GetFileName() or ""
+            if fname:
+                self._board_path = fname
+
+            def _nat(s):
+                return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+            parts = []
+            for fp in board.GetFootprints():
+                ref = fp.GetReference() or ""
+                val = fp.GetValue() or ""
+                if ref:
+                    parts.append({"token": ref, "kind": "part", "detail": val[:26]})
+            parts.sort(key=lambda it: _nat(it["token"]))
+
+            nets = []
+            seen = set()
+            for net_info in board.GetNetsByName().values():
+                nname = net_info.GetNetname() or ""
+                if nname and nname not in seen:
+                    seen.add(nname)
+                    nets.append({"token": nname, "kind": "net", "detail": "net"})
+            nets.sort(key=lambda it: _nat(it["token"]))
+
+            specials = [
+                {"token": "DRC", "kind": "special", "detail": "Live DRC violations"},
+                {"token": "ERC", "kind": "special", "detail": "Schematic ERC check"},
+                {"token": "unrouted", "kind": "special", "detail": "Open unrouted airwires"},
+                {"token": "selection", "kind": "special", "detail": "Currently highlighted items"},
+            ]
+            payload = parts + nets + specials
+            self._web.RunScript(
+                f"window.setBoardMentions && window.setBoardMentions({json.dumps(payload)});"
+            )
+        except Exception:
+            pass
+
+    def _on_theme_changed(self, evt) -> None:
+        self._push_theme()
+        evt.Skip()
+
+    def _on_size(self, evt) -> None:
+        if not self._destroyed and _is_wx_alive(self):
+            self.Layout()
+        evt.Skip()
+
+    def _push_theme(self) -> None:
+        if self._destroyed or not self._loaded or not _is_wx_alive(self) or not _is_wx_alive(self._web):
+            return
+        dark = _is_dark_mode(self._owner_frame if _is_wx_alive(self._owner_frame) else self)
+        try:
+            self._web.RunScript(f"window.setTheme && window.setTheme({'true' if dark else 'false'});")
+        except Exception:
+            pass
+
+    def _poll_selection(self) -> None:
+        if self._destroyed or not _is_wx_alive(self) or not _is_wx_alive(self._web):
+            self._sel_timer.stop_safely()
+            return
+        if not _is_wx_alive(self._owner_frame):
+            self._sel_timer.stop_safely()
+            return
+        # Briefly pause board polling while the Save / Discard modal dialog is closing the frame
+        if self._closing_ts and (time.time() - self._closing_ts) < 1.2:
+            return
+        self._push_selection(force=False)
+
+    def _read_schematic_ui_selection(self):
+        """Inspect SchematicFrame status bar / inspector widgets for selected symbol refs & net names."""
+        sch_refs = set()
+        sch_nets = set()
+        try:
+            sch_frame = _find_frame_by_kind("schematic")
+            if not _is_wx_alive(sch_frame):
+                return sch_refs, sch_nets
+            texts = []
+            sb = sch_frame.GetStatusBar() if hasattr(sch_frame, "GetStatusBar") else None
+            if _is_wx_alive(sb):
+                for i in range(sb.GetFieldsCount()):
+                    t = sb.GetStatusText(i) or ""
+                    if t:
+                        texts.append(t)
+            for child in sch_frame.GetChildren():
+                if not _is_wx_alive(child):
+                    continue
+                cls = child.GetClassName() if hasattr(child, "GetClassName") else ""
+                if "MsgPanel" in cls or "StatusBar" in cls:
+                    lbl = child.GetLabel() if hasattr(child, "GetLabel") else ""
+                    if lbl:
+                        texts.append(lbl)
+            blob = " | ".join(texts)
+            for m in re.finditer(r"\bReference[:\s]+([A-Za-z]+[0-9]+[A-Za-z0-9_]*)", blob):
+                sch_refs.add(m.group(1))
+            for m in re.finditer(r"\bNet[:\s]+([^\s|,;]+)", blob):
+                n = m.group(1).strip("'\"")
+                if n and n != "<no net>":
+                    sch_nets.add(n)
+        except Exception:
+            pass
+        return sch_refs, sch_nets
+
+    def _push_selection(self, force: bool = False) -> None:
+        if self._destroyed or not self._loaded or not _is_wx_alive(self._web):
+            return
+        try:
+            refs_set = set()
+            copper_by_net = {}
+            board = _safe_get_board()
+
+            if board is not None:
+                if self._editor == "pcb" and not self._board_path:
+                    fname = board.GetFileName() or ""
+                    if fname:
+                        self._board_path = fname
+                # 1) Selected footprints & selected pads (captures BOTH PCB clicks AND Schematic pin/label cross-probing!)
+                for fp in board.GetFootprints():
+                    fref = fp.GetReference() or ""
+                    if fp.IsSelected() and fref:
+                        refs_set.add(fref)
+                    for pad in fp.Pads():
+                        if pad.IsSelected():
+                            if fref:
+                                refs_set.add(fref)
+                            pnet = pad.GetNetname() or ""
+                            if pnet and pnet not in copper_by_net:
+                                copper_by_net[pnet] = [1, 0]
+                # 2) Selected tracks & vias
+                for item in board.GetTracks():
+                    if not item.IsSelected():
+                        continue
+                    nname = item.GetNetname() or "unassigned"
+                    rec = copper_by_net.setdefault(nname, [0, 0])
+                    if isinstance(item, pcbnew.PCB_VIA):
+                        rec[1] += 1
+                    else:
+                        rec[0] += 1
+                # 3) Highlighted nets (captures Schematic wire/net cross-probing & ` net highlight!)
+                try:
+                    hl_codes = []
+                    if hasattr(board, "GetHighLightNetCodes"):
+                        hl_codes = list(board.GetHighLightNetCodes() or [])
+                    elif hasattr(board, "GetHighLightNetCode"):
+                        c = board.GetHighLightNetCode()
+                        if c and c > 0:
+                            hl_codes = [c]
+                    net_info = board.GetNetInfo() if hl_codes else None
+                    for code in hl_codes:
+                        if code <= 0:
+                            continue
+                        ni = net_info.GetNetItem(code) if net_info else None
+                        nname = ni.GetNetname() if ni else ""
+                        if nname and nname not in copper_by_net:
+                            copper_by_net[nname] = [1, 0]
+                except Exception:
+                    pass
+
+            # 4) Schematic-native status bar / message panel fallback for schematic-only selections
+            sch_refs, sch_nets = self._read_schematic_ui_selection()
+            refs_set.update(sch_refs)
+            for sn in sch_nets:
+                if sn not in copper_by_net:
+                    copper_by_net[sn] = [1, 0]
+
+            refs = tuple(sorted(refs_set))
+            copper_key = tuple(
+                (net, cnts[0], cnts[1])
+                for net, cnts in sorted(copper_by_net.items(), key=lambda kv: (-(kv[1][0] + kv[1][1]), kv[0]))
+            )
+            sig = (refs, copper_key)
+            if not force and sig == self._last_sel:
+                return
+            self._last_sel = sig
+            payload = {
+                "refs": list(refs),
+                "copper": [{"net": n, "tracks": t, "vias": v} for n, t, v in copper_key],
+                "source": self._editor,
+            }
+            if not self._destroyed and _is_wx_alive(self._web):
+                self._web.RunScript(
+                    f"window.setSelectedItems && window.setSelectedItems({json.dumps(payload)});"
+                )
+            _post_json("/selection", payload, timeout=0.5, blocking=False)
+        except Exception:
+            pass
+
+
+def _dock_in_frame(frame, pane_name: str, editor: str, toggle: bool = True) -> bool:
+    if not _is_wx_alive(frame):
+        return False
+    aui_mgr = wx.aui.AuiManager.GetManager(frame)
+    if aui_mgr is None:
+        if toggle:
+            win = wx.Frame(frame, title=f"AI Chat ({editor.upper()})", size=(360, 640))
+            AIChatWebPanel(win, editor=editor)
+            win.Show()
+            return True
+        return False
+
+    pane = aui_mgr.GetPane(pane_name)
+    if pane.IsOk():
+        if toggle:
+            pane.Show(not pane.IsShown())
+            aui_mgr.Update()
+        return True
+
+    panel = AIChatWebPanel(frame, editor=editor)
+    pane_info = (
+        wx.aui.AuiPaneInfo()
+        .Name(pane_name)
+        .Caption("AI Chat")
+        .Left()
+        .Layer(1)
+        .Position(1)
+        .BestSize(wx.Size(340, 620))
+        .MinSize(wx.Size(220, 260))
+        .Resizable(True)
+        .CloseButton(True)
+        .MaximizeButton(False)
+        .Dockable(True)
+        .Floatable(True)
+    )
+    aui_mgr.AddPane(panel, pane_info)
+    aui_mgr.Update()
+    return True
+
+
+def _start_schematic_auto_docker(owner_frame=None) -> None:
+    """Watch for Schematic/PCB Editor open & close transitions + bridge signals.
+
+    Uses an ownerless `_SafeCallbackTimer` so closing `PcbFrame` or `SchematicFrame`
+    (including clicking Discard Changes) can NEVER crash KiCad via a dangling timer owner!
+    """
+    global _sch_watcher_timer
+    if _sch_watcher_timer is not None and not _sch_watcher_timer._stopped:
+        return
+
+    _state = {
+        "auto_docked": False,
+        "had_pcb": False,
+        "last_board_path": None,
+        "last_board_mtime_ns": 0,
+    }
+
+    def _trigger_schematic_revert():
+        """Invoke Schematic Editor's native File -> Revert menu item when explicitly requested by user."""
+        if _app_exiting:
+            return
+        sch_f = _find_frame_by_kind("schematic")
+        if not _is_wx_alive(sch_f):
+            return
+        try:
+            mb = sch_f.GetMenuBar() if hasattr(sch_f, "GetMenuBar") else None
+            if mb is None:
+                return
+            for i in range(mb.GetMenuCount()):
+                menu = mb.GetMenu(i)
+                for item in menu.GetMenuItems():
+                    lbl = (item.GetItemLabelText() or "").strip().lower()
+                    if lbl == "revert" or lbl.startswith("revert"):
+                        evt = wx.CommandEvent(wx.wxEVT_MENU, item.GetId())
+                        sch_f.GetEventHandler().ProcessEvent(evt)
+                        return
+        except Exception:
+            pass
+
+    def _poll_bridge(has_sch: bool):
+        if _app_exiting:
+            return
+        try:
+            q = "1" if has_sch else "0"
+            with urllib.request.urlopen(f"{SERVER_URL}/dock-bridge/heartbeat?has_sch={q}", timeout=0.4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if data.get("toggle_schematic") and not _app_exiting:
+                    def _do_toggle():
+                        if _app_exiting:
+                            return
+                        sch_f = _find_frame_by_kind("schematic")
+                        if _is_wx_alive(sch_f):
+                            _dock_in_frame(sch_f, SCH_PANE_NAME, editor="schematic", toggle=True)
+                    wx.CallAfter(_do_toggle)
+                if data.get("reload_schematic") and not _app_exiting:
+                    wx.CallAfter(_trigger_schematic_revert)
+        except Exception:
+            pass
+
+    def _check():
+        if _app_exiting:
+            return
+        try:
+            if not wx.GetTopLevelWindows():
+                _stop_all_timers()
+                return
+        except Exception:
+            _stop_all_timers()
+            return
+
+        # Track PCB Editor lifecycle even if the user didn't dock the AI Chat pane in PCB Editor!
+        pcb_frame = _find_frame_by_kind("pcb")
+        has_pcb = _is_wx_alive(pcb_frame)
+        if has_pcb:
+            bp = _get_live_board_path()
+            if bp:
+                _state["last_board_path"] = bp
+                _state["last_board_mtime_ns"] = _stat_mtime_ns(bp)
+            if not _state["had_pcb"]:
+                _state["had_pcb"] = True
+                _post_json(
+                    "/board/lifecycle",
+                    {
+                        "event": "opened",
+                        "editor": "pcb",
+                        "board_path": _state["last_board_path"],
+                        "board_mtime_ns": _state["last_board_mtime_ns"],
+                        "pid": os.getpid(),
+                    },
+                    timeout=0.4,
+                    blocking=False,
+                )
+        elif _state["had_pcb"]:
+            _state["had_pcb"] = False
+            bp = _state["last_board_path"]
+            cur_mtime = _stat_mtime_ns(bp)
+            prev_mtime = _state["last_board_mtime_ns"]
+            saved = bool(prev_mtime and cur_mtime and cur_mtime > prev_mtime)
+            _post_json(
+                "/board/lifecycle",
+                {
+                    "event": "closed",
+                    "editor": "pcb",
+                    "board_path": bp,
+                    "board_mtime_ns": cur_mtime,
+                    "pre_close_mtime_ns": prev_mtime,
+                    "saved": saved,
+                    "discarded": not saved,
+                    "pid": os.getpid(),
+                },
+                timeout=0.4,
+                blocking=False,
+            )
+
+        sch_frame = _find_frame_by_kind("schematic")
+        has_sch = _is_wx_alive(sch_frame) and sch_frame.IsShown()
+        if has_sch and not _state["auto_docked"]:
+            _state["auto_docked"] = True
+            _dock_in_frame(sch_frame, SCH_PANE_NAME, editor="schematic", toggle=False)
+        elif not _is_wx_alive(sch_frame):
+            _state["auto_docked"] = False
+        threading.Thread(target=_poll_bridge, args=(has_sch,), daemon=True).start()
+
+    _sch_watcher_timer = _SafeCallbackTimer(_check)
+    _sch_watcher_timer.Start(800)
+
+
+class AIChatDockPlugin(pcbnew.ActionPlugin):
+    def defaults(self) -> None:
+        self.name = "AI Chat"
+        self.category = "AI Chat"
+        self.description = "Dock the AI Chat panel inside KiCad PCB Editor (and auto-dock in Schematic Editor)"
+        self.show_toolbar_button = True
+
+    def Run(self) -> None:
+        pcb_frame = _find_frame_by_kind("pcb")
+        if not _is_wx_alive(pcb_frame):
+            wx.MessageBox("Could not locate KiCad PCB Editor window.", "AI Chat")
+            return
+        _dock_in_frame(pcb_frame, PCB_PANE_NAME, editor="pcb", toggle=True)
+        _start_schematic_auto_docker(pcb_frame)
+        sch_frame = _find_frame_by_kind("schematic")
+        if _is_wx_alive(sch_frame):
+            _dock_in_frame(sch_frame, SCH_PANE_NAME, editor="schematic", toggle=False)
+
+
+class AIChatSchematicDockPlugin(pcbnew.ActionPlugin):
+    def defaults(self) -> None:
+        self.name = "AI Chat (Toggle Schematic Dock)"
+        self.category = "AI Chat"
+        self.description = "Dock or toggle the shared AI Chat panel inside KiCad's Schematic Editor"
+        self.show_toolbar_button = False
+
+    def Run(self) -> None:
+        sch_frame = _find_frame_by_kind("schematic")
+        if not _is_wx_alive(sch_frame):
+            wx.MessageBox(
+                "Open KiCad's Schematic Editor first, then click this again (or it will auto-dock once opened).",
+                "AI Chat",
+            )
+            return
+        _dock_in_frame(sch_frame, SCH_PANE_NAME, editor="schematic", toggle=True)
+
+
+AIChatDockPlugin().register()
+AIChatSchematicDockPlugin().register()
+try:
+    wx.CallAfter(_start_schematic_auto_docker)
+except Exception:
+    pass

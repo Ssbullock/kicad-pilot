@@ -1,0 +1,2848 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AI Chat · KiCad Pilot</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #1c1d1f;
+    --surface: #232428;
+    --surface-hover: #2c2e34;
+    --popover-bg: #1e1f23;
+    --composer-bg: #16171a;
+    --composer-border: #31333b;
+    --border: #2c2d33;
+    --text: #e8eaed;
+    --muted: #8b909a;
+    --user-bubble: #1b1c20;
+    --user-border: #30323a;
+    --user-text: #f3f4f6;
+    --chip-bg: #24262d;
+    --chip-border: #383b46;
+    --chip-text: #9cdcfe;
+    --copper-bg: #292520;
+    --copper-border: #4a3d2c;
+    --copper-text: #f6c177;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --code-bg: #272930;
+    --code-fg: #9cdcfe;
+    --badge-bg: #243044;
+    --badge-fg: #7dd3fc;
+    --active-row: rgba(59, 130, 246, 0.16);
+    --err-fg: #f87171;
+    --scroll-thumb: rgba(255, 255, 255, 0.14);
+    --scroll-thumb-hover: rgba(255, 255, 255, 0.28);
+  }
+  body.light {
+    color-scheme: light;
+    --bg: #f6f6f7;
+    --surface: #ffffff;
+    --surface-hover: #f0f1f5;
+    --popover-bg: #ffffff;
+    --composer-bg: #ffffff;
+    --composer-border: #d4d7de;
+    --border: #e1e4ea;
+    --text: #1c1e21;
+    --muted: #656d76;
+    --user-bubble: #eceef3;
+    --user-border: #d6dae3;
+    --user-text: #111827;
+    --chip-bg: #eef2f7;
+    --chip-border: #cfd6e0;
+    --chip-text: #0969da;
+    --copper-bg: #fef5e7;
+    --copper-border: #e6c79c;
+    --copper-text: #9a5b13;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --code-bg: #eceef2;
+    --code-fg: #0550ae;
+    --badge-bg: #e0ecff;
+    --badge-fg: #1d4ed8;
+    --active-row: rgba(37, 99, 235, 0.12);
+    --err-fg: #dc2626;
+    --scroll-thumb: rgba(0, 0, 0, 0.16);
+    --scroll-thumb-hover: rgba(0, 0, 0, 0.30);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
+    font-size: 12.5px;
+    line-height: 1.48;
+    overflow: hidden;
+  }
+
+  /* Custom sleek scrollbars — eliminates ugly white macOS hover bar */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb);
+    border-radius: 99px;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100vh;
+    min-width: 0;
+  }
+
+  /* Custom Topbar with inline rename + rich conversation popover */
+  .topbar {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+    flex-shrink: 0;
+    min-width: 0;
+  }
+  .convo-trigger {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .convo-trigger:hover { background: var(--surface-hover); }
+  .convo-title-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .convo-rename-input {
+    flex: 1;
+    min-width: 0;
+    background: var(--composer-bg);
+    color: var(--text);
+    border: 1px solid var(--accent);
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    outline: none;
+    display: none;
+  }
+  .convo-rename-input.visible { display: block; }
+  .chevron { color: var(--muted); font-size: 10px; flex-shrink: 0; }
+
+  .editor-pill {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 2px 5px;
+    border-radius: 5px;
+    background: var(--badge-bg);
+    color: var(--badge-fg);
+    flex-shrink: 0;
+  }
+  .editor-pill.sch {
+    background: rgba(168, 85, 247, 0.18);
+    color: #c084fc;
+  }
+  body.light .editor-pill.sch { background: #f3e8ff; color: #7e22ce; }
+  .icon-btn {
+    background: var(--surface);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    width: 26px;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+  .icon-btn:hover { background: var(--surface-hover); color: var(--text); }
+
+  /* Floating Conversation Manager Popover */
+  .convo-popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 8px;
+    right: 8px;
+    background: var(--popover-bg);
+    border: 1px solid var(--composer-border);
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    z-index: 60;
+    display: none;
+    overflow: hidden;
+  }
+  .convo-popover.visible { display: block; }
+  .popover-section-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    border-bottom: 1px solid var(--border);
+  }
+  .convo-list {
+    max-height: 220px;
+    overflow-y: auto;
+    padding: 4px;
+  }
+  .convo-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 11.5px;
+  }
+  .convo-row:hover { background: var(--surface-hover); }
+  .convo-row.active { background: var(--active-row); }
+  .convo-row-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .convo-row-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0.65;
+    flex-shrink: 0;
+  }
+  .convo-row:hover .convo-row-actions { opacity: 1; }
+  .mini-act {
+    background: none;
+    border: none;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 11px;
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+  .mini-act:hover { background: var(--surface); color: var(--text); }
+  .mini-act.danger:hover { color: var(--err-fg); }
+  .confirm-del-btn {
+    background: rgba(248, 113, 113, 0.22);
+    border: 1px solid rgba(248, 113, 113, 0.5);
+    color: var(--err-fg);
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    cursor: pointer;
+  }
+  .confirm-del-btn:hover { background: rgba(248, 113, 113, 0.36); }
+  .archived-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .archived-toggle:hover { background: var(--surface-hover); color: var(--text); }
+
+  /* Natural chat feed padding — never cuts off short chats */
+  .messages {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 12px 10px 20px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .empty-state {
+    margin: auto 8px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .empty-state strong { color: var(--text); font-weight: 500; }
+
+  /* User message: pill-rounded dark charcoal bubble with crisp 1px border (right aligned) */
+  .msg-user-wrap {
+    display: flex;
+    justify-content: flex-end;
+    min-width: 0;
+  }
+  .msg-user {
+    max-width: 88%;
+    background: var(--user-bubble);
+    border: 1px solid var(--user-border);
+    color: var(--user-text);
+    border-radius: 20px;
+    padding: 8px 14px;
+    word-wrap: break-word;
+    overflow-wrap: anywhere;
+  }
+  .msg-user p { margin: 0; }
+  .bubble-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-bottom: 5px;
+  }
+  .ref-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: var(--chip-bg);
+    border: 1px solid var(--chip-border);
+    color: var(--chip-text);
+    cursor: pointer;
+  }
+  .ref-chip:hover { filter: brightness(1.12); }
+  .copper-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: var(--copper-bg);
+    border: 1px solid var(--copper-border);
+    color: var(--copper-text);
+    cursor: pointer;
+  }
+  .copper-chip:hover { filter: brightness(1.12); }
+  .overflow-pill {
+    display: inline-flex;
+    align-items: center;
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .overflow-pill:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+  .net-glyph {
+    width: 10px;
+    height: 10px;
+    display: inline-block;
+    flex-shrink: 0;
+    opacity: 0.85;
+  }
+
+  /* Agent message: left-aligned, NO bubble */
+  .msg-ai {
+    align-self: flex-start;
+    width: 100%;
+    min-width: 0;
+    padding: 0 2px;
+    color: var(--text);
+    word-wrap: break-word;
+    overflow-wrap: anywhere;
+  }
+  .msg-ai p { margin: 0 0 6px 0; }
+  .msg-ai p:last-child { margin-bottom: 0; }
+  .msg-ai ul { margin: 4px 0 6px 0; padding-left: 16px; }
+  .msg-ai li { margin: 2px 0; }
+  .msg-ai code {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px;
+    background: var(--code-bg);
+    color: var(--code-fg);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .msg-ai h3, .msg-ai h4 { margin: 8px 0 4px 0; font-size: 12.5px; font-weight: 600; }
+
+  .activity-live {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 11.5px;
+    margin-bottom: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pulse-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 0.35; transform: scale(0.85); }
+    50% { opacity: 1; transform: scale(1.15); }
+  }
+
+  .steps-details { margin-bottom: 5px; font-size: 11px; color: var(--muted); }
+  .steps-details summary {
+    cursor: pointer;
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    user-select: none;
+  }
+  .steps-details summary::-webkit-details-marker { display: none; }
+  .steps-details summary:hover { color: var(--text); }
+  .steps-list {
+    margin-top: 4px;
+    padding-left: 8px;
+    border-left: 1px solid var(--border);
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .msg-err { color: var(--err-fg); font-size: 11.5px; padding: 4px 2px; }
+
+  /* Review Changes tray */
+  .review-tray {
+    margin: 0 8px 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    overflow: hidden;
+    flex-shrink: 0;
+    display: none;
+  }
+  .review-tray.visible { display: block; }
+  /* Inline per-response Review Changes card (attached directly under the relevant assistant reply) */
+  .msg-review-card {
+    margin-top: 8px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .msg-review-card.resolved {
+    opacity: 0.82;
+    background: transparent;
+  }
+  .review-status-pill {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 5px;
+    line-height: 1.45;
+    background: transparent;
+    white-space: nowrap;
+  }
+  .review-status-pill.accepted {
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.35);
+  }
+  body.light .review-status-pill.accepted { color: #15803d; border-color: #86efac; }
+  .review-status-pill.rejected {
+    color: #f87171;
+    border: 1px solid rgba(248, 113, 113, 0.35);
+  }
+  body.light .review-status-pill.rejected { color: #b91c1c; border-color: #fca5a5; }
+  .change-row.is-rejected .change-label {
+    text-decoration: line-through;
+    color: var(--muted);
+  }
+  .change-row.is-accepted .change-label {
+    color: var(--muted);
+  }
+  .review-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 7px;
+    cursor: pointer;
+    user-select: none;
+    font-size: 11px;
+    font-weight: 500;
+  }
+  .review-header:hover { background: var(--surface-hover); }
+  .review-header-left { display: flex; align-items: center; gap: 5px; min-width: 0; }
+  .review-count {
+    font-size: 9.5px;
+    padding: 0 5px;
+    border-radius: 99px;
+    background: var(--badge-bg);
+    color: var(--badge-fg);
+    font-weight: 600;
+  }
+  .review-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .review-accept-all {
+    background: transparent;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    color: #4ade80;
+    font-size: 9.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 1px 6px;
+    border-radius: 5px;
+    line-height: 1.45;
+  }
+  .review-accept-all:hover { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.7); }
+  body.light .review-accept-all { color: #15803d; background: transparent; border-color: #4ade80; }
+  body.light .review-accept-all:hover { background: rgba(21, 128, 61, 0.08); }
+  .review-reject-all {
+    background: transparent;
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    color: #f87171;
+    font-size: 9.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 1px 6px;
+    border-radius: 5px;
+    line-height: 1.45;
+  }
+  .review-reject-all:hover { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.7); }
+  body.light .review-reject-all { color: #b91c1c; background: transparent; border-color: #f87171; }
+  body.light .review-reject-all:hover { background: rgba(185, 28, 28, 0.08); }
+  .review-list { max-height: 180px; overflow-y: auto; border-top: 1px solid var(--border); }
+  .review-list.has-swap-open { max-height: 460px; }
+  .review-list.collapsed { display: none; }
+  .change-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 7px;
+    cursor: pointer;
+    font-size: 11px;
+    border-bottom: 1px solid var(--border);
+    min-width: 0;
+  }
+  .change-row:last-child { border-bottom: none; }
+  .change-row:hover { background: var(--surface-hover); }
+  .change-row.active { background: var(--active-row); box-shadow: inset 2px 0 0 var(--accent); }
+  .swap-chev { font-size: 9px; color: var(--muted); flex-shrink: 0; width: 8px; text-align: center; }
+
+  /* Color-coded Pin-Swap Diff Panel (Before -> After SVG map + clickable single-net rows) */
+  .swap-diff-panel {
+    background: var(--composer-bg);
+    border-bottom: 1px solid var(--border);
+    padding: 6px 7px 7px 7px;
+  }
+  .swap-diff-panel:last-child { border-bottom: none; }
+  .swap-diff-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 5px;
+    font-size: 10px;
+    color: var(--muted);
+    min-width: 0;
+  }
+  .swap-diff-hdr-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .swap-focus-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .swap-focus-title {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-weight: 600;
+    color: var(--sw-dark);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  body.light .swap-focus-title { color: var(--sw-light); }
+  .swap-stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+  .swap-step-btn {
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    border-radius: 4px;
+    font-size: 9.5px;
+    line-height: 1.2;
+    padding: 1px 5px;
+    cursor: pointer;
+  }
+  .swap-step-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .swap-step-idx {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9.5px;
+    color: var(--muted);
+    min-width: 26px;
+    text-align: center;
+  }
+  .swap-svg-wrap {
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg);
+    padding: 4px 3px 3px 3px;
+    margin-bottom: 6px;
+    overflow: hidden;
+  }
+  .swap-svg-cols {
+    display: flex;
+    justify-content: space-between;
+    padding: 0 6px 2px 6px;
+    font-size: 9px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  .swap-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    user-select: none;
+  }
+  .swap-svg-hit { cursor: pointer; }
+  .swap-svg-lbl {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 8.6px;
+    font-weight: 600;
+    fill: var(--sw-dark);
+    cursor: pointer;
+  }
+  body.light .swap-svg-lbl { fill: var(--sw-light); }
+  .swap-svg-pin {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 8.2px;
+    fill: var(--muted);
+  }
+  .swap-table {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .swap-item-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2.5px 4px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    font-size: 10px;
+    min-width: 0;
+  }
+  .swap-item-row:hover { background: var(--surface-hover); }
+  .swap-item-row.focused {
+    background: rgba(var(--sw-rgb), 0.13);
+    border-color: rgba(var(--sw-rgb), 0.55);
+  }
+  .swap-item-row.dimmed { opacity: 0.45; }
+  .swap-pin-id {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    flex-shrink: 0;
+    min-width: 44px;
+  }
+  .swap-pin-io {
+    color: var(--muted);
+    font-weight: 400;
+    margin-left: 2px;
+    font-size: 9px;
+  }
+  .swap-net-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    max-width: 96px;
+    padding: 0.5px 5px;
+    border-radius: 4px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--sw-dark);
+    background: rgba(var(--sw-rgb), 0.13);
+    border: 1px solid rgba(var(--sw-rgb), 0.36);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  body.light .swap-net-chip {
+    color: var(--sw-light);
+    background: rgba(var(--sw-rgb), 0.10);
+    border-color: rgba(var(--sw-rgb), 0.42);
+  }
+  .swap-net-chip:hover { filter: brightness(1.12); }
+  .swap-net-dot {
+    width: 5.5px;
+    height: 5.5px;
+    border-radius: 50%;
+    background: var(--sw-hex);
+    flex-shrink: 0;
+  }
+  .swap-arrow { color: var(--muted); font-size: 9.5px; flex-shrink: 0; }
+  .swap-from-pin {
+    margin-left: auto;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9px;
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .change-badge {
+    font-size: 9px;
+    font-weight: 600;
+    text-transform: uppercase;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--badge-bg);
+    color: var(--badge-fg);
+    flex-shrink: 0;
+  }
+  .change-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row-actions { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
+  .row-btn {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: transparent;
+    cursor: pointer;
+    font-size: 10px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+  .row-btn.approve { color: #4ade80; border-color: rgba(34, 197, 94, 0.35); }
+  .row-btn.approve:hover { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.65); }
+  body.light .row-btn.approve { color: #15803d; border-color: #86efac; }
+  .row-btn.reject { color: #f87171; border-color: rgba(248, 113, 113, 0.35); }
+  .row-btn.reject:hover { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.65); }
+  body.light .row-btn.reject { color: #b91c1c; border-color: #fca5a5; }
+  .row-btn.reload-sch { color: var(--muted); border-color: var(--border); font-size: 11px; }
+  .row-btn.reload-sch:hover { color: var(--text); background: var(--surface-hover); }
+  .row-btn.sch-prev-btn {
+    width: auto;
+    padding: 0 5px;
+    font-size: 9px;
+    font-weight: 600;
+    color: var(--badge-fg);
+    border-color: var(--border);
+  }
+  .row-btn.sch-prev-btn:hover, .row-btn.sch-prev-btn.open {
+    background: var(--badge-bg);
+    border-color: var(--accent);
+  }
+
+  /* Inline Real KiCad Schematic SVG Before/After Preview */
+  .sch-preview-box {
+    background: var(--composer-bg);
+    border-bottom: 1px solid var(--border);
+    padding: 6px 7px 7px 7px;
+  }
+  .sch-preview-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 5px;
+    font-size: 10px;
+    color: var(--muted);
+  }
+  .sch-preview-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 1px;
+  }
+  .sch-prev-tab {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .sch-prev-tab.active {
+    background: var(--accent);
+    color: #ffffff;
+  }
+  .sch-preview-canvas {
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    cursor: zoom-in;
+    min-height: 70px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .sch-preview-canvas svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .sch-preview-status {
+    padding: 14px 8px;
+    font-size: 10.5px;
+    color: var(--muted);
+    text-align: center;
+  }
+  .svg-lightbox {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.86);
+    display: none;
+    flex-direction: column;
+    z-index: 200;
+    padding: 10px;
+  }
+  .svg-lightbox.visible { display: flex; }
+  .svg-lightbox-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    color: #e5e7eb;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .svg-lightbox-controls { display: inline-flex; gap: 4px; }
+  .svg-lb-btn {
+    border: 1px solid rgba(255,255,255,0.22);
+    background: rgba(255,255,255,0.08);
+    color: #ffffff;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  .svg-lb-btn:hover { background: rgba(255,255,255,0.18); }
+  .svg-lightbox-stage {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    background: #ffffff;
+    border-radius: 8px;
+    padding: 8px;
+  }
+  .svg-lightbox-inner {
+    transform-origin: top left;
+    transition: transform 0.1s ease-out;
+  }
+  .svg-lightbox-inner svg { display: block; width: 100%; height: auto; }
+
+  /* Composer + Popovers (@mentions & Custom Agent/Tier Menu) */
+  .composer-wrap {
+    position: relative;
+    padding: 0 8px 8px 8px;
+    flex-shrink: 0;
+  }
+  .mention-menu {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: calc(100% + 4px);
+    background: var(--popover-bg);
+    border: 1px solid var(--composer-border);
+    border-radius: 11px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+    max-height: 185px;
+    overflow-y: auto;
+    display: none;
+    z-index: 55;
+    padding: 4px;
+  }
+  .mention-menu.visible { display: block; }
+  .mention-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 11.5px;
+  }
+  .mention-item:hover, .mention-item.selected { background: var(--active-row); }
+  .mention-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .mention-kind {
+    font-size: 9px;
+    text-transform: uppercase;
+    font-weight: 600;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--chip-bg);
+    color: var(--chip-text);
+    flex-shrink: 0;
+  }
+  .mention-token { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-weight: 600; }
+  .mention-detail { color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Compact floating Agent / Engine Popover (fits content, does not span full window) */
+  .agent-popover {
+    position: absolute;
+    left: 10px;
+    width: 225px;
+    max-width: calc(100% - 20px);
+    bottom: calc(100% + 4px);
+    background: var(--popover-bg);
+    border: 1px solid var(--composer-border);
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+    display: none;
+    z-index: 60;
+    overflow: hidden;
+  }
+  .agent-popover.visible { display: block; }
+  .agent-pop-list {
+    max-height: 250px;
+    overflow-y: auto;
+    padding: 4px;
+  }
+  .agent-group-label {
+    padding: 6px 8px 3px 8px;
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .agent-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .agent-option:hover:not(.disabled) { background: var(--surface-hover); }
+  .agent-option.active { background: var(--active-row); }
+  .agent-option.disabled { opacity: 0.42; cursor: not-allowed; }
+  .agent-opt-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .agent-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .dot-agy { background: #38bdf8; }
+  .dot-claude { background: #f59e0b; }
+  .dot-codex { background: #a78bfa; }
+  .agent-opt-name { font-weight: 500; white-space: nowrap; }
+  .agent-opt-tier { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .agent-opt-check { color: var(--accent); font-weight: 700; font-size: 12px; flex-shrink: 0; }
+
+  .composer {
+    background: var(--composer-bg);
+    border: 1px solid var(--composer-border);
+    border-radius: 16px;
+    padding: 8px 10px 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: border-color 0.15s ease;
+  }
+  .composer:focus-within { border-color: var(--accent); }
+  .selection-tray {
+    display: none;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-bottom: 5px;
+    border-bottom: 1px solid var(--border);
+  }
+  .selection-tray.visible { display: flex; }
+  .sel-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 7px;
+    background: var(--chip-bg);
+    border: 1px solid var(--chip-border);
+    color: var(--chip-text);
+  }
+  .sel-pill .x { cursor: pointer; color: var(--muted); font-size: 11px; line-height: 1; }
+  .sel-pill .x:hover { color: var(--text); }
+  .sel-pill.copper {
+    background: var(--copper-bg);
+    border-color: var(--copper-border);
+    color: var(--copper-text);
+  }
+  .composer.drag-over {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+  }
+  .attachment-tray {
+    display: none;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 2px 0 6px 0;
+  }
+  .attachment-tray.visible { display: flex; }
+  .att-thumb {
+    position: relative;
+    width: 48px;
+    height: 48px;
+    border-radius: 7px;
+    overflow: hidden;
+    border: 1px solid var(--composer-border);
+    background: var(--surface);
+    flex-shrink: 0;
+  }
+  .att-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .att-thumb .att-rm {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(0, 0, 0, 0.72);
+    color: #fff;
+    font-size: 10px;
+    line-height: 15px;
+    text-align: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .att-thumb .att-rm:hover { background: var(--err-fg); }
+  .bubble-imgs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .bubble-img {
+    max-width: 150px;
+    max-height: 110px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    object-fit: cover;
+    cursor: pointer;
+    display: block;
+  }
+  .composer-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .composer-icon-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .composer-icon-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .composer-icon-btn:disabled { opacity: 0.4; cursor: default; }
+  .reasoning-box {
+    margin-top: 4px;
+    padding: 5px 8px;
+    border-left: 2px solid var(--border);
+    color: var(--muted);
+    font-size: 11px;
+    white-space: pre-wrap;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+  .img-lightbox {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.82);
+    z-index: 100;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    cursor: zoom-out;
+  }
+  .img-lightbox.visible { display: flex; }
+  .img-lightbox img {
+    max-width: 96%;
+    max-height: 92%;
+    border-radius: 8px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+  }
+
+  .prompt-input {
+    width: 100%;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12.5px;
+    line-height: 1.4;
+    resize: none;
+    max-height: 96px;
+    padding: 2px 0;
+  }
+  .prompt-input::placeholder { color: var(--muted); }
+
+  .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+  .composer-left { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
+  .ghost-btn {
+    background: none;
+    border: none;
+    color: var(--muted);
+    font-size: 15px;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .ghost-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .agent-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    background: transparent;
+    color: var(--text);
+    border: none;
+    border-radius: 8px;
+    padding: 4px 7px;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .agent-trigger:hover { background: var(--surface-hover); }
+  .agent-trigger-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .agent-trigger-tier { color: var(--muted); margin-left: 3px; font-weight: 400; }
+
+  .send-circle {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: none;
+    background: var(--accent);
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .send-circle:hover { background: var(--accent-hover); }
+  .send-circle:disabled { opacity: 0.4; cursor: default; }
+  .send-circle.stop-mode {
+    background: #2c2f36;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #f3f4f6;
+    font-size: 11px;
+  }
+  .send-circle.stop-mode:hover { background: #3a3e47; border-color: rgba(255, 255, 255, 0.26); }
+  body.light .send-circle.stop-mode {
+    background: #1f2328;
+    border-color: rgba(0, 0, 0, 0.18);
+    color: #ffffff;
+  }
+  body.light .send-circle.stop-mode:hover { background: #32383f; }
+
+  /* Responsive polish when sash is dragged very narrow (<290px) */
+  @media (max-width: 290px) {
+    .topbar { padding: 5px 6px; }
+    .messages { padding: 8px 6px; }
+    .composer-wrap { padding: 0 6px 6px 6px; }
+    .review-tray { margin: 0 6px 5px 6px; }
+    .agent-trigger-tier { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <span id="editorPill" class="editor-pill">PCB</span>
+    <button id="convoTrigger" class="convo-trigger" title="Switch or manage conversations">
+      <span id="convoTitleText" class="convo-title-text">New chat</span>
+      <span class="chevron">▾</span>
+    </button>
+    <input id="convoRenameInput" class="convo-rename-input" type="text" placeholder="Conversation name..." />
+    <button id="renameBtn" class="icon-btn" title="Rename conversation">✎</button>
+    <button id="topNewBtn" class="icon-btn" title="New conversation">+</button>
+
+    <div id="convoPopover" class="convo-popover">
+      <div class="popover-section-hdr">
+        <span>Conversations</span>
+        <span id="convoTotalCount">0</span>
+      </div>
+      <div id="convoList" class="convo-list"></div>
+      <div id="archivedToggle" class="archived-toggle" style="display:none;">
+        <span id="archivedToggleLabel">Archived (0)</span>
+        <span id="archivedChevron">▸</span>
+      </div>
+      <div id="archivedList" class="convo-list" style="display:none; border-top:1px solid var(--border);"></div>
+    </div>
+  </div>
+
+  <div id="messages" class="messages"></div>
+
+  <div class="composer-wrap">
+    <div id="mentionMenu" class="mention-menu"></div>
+    <div id="agentPopover" class="agent-popover">
+      <div class="popover-section-hdr"><span>Routing Agent</span></div>
+      <div id="agentPopList" class="agent-pop-list"></div>
+    </div>
+    <div id="composerBox" class="composer">
+      <div id="selectionTray" class="selection-tray"></div>
+      <div id="attachmentTray" class="attachment-tray"></div>
+      <textarea id="promptInput" class="prompt-input" rows="1" placeholder="Ask anything, @ to mention, or paste screenshot..."></textarea>
+      <input id="fileInput" type="file" accept="image/*" multiple style="display:none;" />
+      <div class="composer-bar">
+        <div class="composer-left">
+          <button id="agentTrigger" class="agent-trigger" title="Switch agent or speed tier">
+            <span id="agentDot" class="agent-dot dot-agy"></span>
+            <span id="agentTriggerLabel" class="agent-trigger-label">Claude Code<span class="agent-trigger-tier">Sonnet</span></span>
+            <span class="chevron">▾</span>
+          </button>
+        </div>
+        <div class="composer-right">
+          <button id="captureBtn" class="composer-icon-btn" title="Capture live PCB / Schematic view">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          </button>
+          <button id="attachImgBtn" class="composer-icon-btn" title="Attach screenshot image (or Cmd+V / drag-drop)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+          </button>
+          <button id="sendBtn" class="send-circle" title="Send">→</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="imgLightbox" class="img-lightbox" title="Click to close"><img id="imgLightboxImg" src="" alt="Screenshot" /></div>
+<div id="svgLightbox" class="svg-lightbox">
+  <div class="svg-lightbox-bar">
+    <span id="svgLightboxTitle">SCH Preview</span>
+    <span class="svg-lightbox-controls">
+      <button id="svgZoomOut" class="svg-lb-btn" title="Zoom out">−</button>
+      <button id="svgZoomReset" class="svg-lb-btn" title="Reset zoom">100%</button>
+      <button id="svgZoomIn" class="svg-lb-btn" title="Zoom in">+</button>
+      <button id="svgLightboxClose" class="svg-lb-btn" title="Close">✕</button>
+    </span>
+  </div>
+  <div id="svgLightboxStage" class="svg-lightbox-stage">
+    <div id="svgLightboxInner" class="svg-lightbox-inner"></div>
+  </div>
+</div>
+
+<script>
+const params = new URLSearchParams(window.location.search);
+const activeEditor = (params.get('editor') || 'pcb').toLowerCase();
+const editorPillEl = document.getElementById('editorPill');
+if (activeEditor === 'schematic') {
+  editorPillEl.textContent = 'SCH';
+  editorPillEl.classList.add('sch');
+  editorPillEl.title = 'Docked in Schematic Editor (synced with PCB Editor)';
+} else {
+  editorPillEl.textContent = 'PCB';
+  editorPillEl.title = 'Docked in PCB Editor (synced with Schematic)';
+}
+
+const AGENT_META = {
+  'agy:fast':      { group: 'Antigravity', name: 'Antigravity', tier: 'Quick',    dot: 'dot-agy' },
+  'agy:smart':     { group: 'Antigravity', name: 'Antigravity', tier: 'Balanced', dot: 'dot-agy' },
+  'agy:deep':      { group: 'Antigravity', name: 'Antigravity', tier: 'Thorough', dot: 'dot-agy' },
+  'claude:haiku':  { group: 'Claude Code', name: 'Claude Code', tier: 'Quick',    dot: 'dot-claude' },
+  'claude:sonnet': { group: 'Claude Code', name: 'Claude Code', tier: 'Balanced', dot: 'dot-claude' },
+  'claude:opus':   { group: 'Claude Code', name: 'Claude Code', tier: 'Thorough', dot: 'dot-claude' },
+  'codex:default': { group: 'Codex CLI',   name: 'Codex',       tier: 'Default',  dot: 'dot-codex' },
+};
+
+const CLIENT_ID = 'c_' + Math.random().toString(36).slice(2, 10);
+
+const state = {
+  messages: [],
+  changes: [],
+  conversations: [],
+  activeLocalId: null,
+  confirmDeleteId: null,
+  showArchived: false,
+  agents: [],
+  selectedAgentId: localStorage.getItem('kicad_agent_profile') || 'agy:fast',
+  busy: false,
+  abortCtrl: null,
+  selectedRefs: [],
+  selectedCopper: [], // [{net, tracks, vias}]
+  attachments: [], // [{id, name, url, path}]
+  dismissedRefs: new Set(),
+  dismissedNets: new Set(),
+  expandTrayRefs: false,
+  expandTrayNets: false,
+  activeChangeId: null,
+  expandedReviews: new Set(),
+  expandedSwapIds: new Set(),
+  expandedSchPreviewIds: new Set(),
+  schPreviews: {}, // cid -> { loading, error, sheet, staged, before_svg, after_svg, mode: 'after'|'before' }
+  activeSwapFocus: null, // { changeId, net }
+  liveActivity: null,
+  mentionCatalog: [],
+  mentionsFetchedAt: 0,
+  mentionMatches: [],
+  mentionIndex: 0,
+  mentionRange: null,
+};
+
+function setTheme(isDark) {
+  document.body.classList.toggle('light', !isDark);
+}
+window.setTheme = setTheme;
+setTheme(params.get('theme') !== 'light');
+
+window.setBoardMentions = function(items) {
+  if (Array.isArray(items) && items.length > 3) {
+    state.mentionCatalog = items;
+    state.mentionsFetchedAt = Date.now();
+    if (state.mentionRange) checkMentionTrigger();
+  }
+};
+
+window.setSelectedItems = function(payload) {
+  const refs = Array.isArray(payload && payload.refs) ? payload.refs : [];
+  const copper = Array.isArray(payload && payload.copper) ? payload.copper : [];
+  const prevKey = state.selectedRefs.join(',') + '|' + state.selectedCopper.map(c => `${c.net}:${c.tracks}:${c.vias}`).join(',');
+  const nextKey = refs.join(',') + '|' + copper.map(c => `${c.net}:${c.tracks}:${c.vias}`).join(',');
+  if (prevKey !== nextKey) {
+    state.dismissedRefs.clear();
+    state.dismissedNets.clear();
+    state.expandTrayRefs = false;
+    state.expandTrayNets = false;
+    state.selectedRefs = refs;
+    state.selectedCopper = copper;
+    renderSelectionTray();
+  }
+};
+window.setSelectedFootprints = function(refs) {
+  window.setSelectedItems({ refs, copper: state.selectedCopper });
+};
+
+function activeSelectedRefs() {
+  return state.selectedRefs.filter(r => !state.dismissedRefs.has(r));
+}
+function activeSelectedCopper() {
+  return state.selectedCopper.filter(c => !state.dismissedNets.has(c.net));
+}
+function cleanShortNet(name, maxLen = 14) {
+  const clean = String(name || '').replace(/\{slash\}/g, '/');
+  return clean.length > maxLen ? (clean.slice(0, maxLen - 1) + '…') : clean;
+}
+function copperIconSvg(isViaOnly) {
+  if (isViaOnly) {
+    return `<svg class="net-glyph" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="6" r="4"/><circle cx="6" cy="6" r="1.4" fill="currentColor" stroke="none"/></svg>`;
+  }
+  return `<svg class="net-glyph" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="2.2" cy="9.2" r="1.3" fill="currentColor" stroke="none"/><path d="M2.8 8.6 L5.2 6.2 H8.5 L9.8 3.2"/><circle cx="9.8" cy="2.8" r="1.3" fill="currentColor" stroke="none"/></svg>`;
+}
+function formatCopperHtml(c) {
+  const icon = copperIconSvg(!(c.tracks > 0));
+  const total = (c.tracks || 0) + (c.vias || 0);
+  const label = esc(cleanShortNet(c.net, 14));
+  const count = total > 1 ? ` <span style="opacity:0.75;">×${total}</span>` : '';
+  return `${icon}<span>${label}${count}</span>`;
+}
+
+function renderSelectionTray() {
+  const tray = document.getElementById('selectionTray');
+  const refs = activeSelectedRefs();
+  const copper = activeSelectedCopper();
+  if (!refs.length && !copper.length) {
+    tray.classList.remove('visible');
+    tray.innerHTML = '';
+    return;
+  }
+  tray.classList.add('visible');
+  const MAX_REFS = 6;
+  const MAX_NETS = 3;
+  const parts = [];
+  const shownRefs = state.expandTrayRefs ? refs : refs.slice(0, MAX_REFS);
+  shownRefs.forEach(r => {
+    parts.push(`<span class="sel-pill">@${esc(r)} <span class="x" data-kind="ref" data-val="${esc(r)}">×</span></span>`);
+  });
+  if (refs.length > MAX_REFS) {
+    const lbl = state.expandTrayRefs ? 'less' : `+${refs.length - MAX_REFS} parts`;
+    parts.push(`<span class="overflow-pill" data-expand="refs" title="Click to toggle all selected parts">${lbl}</span>`);
+  }
+  const shownCopper = state.expandTrayNets ? copper : copper.slice(0, MAX_NETS);
+  shownCopper.forEach(c => {
+    const fullName = String(c.net || '').replace(/\{slash\}/g, '/');
+    parts.push(`<span class="sel-pill copper" title="${esc(fullName)} (${c.tracks} track, ${c.vias} via)">${formatCopperHtml(c)} <span class="x" data-kind="net" data-val="${esc(c.net)}">×</span></span>`);
+  });
+  if (copper.length > MAX_NETS) {
+    const lbl = state.expandTrayNets ? 'less' : `+${copper.length - MAX_NETS} nets`;
+    parts.push(`<span class="overflow-pill" data-expand="nets" title="Click to show all selected nets">${lbl}</span>`);
+  }
+  tray.innerHTML = parts.join('');
+  tray.querySelectorAll('.x').forEach(el => {
+    el.onclick = () => {
+      if (el.dataset.kind === 'ref') state.dismissedRefs.add(el.dataset.val);
+      else state.dismissedNets.add(el.dataset.val);
+      renderSelectionTray();
+    };
+  });
+  tray.querySelectorAll('.overflow-pill').forEach(el => {
+    el.onclick = () => {
+      if (el.dataset.expand === 'refs') state.expandTrayRefs = !state.expandTrayRefs;
+      else if (el.dataset.expand === 'nets') state.expandTrayNets = !state.expandTrayNets;
+      renderSelectionTray();
+    };
+  });
+}
+
+function esc(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function mdToHtml(md) {
+  let s = esc(md || '');
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<strong>$1</strong>');
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
+  const lines = s.split('\n');
+  let out = [], inList = false;
+  for (const line of lines) {
+    const t = line.trim();
+    if (t.startsWith('- ') || t.startsWith('* ')) {
+      if (!inList) { out.push('<ul>'); inList = true; }
+      out.push(`<li>${t.slice(2)}</li>`);
+    } else {
+      if (inList) { out.push('</ul>'); inList = false; }
+      if (t.startsWith('### ')) out.push(`<h4>${t.slice(4)}</h4>`);
+      else if (t.startsWith('## ')) out.push(`<h3>${t.slice(3)}</h3>`);
+      else if (t === '') out.push('');
+      else out.push(`<p>${line}</p>`);
+    }
+  }
+  if (inList) out.push('</ul>');
+  return out.join('');
+}
+
+const SWAP_PALETTE = [
+  { hex: '#f43f5e', rgb: '244, 63, 94',  dark: '#fda4af', light: '#be123c' }, // Rose
+  { hex: '#f97316', rgb: '249, 115, 22', dark: '#fdba74', light: '#c2410c' }, // Orange
+  { hex: '#eab308', rgb: '234, 179, 8',  dark: '#fde047', light: '#a16207' }, // Amber
+  { hex: '#22c55e', rgb: '34, 197, 94',  dark: '#86efac', light: '#15803d' }, // Green
+  { hex: '#14b8a6', rgb: '20, 184, 166', dark: '#5eead4', light: '#0f766e' }, // Teal
+  { hex: '#06b6d4', rgb: '6, 182, 212',  dark: '#67e8f9', light: '#0e7490' }, // Cyan
+  { hex: '#3b82f6', rgb: '59, 130, 246', dark: '#93c5fd', light: '#1d4ed8' }, // Blue
+  { hex: '#8b5cf6', rgb: '139, 92, 246', dark: '#c4b5fd', light: '#6d28d9' }, // Violet
+  { hex: '#d946ef', rgb: '217, 70, 239', dark: '#f0abfc', light: '#a21caf' }, // Fuchsia
+  { hex: '#ec4899', rgb: '236, 72, 153', dark: '#f9a8d4', light: '#be185d' }, // Pink
+  { hex: '#84cc16', rgb: '132, 204, 22', dark: '#bef264', light: '#4d7c0f' }, // Lime
+  { hex: '#0ea5e9', rgb: '14, 165, 233', dark: '#7dd3fc', light: '#0369a1' }, // Sky
+];
+
+function buildSwapColorMap(entries) {
+  const map = new Map();
+  const order = [];
+  (entries || []).forEach(e => {
+    [e.old_net, e.new_net].forEach(n => {
+      if (n && !map.has(n)) {
+        map.set(n, SWAP_PALETTE[order.length % SWAP_PALETTE.length]);
+        order.push(n);
+      }
+    });
+  });
+  return { map, order };
+}
+
+function focusSwapSignal(ch, netName) {
+  if (!ch || !netName) return;
+  const entries = ch.swap_entries || [];
+  const destEntry = entries.find(e => e.new_net === netName) || entries.find(e => e.old_net === netName);
+  state.activeSwapFocus = { changeId: ch.id, net: netName };
+  if (!destEntry) {
+    highlightOnPcb([], [netName], ch.id, []);
+    return;
+  }
+  // Pick the pin that CURRENTLY owns `netName` on the live PCB so KiCad's
+  // highlightNetSelection unambiguously lights up ONLY this single net on Schematic & PCB.
+  const isRejected = ch.status === 'rejected';
+  let livePin = '';
+  if (isRejected) {
+    const origEntry = entries.find(e => e.old_net === netName);
+    livePin = origEntry ? origEntry.pin : (destEntry.from_pin || destEntry.pin);
+  } else {
+    livePin = destEntry.new_net === netName ? destEntry.pin : (destEntry.to_pin || destEntry.pin);
+  }
+  const pins = livePin ? [{ ref: destEntry.ref, pins: [livePin] }] : [];
+  highlightOnPcb([], [netName], ch.id, pins, true);
+}
+
+function renderSwapDiffPanel(ch) {
+  const entries = ch.swap_entries || [];
+  if (!entries.length) return '';
+  const { map: colMap, order: netOrder } = buildSwapColorMap(entries);
+  const focused = (state.activeSwapFocus && state.activeSwapFocus.changeId === ch.id)
+    ? state.activeSwapFocus.net
+    : null;
+  const focusIdx = focused ? netOrder.indexOf(focused) : -1;
+  const multiRef = new Set(entries.map(e => e.ref)).size > 1;
+
+  // Header micro-bar with focused signal summary + 1-by-1 stepper
+  let hdrLeftHtml = `<span>Color = signal · click any net to cross-probe</span>`;
+  if (focused) {
+    const fc = colMap.get(focused) || SWAP_PALETTE[0];
+    const dest = entries.find(e => e.new_net === focused);
+    const orig = entries.find(e => e.old_net === focused);
+    const fromTxt = orig ? `${orig.pin}${orig.pin_name ? ' ' + orig.pin_name : ''}` : (dest && dest.from_pin ? dest.from_pin : '?');
+    const toTxt = dest ? `${dest.pin}${dest.pin_name ? ' ' + dest.pin_name : ''}` : '?';
+    hdrLeftHtml = `<span class="swap-focus-dot" style="background:${fc.hex};"></span>`
+      + `<span class="swap-focus-title" style="--sw-dark:${fc.dark};--sw-light:${fc.light};" title="${esc(focused)}">${esc(focused)}</span>`
+      + `<span>.${esc(fromTxt)} → .${esc(toTxt)}</span>`;
+  }
+  const stepLabel = focusIdx >= 0 ? `${focusIdx + 1}/${netOrder.length}` : `0/${netOrder.length}`;
+  const clearBtn = focused
+    ? `<button class="swap-step-btn swap-clear-btn" data-cid="${esc(ch.id)}" title="Show all swapped signals">All</button>`
+    : '';
+
+  // Before -> After color-coded Bezier SVG
+  const rowH = 19;
+  const padTop = 10;
+  const svgH = entries.length * rowH + padTop + 3;
+  const pinRowIdx = new Map();
+  entries.forEach((e, idx) => pinRowIdx.set(`${e.ref}:${e.pin}`, idx));
+
+  const bgPaths = [];
+  const fgPaths = [];
+  entries.forEach((e, dstIdx) => {
+    const net = e.new_net;
+    if (!net) return;
+    const srcIdx = e.from_pin ? pinRowIdx.get(`${e.ref}:${e.from_pin}`) : undefined;
+    if (srcIdx === undefined) return;
+    const col = colMap.get(net) || SWAP_PALETTE[0];
+    const y1 = padTop + srcIdx * rowH;
+    const y2 = padTop + dstIdx * rowH;
+    const isHit = focused === net;
+    const op = focused ? (isHit ? '1' : '0.14') : '0.78';
+    const sw = isHit ? '2.4' : (focused ? '1.15' : '1.5');
+    const d = `M 105 ${y1} C 134 ${y1}, 142 ${y2}, 168 ${y2}`;
+    const tip = `<polygon points="171,${y2} 165.5,${y2 - 2.6} 165.5,${y2 + 2.6}" fill="${col.hex}" opacity="${op}"/>`;
+    const grp = `<g class="swap-svg-hit" data-cid="${esc(ch.id)}" data-net="${esc(net)}">`
+      + `<title>${esc(net)}: ${esc(e.ref)}.${esc(e.from_pin)} → ${esc(e.ref)}.${esc(e.pin)} (click to highlight)</title>`
+      + `<path d="${d}" fill="none" stroke="${col.hex}" stroke-width="${sw}" stroke-linecap="round" opacity="${op}"/>`
+      + tip
+      + `<path d="${d}" fill="none" stroke="transparent" stroke-width="9"/>`
+      + `</g>`;
+    if (isHit) fgPaths.push(grp);
+    else bgPaths.push(grp);
+  });
+
+  const nodesSvg = entries.map((e, idx) => {
+    const y = padTop + idx * rowH;
+    const cOld = colMap.get(e.old_net) || SWAP_PALETTE[0];
+    const cNew = colMap.get(e.new_net) || SWAP_PALETTE[0];
+    const oldDim = focused && focused !== e.old_net ? ' opacity="0.28"' : '';
+    const newDim = focused && focused !== e.new_net ? ' opacity="0.28"' : '';
+    const oldShort = cleanShortNet(e.old_net || 'NC', 12);
+    const newShort = cleanShortNet(e.new_net || 'NC', 12);
+    const leftNode = `<g class="swap-svg-hit" data-cid="${esc(ch.id)}" data-net="${esc(e.old_net)}"${oldDim}>`
+      + `<title>Before on ${esc(e.ref)}.${esc(e.pin)}${e.pin_name ? ' (' + esc(e.pin_name) + ')' : ''}: ${esc(e.old_net)} (click to highlight)</title>`
+      + `<text x="16" y="${y + 3}" text-anchor="end" class="swap-svg-pin">${esc(e.pin)}</text>`
+      + `<text x="95" y="${y + 3}" text-anchor="end" class="swap-svg-lbl" style="--sw-dark:${cOld.dark};--sw-light:${cOld.light};">${esc(oldShort)}</text>`
+      + `<circle cx="102" cy="${y}" r="3" fill="${cOld.hex}"/>`
+      + `</g>`;
+    const rightNode = `<g class="swap-svg-hit" data-cid="${esc(ch.id)}" data-net="${esc(e.new_net)}"${newDim}>`
+      + `<title>After on ${esc(e.ref)}.${esc(e.pin)}${e.pin_name ? ' (' + esc(e.pin_name) + ')' : ''}: ${esc(e.new_net)} (click to highlight)</title>`
+      + `<circle cx="174" cy="${y}" r="3" fill="${cNew.hex}"/>`
+      + `<text x="181" y="${y + 3}" text-anchor="start" class="swap-svg-lbl" style="--sw-dark:${cNew.dark};--sw-light:${cNew.light};">${esc(newShort)}</text>`
+      + `<text x="274" y="${y + 3}" text-anchor="end" class="swap-svg-pin">${esc(e.pin)}</text>`
+      + `</g>`;
+    return leftNode + rightNode;
+  }).join('');
+
+  const svgHtml = `<div class="swap-svg-wrap">
+    <div class="swap-svg-cols"><span>Before</span><span>After</span></div>
+    <svg class="swap-svg" viewBox="0 0 276 ${svgH}" xmlns="http://www.w3.org/2000/svg">
+      ${bgPaths.join('')}
+      ${fgPaths.join('')}
+      ${nodesSvg}
+    </svg>
+  </div>`;
+
+  // Compact color-coded per-pin swap rows
+  const tableRows = entries.map(e => {
+    const cOld = colMap.get(e.old_net) || SWAP_PALETTE[0];
+    const cNew = colMap.get(e.new_net) || SWAP_PALETTE[0];
+    const isRowFocus = focused && (focused === e.new_net || focused === e.old_net);
+    const isDim = focused && !isRowFocus;
+    const focusCol = (focused === e.old_net) ? cOld : cNew;
+    const pinPrefix = multiRef ? `${e.ref}.` : '';
+    const ioTag = e.pin_name ? `<span class="swap-pin-io">${esc(e.pin_name)}</span>` : '';
+    const fromTag = e.from_pin ? `<span class="swap-from-pin" title="Moved from pin ${esc(e.from_pin)}">←.${esc(e.from_pin)}</span>` : '';
+    return `<div class="swap-item-row${isRowFocus ? ' focused' : ''}${isDim ? ' dimmed' : ''}" data-cid="${esc(ch.id)}" data-net="${esc(e.new_net)}" style="--sw-rgb:${focusCol.rgb};" title="Click to highlight ${esc(e.new_net)} on Schematic &amp; PCB">
+      <span class="swap-pin-id" title="${esc(e.ref)} pin ${esc(e.pin)}${e.pin_name ? ' (' + esc(e.pin_name) + ')' : ''}">${esc(pinPrefix + e.pin)}${ioTag}</span>
+      <span class="swap-net-chip" data-cid="${esc(ch.id)}" data-net="${esc(e.old_net)}" style="--sw-hex:${cOld.hex};--sw-rgb:${cOld.rgb};--sw-dark:${cOld.dark};--sw-light:${cOld.light};" title="Old net: ${esc(e.old_net)} (moved to .${esc(e.to_pin || '?')}) — click to highlight"><span class="swap-net-dot"></span>${esc(cleanShortNet(e.old_net || 'NC', 13))}</span>
+      <span class="swap-arrow">→</span>
+      <span class="swap-net-chip" data-cid="${esc(ch.id)}" data-net="${esc(e.new_net)}" style="--sw-hex:${cNew.hex};--sw-rgb:${cNew.rgb};--sw-dark:${cNew.dark};--sw-light:${cNew.light};" title="New net: ${esc(e.new_net)} (from .${esc(e.from_pin || '?')}) — click to highlight"><span class="swap-net-dot"></span>${esc(cleanShortNet(e.new_net || 'NC', 13))}</span>
+      ${fromTag}
+    </div>`;
+  }).join('');
+
+  return `<div class="swap-diff-panel" data-cid="${esc(ch.id)}">
+    <div class="swap-diff-hdr">
+      <span class="swap-diff-hdr-left">${hdrLeftHtml}</span>
+      <span class="swap-stepper">
+        ${clearBtn}
+        <button class="swap-step-btn swap-step-prev" data-cid="${esc(ch.id)}" title="Previous swapped signal">◂</button>
+        <span class="swap-step-idx">${stepLabel}</span>
+        <button class="swap-step-btn swap-step-next" data-cid="${esc(ch.id)}" title="Next swapped signal">▸</button>
+      </span>
+    </div>
+    ${svgHtml}
+    <div class="swap-table">${tableRows}</div>
+  </div>`;
+}
+
+async function toggleSchematicPreview(msgKey) {
+  if (state.expandedSchPreviewIds.has(msgKey)) {
+    state.expandedSchPreviewIds.delete(msgKey);
+    renderMessages();
+    return;
+  }
+  // Only allow 1 SVG preview open at a time
+  state.expandedSchPreviewIds.clear();
+  state.expandedSchPreviewIds.add(msgKey);
+  const existing = state.schPreviews[msgKey];
+  if (existing && existing.after_svg) {
+    renderMessages();
+    return;
+  }
+  state.schPreviews[msgKey] = { loading: true };
+  renderMessages();
+  try {
+    const res = await (await fetch(`/messages/${encodeURIComponent(msgKey)}/schematic-preview`)).json();
+    if (res && res.ok) {
+      state.schPreviews[msgKey] = { ...res, loading: false };
+    } else {
+      state.schPreviews[msgKey] = { loading: false, error: (res && res.error) || 'Preview unavailable' };
+    }
+  } catch (err) {
+    state.schPreviews[msgKey] = { loading: false, error: String(err) };
+  }
+  renderMessages();
+}
+
+let _svgLbZoom = 1.0;
+function openSvgLightbox(svgHtml, title) {
+  _svgLbZoom = 1.0;
+  document.getElementById('svgLightboxTitle').textContent = title || 'SCH Preview';
+  const inner = document.getElementById('svgLightboxInner');
+  inner.innerHTML = svgHtml || '';
+  inner.style.transform = 'scale(1)';
+  inner.style.width = '100%';
+  document.getElementById('svgZoomReset').textContent = '100%';
+  document.getElementById('svgLightbox').classList.add('visible');
+}
+function setSvgLightboxZoom(z) {
+  _svgLbZoom = Math.max(0.5, Math.min(4.0, z));
+  const inner = document.getElementById('svgLightboxInner');
+  inner.style.width = `${Math.round(_svgLbZoom * 100)}%`;
+  document.getElementById('svgZoomReset').textContent = `${Math.round(_svgLbZoom * 100)}%`;
+}
+document.getElementById('svgZoomIn').onclick = () => setSvgLightboxZoom(_svgLbZoom + 0.35);
+document.getElementById('svgZoomOut').onclick = () => setSvgLightboxZoom(_svgLbZoom - 0.35);
+document.getElementById('svgZoomReset').onclick = () => setSvgLightboxZoom(1.0);
+document.getElementById('svgLightboxClose').onclick = () => document.getElementById('svgLightbox').classList.remove('visible');
+document.getElementById('svgLightbox').onclick = (e) => {
+  if (e.target.id === 'svgLightbox') document.getElementById('svgLightbox').classList.remove('visible');
+};
+
+function renderSchPreviewBox(msgKey) {
+  const pv = state.schPreviews[msgKey] || { loading: true };
+  const sheetLbl = pv.sheet ? esc(pv.sheet) : 'Schematic';
+  const stagedTag = pv.staged ? ' · staged' : '';
+  let bodyHtml = '';
+  if (pv.loading) {
+    bodyHtml = `<div class="sch-preview-status">Rendering KiCad schematic SVG…</div>`;
+  } else if (pv.error) {
+    bodyHtml = `<div class="sch-preview-status" style="color:var(--err-fg);">${esc(pv.error)}</div>`;
+  } else {
+    const svg = pv.after_svg || '';
+    bodyHtml = `<div class="sch-preview-canvas" data-msgid="${esc(msgKey)}" title="Click to open full-screen zoom">${svg}</div>`;
+  }
+  return `<div class="sch-preview-box" data-msgid="${esc(msgKey)}">
+    <div class="sch-preview-hdr">
+      <span>SCH Preview · ${sheetLbl}${stagedTag}</span>
+      <span style="font-size:9.5px;opacity:0.75;">Click to zoom</span>
+    </div>
+    ${bodyHtml}
+  </div>`;
+}
+
+async function highlightOnPcb(refs, nets, changeId = null, pins = null, rerender = false) {
+  state.activeChangeId = changeId;
+  if (rerender) {
+    renderReviewTray();
+  } else {
+    document.querySelectorAll('.msg-review-card .change-row').forEach(r => {
+      r.classList.toggle('active', Boolean(changeId && r.dataset.id === changeId));
+    });
+  }
+  try {
+    await fetch('/highlight', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ refs: refs || [], nets: nets || [], pins: pins || [] }),
+    });
+  } catch (_) {}
+}
+
+// ---------------------------------------------------------------------------
+// Conversations Popover (Switch, Inline Rename, Archive/Unarchive, Delete)
+// ---------------------------------------------------------------------------
+function closeAllPopovers() {
+  state.confirmDeleteId = null;
+  document.getElementById('convoPopover').classList.remove('visible');
+  document.getElementById('agentPopover').classList.remove('visible');
+}
+
+function renderConvoPopover() {
+  const activeConvos = state.conversations.filter(c => !c.archived);
+  const archivedConvos = state.conversations.filter(c => c.archived);
+  const cur = state.conversations.find(c => c.local_id === state.activeLocalId);
+  document.getElementById('convoTitleText').textContent = cur ? cur.title : 'New chat';
+  document.getElementById('convoTotalCount').textContent = String(activeConvos.length);
+
+  const rowHtml = (c, isArch) => {
+    const act = c.local_id === state.activeLocalId ? ' active' : '';
+    const archTitle = isArch ? 'Restore from archive' : 'Archive';
+    const archIcon = isArch ? '↩' : '▭';
+    const delControl = state.confirmDeleteId === c.local_id
+      ? `<button class="confirm-del-btn act-confirm-delete" data-id="${esc(c.local_id)}" title="Click to permanently delete">Delete?</button>`
+      : `<button class="mini-act danger act-delete" data-id="${esc(c.local_id)}" title="Delete">✕</button>`;
+    return `<div class="convo-row${act}" data-id="${esc(c.local_id)}">
+      <span class="convo-row-title">${esc(c.title)}</span>
+      <span class="convo-row-actions">
+        <button class="mini-act act-rename" data-id="${esc(c.local_id)}" title="Rename">✎</button>
+        <button class="mini-act act-archive" data-id="${esc(c.local_id)}" data-arch="${isArch ? '0' : '1'}" title="${archTitle}">${archIcon}</button>
+        ${delControl}
+      </span>
+    </div>`;
+  };
+
+  const listEl = document.getElementById('convoList');
+  listEl.innerHTML = activeConvos.length
+    ? activeConvos.map(c => rowHtml(c, false)).join('')
+    : `<div style="padding:8px;color:var(--muted);font-size:11px;">No active chats</div>`;
+
+  const archToggle = document.getElementById('archivedToggle');
+  const archList = document.getElementById('archivedList');
+  if (archivedConvos.length) {
+    archToggle.style.display = 'flex';
+    document.getElementById('archivedToggleLabel').textContent = `Archived (${archivedConvos.length})`;
+    document.getElementById('archivedChevron').textContent = state.showArchived ? '▾' : '▸';
+    archList.style.display = state.showArchived ? 'block' : 'none';
+    archList.innerHTML = archivedConvos.map(c => rowHtml(c, true)).join('');
+  } else {
+    archToggle.style.display = 'none';
+    archList.style.display = 'none';
+  }
+
+  document.querySelectorAll('.convo-row').forEach(row => {
+    row.onclick = async (e) => {
+      if (e.target.closest('.mini-act')) return;
+      closeAllPopovers();
+      await selectConvoById(row.dataset.id);
+    };
+  });
+  document.querySelectorAll('.act-rename').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.id;
+      closeAllPopovers();
+      if (id !== state.activeLocalId) {
+        selectConvoById(id).then(() => beginInlineRename());
+      } else {
+        beginInlineRename();
+      }
+    };
+  });
+  document.querySelectorAll('.act-archive').forEach(btn => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.id;
+      const archived = btn.dataset.arch === '1';
+      await fetch('/conversations/archive', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ local_id: id, archived }),
+      });
+      await refreshHistory(true);
+    };
+  });
+  document.querySelectorAll('.act-delete').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      state.confirmDeleteId = btn.dataset.id;
+      renderConvoPopover();
+    };
+  });
+  document.querySelectorAll('.act-confirm-delete').forEach(btn => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      state.confirmDeleteId = null;
+      await fetch('/conversations/delete', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ local_id: btn.dataset.id }),
+      });
+      await refreshHistory(true);
+    };
+  });
+}
+
+function beginInlineRename() {
+  if (!state.activeLocalId) return;
+  const cur = state.conversations.find(c => c.local_id === state.activeLocalId);
+  const trigger = document.getElementById('convoTrigger');
+  const inp = document.getElementById('convoRenameInput');
+  trigger.style.display = 'none';
+  inp.value = cur ? cur.title : '';
+  inp.classList.add('visible');
+  inp.focus();
+  inp.select();
+}
+
+async function commitInlineRename(save) {
+  const trigger = document.getElementById('convoTrigger');
+  const inp = document.getElementById('convoRenameInput');
+  if (!inp.classList.contains('visible')) return;
+  const nextTitle = inp.value.trim();
+  inp.classList.remove('visible');
+  trigger.style.display = 'flex';
+  if (save && nextTitle && state.activeLocalId) {
+    await fetch('/conversations/rename', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ local_id: state.activeLocalId, title: nextTitle }),
+    });
+    await refreshHistory(false);
+  }
+}
+
+async function selectConvoById(localId) {
+  if (state.busy || !localId) return;
+  const convo = await (await fetch('/conversations/select', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ local_id: localId }),
+  })).json();
+  state.activeLocalId = convo.local_id;
+  state.messages = convo.messages || [];
+  state.changes = convo.changes || [];
+  state.activeChangeId = null;
+  state.expandedSwapIds.clear();
+  state.activeSwapFocus = null;
+  renderConvoPopover();
+  renderMessages();
+  renderReviewTray();
+}
+
+// ---------------------------------------------------------------------------
+// Custom Floating Agent / Tier Popover
+// ---------------------------------------------------------------------------
+function renderAgentSelector() {
+  const meta = AGENT_META[state.selectedAgentId] || AGENT_META['agy:fast'];
+  const dotEl = document.getElementById('agentDot');
+  dotEl.className = `agent-dot ${meta.dot}`;
+  document.getElementById('agentTriggerLabel').innerHTML =
+    `${esc(meta.name)}<span class="agent-trigger-tier">${esc(meta.tier)}</span>`;
+
+  const list = document.getElementById('agentPopList');
+  const groups = {};
+  (state.agents || []).forEach(a => {
+    const m = AGENT_META[a.id] || { group: 'Other', name: a.label, tier: '', dot: 'dot-agy' };
+    (groups[m.group] = groups[m.group] || []).push({ ...a, meta: m });
+  });
+  const html = [];
+  Object.entries(groups).forEach(([gname, items]) => {
+    html.push(`<div class="agent-group-label">${esc(gname)}</div>`);
+    items.forEach(a => {
+      const act = a.id === state.selectedAgentId ? ' active' : '';
+      const dis = a.available ? '' : ' disabled';
+      const sub = a.available ? a.meta.tier : 'Not installed';
+      const chk = a.id === state.selectedAgentId ? '✓' : '';
+      html.push(
+        `<div class="agent-option${act}${dis}" data-id="${esc(a.id)}" data-avail="${a.available ? '1' : '0'}">
+          <span class="agent-opt-left">
+            <span class="agent-dot ${a.meta.dot}"></span>
+            <span class="agent-opt-name">${esc(a.meta.name)}</span>
+            <span class="agent-opt-tier">${esc(sub)}</span>
+          </span>
+          <span class="agent-opt-check">${chk}</span>
+        </div>`
+      );
+    });
+  });
+  list.innerHTML = html.join('');
+  list.querySelectorAll('.agent-option').forEach(el => {
+    el.onclick = () => {
+      if (el.dataset.avail !== '1') return;
+      state.selectedAgentId = el.dataset.id;
+      localStorage.setItem('kicad_agent_profile', state.selectedAgentId);
+      renderAgentSelector();
+      closeAllPopovers();
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Messages & Review Changes
+// ---------------------------------------------------------------------------
+function renderMessages(forceScroll = false) {
+  const el = document.getElementById('messages');
+  const nearBottom = forceScroll || (el.scrollHeight - el.scrollTop - el.clientHeight < 60);
+  const prevScrollTop = el.scrollTop;
+  const savedReviewScrolls = {};
+  el.querySelectorAll('.msg-review-card').forEach(card => {
+    const rl = card.querySelector('.review-list');
+    if (card.dataset.msgid && rl) savedReviewScrolls[card.dataset.msgid] = rl.scrollTop;
+  });
+  if (!state.messages.length) {
+    el.innerHTML = `<div class="empty-state">Highlight components on your PCB or type <strong>@</strong> to mention parts, nets, or <strong>@DRC</strong>.<br>All edits support Review Changes &amp; <strong>Cmd+Z</strong>.</div>`;
+    return;
+  }
+  const htmlParts = [];
+  state.messages.forEach((m, idx) => {
+    const isLast = idx === state.messages.length - 1;
+    if (m.role === 'user') {
+      const chipEls = [];
+      (m.refs || []).slice(0, 6).forEach(r => chipEls.push(`<span class="ref-chip" data-ref="${esc(r)}">@${esc(r)}</span>`));
+      if ((m.refs || []).length > 6) chipEls.push(`<span class="overflow-pill">+${m.refs.length - 6} parts</span>`);
+      (m.copper || []).slice(0, 3).forEach(c => {
+        const fullName = String(c.net || '').replace(/\{slash\}/g, '/');
+        chipEls.push(`<span class="copper-chip" data-net="${esc(c.net)}" title="${esc(fullName)}">${formatCopperHtml(c)}</span>`);
+      });
+      if ((m.copper || []).length > 3) chipEls.push(`<span class="overflow-pill">+${m.copper.length - 3} nets</span>`);
+      const chips = chipEls.length ? `<div class="bubble-chips">${chipEls.join('')}</div>` : '';
+      const imgs = (m.attachments && m.attachments.length)
+        ? `<div class="bubble-imgs">${m.attachments.map(a => `<img class="bubble-img" src="${esc(a.url)}" alt="${esc(a.name || 'Screenshot')}" title="Click to enlarge" />`).join('')}</div>`
+        : '';
+      htmlParts.push(`<div class="msg-user-wrap"><div class="msg-user">${chips}${imgs}${mdToHtml(m.text)}</div></div>`);
+    } else if (m.role === 'assistant') {
+      let stepBlock = '';
+      const steps = m.steps || [];
+      const reasoning = (m.reasoning || '').trim();
+      if (state.busy && isLast) {
+        const cur = state.liveActivity || 'Reasoning...';
+        const suffix = steps.length ? ` (${steps.length})` : '';
+        const liveThink = reasoning
+          ? `<div class="reasoning-box">${esc(reasoning.slice(-450))}</div>`
+          : '';
+        stepBlock = `<div class="activity-live"><span class="pulse-dot"></span><span>${esc(cur)}${suffix}</span></div>${liveThink}`;
+      } else if (steps.length || reasoning) {
+        const partsLbl = [];
+        if (reasoning) partsLbl.push('Reasoning');
+        if (steps.length) partsLbl.push(`${steps.length} step${steps.length === 1 ? '' : 's'}`);
+        const reasonHtml = reasoning ? `<div class="reasoning-box">${esc(reasoning)}</div>` : '';
+        const stepsHtml = steps.length ? `<div class="steps-list">${steps.map(st => `<div>${esc(st)}</div>`).join('')}</div>` : '';
+        stepBlock = `<details class="steps-details"><summary>▸ ${partsLbl.join(' · ')}</summary>${reasonHtml}${stepsHtml}</details>`;
+      }
+      // Attach ONLY changes produced by this specific assistant response — and hide until the turn is DONE!
+      const msgKey = m.id || `m_${idx}`;
+      const lastAiIdx = state.messages.reduce((acc, mm, ii) => (mm.role === 'assistant' ? ii : acc), -1);
+      const isStreamingThisMsg = state.busy && isLast;
+      const msgChanges = isStreamingThisMsg ? [] : (state.changes || []).filter(ch =>
+        ch.msg_id ? (ch.msg_id === msgKey) : (idx === lastAiIdx)
+      ).slice().sort((a, b) => {
+        const rank = c => (c.badge === 'Swap' ? 0 : (c.badge === 'Move' ? 1 : (c.badge === 'SCH' ? 2 : 3)));
+        return rank(a) - rank(b);
+      });
+      let reviewCardHtml = '';
+      if (msgChanges.length) {
+        const isExpanded = state.expandedReviews.has(msgKey);
+        const chev = isExpanded ? '▾' : '▸';
+        const pendingCh = msgChanges.filter(ch => (ch.status || 'pending') === 'pending');
+        const acceptedCh = msgChanges.filter(ch => ch.status === 'accepted');
+        const rejectedCh = msgChanges.filter(ch => ch.status === 'rejected');
+        const allResolved = pendingCh.length === 0;
+        const hasSchChanges = msgChanges.some(ch => ch.badge === 'Swap' || ch.badge === 'SCH');
+        const isCardSvgOpen = hasSchChanges && state.expandedSchPreviewIds.has(msgKey);
+        const hasOpenSwap = msgChanges.some(ch => ch.swap_entries && ch.swap_entries.length && state.expandedSwapIds.has(ch.id));
+        const rowsHtml = msgChanges.map(ch => {
+          const st = ch.status || 'pending';
+          const act = ch.id === state.activeChangeId ? ' active' : '';
+          const stCls = st === 'rejected' ? ' is-rejected' : (st === 'accepted' ? ' is-accepted' : '');
+          const hasSwapDiff = Array.isArray(ch.swap_entries) && ch.swap_entries.length > 0;
+          const isSwapOpen = hasSwapDiff && state.expandedSwapIds.has(ch.id);
+          let rowRight = '';
+          const isSchTouch = (ch.badge === 'Swap' || ch.badge === 'SCH');
+          const reloadBtn = isSchTouch
+            ? `<button class="row-btn reload-sch" data-id="${esc(ch.id)}" title="Reload Schematic Editor (File → Revert) to show updated schematic labels">↻</button>`
+            : '';
+          if (st === 'pending') {
+            rowRight = `<span class="row-actions">
+              ${reloadBtn}
+              <button class="row-btn approve" data-id="${esc(ch.id)}" title="Accept">✓</button>
+              <button class="row-btn reject" data-id="${esc(ch.id)}" title="Reject (revert)">✕</button>
+            </span>`;
+          } else if (st === 'accepted') {
+            rowRight = `<span class="row-actions">${reloadBtn}<span class="review-status-pill accepted">Accepted</span></span>`;
+          } else {
+            const lbl = ch.rejected_reason === 'Discarded in KiCad' ? 'Discarded' : 'Rejected';
+            rowRight = `<span class="row-actions">${reloadBtn}<span class="review-status-pill rejected" title="${esc(ch.rejected_reason || 'Rejected')}">${lbl}</span></span>`;
+          }
+          const swapChev = hasSwapDiff ? `<span class="swap-chev">${isSwapOpen ? '▾' : '▸'}</span>` : '';
+          const rowTitle = hasSwapDiff
+            ? 'Click to inspect color-coded pin-swap map & cross-probe individual nets'
+            : 'Click to highlight on PCB / Schematic';
+          const swapDiffHtml = isSwapOpen ? renderSwapDiffPanel(ch) : '';
+          return `<div class="change-row${act}${stCls}" data-id="${esc(ch.id)}" title="${rowTitle}">
+            ${swapChev}
+            <span class="change-badge">${esc(ch.badge || 'Edit')}</span>
+            <span class="change-label">${esc(ch.label)}</span>
+            ${rowRight}
+          </div>${swapDiffHtml}`;
+        }).join('');
+
+        const hdrSvgBtn = hasSchChanges
+          ? `<button class="row-btn sch-prev-btn${isCardSvgOpen ? ' open' : ''}" data-msgid="${esc(msgKey)}" title="Preview all schematic changes in this response as a cropped SVG">SVG</button>`
+          : '';
+        let hdrLeft = '';
+        let hdrRight = '';
+        if (!allResolved) {
+          hdrLeft = `<span>${chev}</span><span>Review Changes</span><span class="review-count">${pendingCh.length}</span>`;
+          hdrRight = `${hdrSvgBtn}<button class="review-accept-all msg-accept-all" data-msgid="${esc(msgKey)}" title="Accept changes from this response">Accept</button>
+            <button class="review-reject-all msg-reject-all" data-msgid="${esc(msgKey)}" title="Reject &amp; revert changes from this response">Reject</button>`;
+        } else {
+          const nTotal = msgChanges.length;
+          hdrLeft = `<span>${chev}</span><span>${nTotal} change${nTotal === 1 ? '' : 's'}</span>`;
+          const pills = [];
+          if (acceptedCh.length && !rejectedCh.length) {
+            pills.push(`<span class="review-status-pill accepted">Accepted</span>`);
+          } else if (rejectedCh.length && !acceptedCh.length) {
+            const discarded = rejectedCh.some(c => c.rejected_reason === 'Discarded in KiCad');
+            pills.push(`<span class="review-status-pill rejected">${discarded ? 'Rejected · Discarded in KiCad' : 'Rejected'}</span>`);
+          } else {
+            if (acceptedCh.length) pills.push(`<span class="review-status-pill accepted">${acceptedCh.length} accepted</span>`);
+            if (rejectedCh.length) pills.push(`<span class="review-status-pill rejected">${rejectedCh.length} rejected</span>`);
+          }
+          hdrRight = `${hdrSvgBtn}${pills.join('')}`;
+        }
+        const cardSvgHtml = isCardSvgOpen ? renderSchPreviewBox(msgKey) : '';
+        reviewCardHtml = `<div class="msg-review-card${allResolved ? ' resolved' : ''}" data-msgid="${esc(msgKey)}">
+          <div class="review-header" data-msgid="${esc(msgKey)}">
+            <div class="review-header-left">${hdrLeft}</div>
+            <div class="review-actions">${hdrRight}</div>
+          </div>
+          ${cardSvgHtml}
+          <div class="review-list${isExpanded ? '' : ' collapsed'}${hasOpenSwap ? ' has-swap-open' : ''}">${rowsHtml}</div>
+        </div>`;
+      }
+      htmlParts.push(`<div class="msg-ai">${stepBlock}${mdToHtml(m.text)}${reviewCardHtml}</div>`);
+    } else {
+      htmlParts.push(`<div class="msg-err">${esc(m.text)}</div>`);
+    }
+  });
+  el.innerHTML = htmlParts.join('');
+  el.querySelectorAll('.ref-chip').forEach(chip => {
+    chip.onclick = () => highlightOnPcb([chip.dataset.ref], []);
+  });
+  el.querySelectorAll('.copper-chip').forEach(chip => {
+    chip.onclick = () => highlightOnPcb([], [chip.dataset.net]);
+  });
+  el.querySelectorAll('.bubble-img').forEach(img => {
+    img.onclick = () => {
+      document.getElementById('imgLightboxImg').src = img.src;
+      document.getElementById('imgLightbox').classList.add('visible');
+    };
+  });
+  // Wire inline per-response Review Changes controls
+  el.querySelectorAll('.msg-review-card .review-header').forEach(hdr => {
+    hdr.onclick = (e) => {
+      if (e.target.closest('.review-actions')) return;
+      const mid = hdr.dataset.msgid;
+      if (state.expandedReviews.has(mid)) {
+        state.expandedReviews.delete(mid);
+      } else {
+        state.expandedReviews.add(mid);
+        // Auto-open color-coded pin-swap diff panels when expanding a card with swaps
+        (state.changes || []).forEach(ch => {
+          const chKey = ch.msg_id || mid;
+          if (chKey === mid && Array.isArray(ch.swap_entries) && ch.swap_entries.length) {
+            state.expandedSwapIds.add(ch.id);
+          }
+        });
+      }
+      renderMessages();
+    };
+  });
+  el.querySelectorAll('.msg-review-card .change-row').forEach(row => {
+    row.onclick = (e) => {
+      if (e.target.closest('.row-btn')) return;
+      const ch = state.changes.find(c => c.id === row.dataset.id);
+      if (!ch) return;
+      if (Array.isArray(ch.swap_entries) && ch.swap_entries.length) {
+        const opening = !state.expandedSwapIds.has(ch.id);
+        if (opening) state.expandedSwapIds.add(ch.id);
+        else state.expandedSwapIds.delete(ch.id);
+        if (state.activeSwapFocus && state.activeSwapFocus.changeId === ch.id && !opening) {
+          state.activeSwapFocus = null;
+        }
+        // Highlight the IC symbol itself when opening/closing the overview (avoid randomly lighting 1 of 12 nets)
+        highlightOnPcb(ch.refs || [], [], ch.id, [], true);
+        return;
+      }
+      highlightOnPcb(ch.refs, ch.nets, ch.id, ch.pins || []);
+    };
+  });
+  // Wire color-coded Pin-Swap Diff SVG paths, nodes, per-pin chips, and 1-by-1 stepper
+  el.querySelectorAll('.swap-svg-hit').forEach(node => {
+    node.onclick = (e) => {
+      e.stopPropagation();
+      const ch = state.changes.find(c => c.id === node.dataset.cid);
+      const net = node.dataset.net;
+      if (ch && net) focusSwapSignal(ch, net);
+    };
+  });
+  el.querySelectorAll('.swap-net-chip').forEach(chip => {
+    chip.onclick = (e) => {
+      e.stopPropagation();
+      const ch = state.changes.find(c => c.id === chip.dataset.cid);
+      const net = chip.dataset.net;
+      if (ch && net) focusSwapSignal(ch, net);
+    };
+  });
+  el.querySelectorAll('.swap-item-row').forEach(row => {
+    row.onclick = (e) => {
+      if (e.target.closest('.swap-net-chip')) return;
+      e.stopPropagation();
+      const ch = state.changes.find(c => c.id === row.dataset.cid);
+      const net = row.dataset.net;
+      if (ch && net) focusSwapSignal(ch, net);
+    };
+  });
+  el.querySelectorAll('.swap-clear-btn').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const ch = state.changes.find(c => c.id === btn.dataset.cid);
+      state.activeSwapFocus = null;
+      highlightOnPcb(ch ? (ch.refs || []) : [], [], ch ? ch.id : null, [], true);
+    };
+  });
+  el.querySelectorAll('.swap-step-prev, .swap-step-next').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const ch = state.changes.find(c => c.id === btn.dataset.cid);
+      if (!ch || !ch.swap_entries || !ch.swap_entries.length) return;
+      const { order } = buildSwapColorMap(ch.swap_entries);
+      if (!order.length) return;
+      const cur = (state.activeSwapFocus && state.activeSwapFocus.changeId === ch.id)
+        ? order.indexOf(state.activeSwapFocus.net)
+        : -1;
+      const delta = btn.classList.contains('swap-step-next') ? 1 : -1;
+      const nextIdx = cur < 0
+        ? (delta > 0 ? 0 : order.length - 1)
+        : (cur + delta + order.length) % order.length;
+      focusSwapSignal(ch, order[nextIdx]);
+    };
+  });
+  el.querySelectorAll('.msg-review-card .sch-prev-btn').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      toggleSchematicPreview(btn.dataset.msgid);
+    };
+  });
+  el.querySelectorAll('.sch-preview-canvas').forEach(cvs => {
+    cvs.onclick = (e) => {
+      e.stopPropagation();
+      const pv = state.schPreviews[cvs.dataset.msgid];
+      if (!pv || !pv.after_svg) return;
+      openSvgLightbox(pv.after_svg, `SCH Preview · ${pv.sheet || 'Schematic'}`);
+    };
+  });
+  el.querySelectorAll('.msg-review-card .row-btn.reload-sch').forEach(btn => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      try {
+        await fetch('/dock-bridge/reload-schematic', { method: 'POST' });
+      } catch (_) {}
+    };
+  });
+  el.querySelectorAll('.msg-review-card .row-btn.approve').forEach(btn => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.id;
+      const res = await (await fetch('/changes/approve', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ id }),
+      })).json();
+      state.changes = res.changes || [];
+      if (state.activeChangeId === id) state.activeChangeId = null;
+      renderMessages();
+    };
+  });
+  el.querySelectorAll('.msg-review-card .row-btn.reject').forEach(btn => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.id;
+      btn.disabled = true;
+      const res = await (await fetch('/changes/reject', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ id }),
+      })).json();
+      if (!res.ok && res.error) {
+        state.messages.push({ role: 'error', text: res.error });
+      }
+      state.changes = res.changes || [];
+      if (state.activeChangeId === id) state.activeChangeId = null;
+      renderMessages();
+    };
+  });
+  el.querySelectorAll('.msg-accept-all').forEach(btn => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const mid = btn.dataset.msgid;
+      const res = await (await fetch('/changes/accept_all', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ msg_id: mid }),
+      })).json();
+      state.changes = res.changes || [];
+      state.expandedReviews.delete(mid);
+      state.activeChangeId = null;
+      renderMessages();
+    };
+  });
+  el.querySelectorAll('.msg-reject-all').forEach(btn => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const mid = btn.dataset.msgid;
+      btn.disabled = true;
+      const res = await (await fetch('/changes/reject_all', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ msg_id: mid }),
+      })).json();
+      btn.disabled = false;
+      if (!res.ok && res.errors && res.errors.length) {
+        state.messages.push({ role: 'error', text: res.errors.join('; ') });
+      }
+      state.changes = res.changes || [];
+      state.expandedReviews.delete(mid);
+      state.activeChangeId = null;
+      renderMessages();
+    };
+  });
+  // Restore per-card review list scroll positions (sync + rAF for macOS WKWebView)
+  const restoreScrolls = () => {
+    el.querySelectorAll('.msg-review-card').forEach(card => {
+      const rl = card.querySelector('.review-list');
+      if (card.dataset.msgid && rl && savedReviewScrolls[card.dataset.msgid] !== undefined) {
+        rl.scrollTop = savedReviewScrolls[card.dataset.msgid];
+      }
+    });
+  };
+  restoreScrolls();
+  requestAnimationFrame(restoreScrolls);
+  if (nearBottom) {
+    el.scrollTop = el.scrollHeight;
+  } else {
+    el.scrollTop = prevScrollTop;
+  }
+}
+
+function renderReviewTray() {
+  renderMessages();
+}
+
+// ---------------------------------------------------------------------------
+// Live @mentions autocomplete (prefix-first, natural R1..R9..R10 order)
+// ---------------------------------------------------------------------------
+async function loadMentions(rerenderIfOpen = false) {
+  try {
+    const data = await (await fetch('/mentions')).json();
+    state.mentionCatalog = data.items || [];
+    state.mentionsFetchedAt = Date.now();
+    if (rerenderIfOpen && state.mentionRange) checkMentionTrigger();
+  } catch (_) {}
+}
+
+function closeMentionMenu() {
+  state.mentionMatches = [];
+  state.mentionRange = null;
+  document.getElementById('mentionMenu').classList.remove('visible');
+}
+
+function renderMentionMenu() {
+  const menu = document.getElementById('mentionMenu');
+  if (!state.mentionMatches.length) {
+    menu.classList.remove('visible');
+    return;
+  }
+  menu.classList.add('visible');
+  menu.innerHTML = state.mentionMatches.map((item, idx) =>
+    `<div class="mention-item${idx === state.mentionIndex ? ' selected' : ''}" data-idx="${idx}">
+      <span class="mention-left">
+        <span class="mention-kind">${esc(item.kind)}</span>
+        <span class="mention-token">@${esc(item.token)}</span>
+      </span>
+      <span class="mention-detail">${esc(item.detail || '')}</span>
+    </div>`
+  ).join('');
+  menu.querySelectorAll('.mention-item').forEach(el => {
+    el.onmousedown = (e) => {
+      e.preventDefault();
+      insertMention(state.mentionMatches[Number(el.dataset.idx)]);
+    };
+  });
+}
+
+function insertMention(item) {
+  if (!item || !state.mentionRange) return;
+  const input = document.getElementById('promptInput');
+  const val = input.value;
+  const { start, end } = state.mentionRange;
+  const inserted = `@${item.token} `;
+  input.value = val.slice(0, start) + inserted + val.slice(end);
+  const pos = start + inserted.length;
+  input.setSelectionRange(pos, pos);
+  closeMentionMenu();
+  input.focus();
+  if (item.kind === 'part') highlightOnPcb([item.token], []);
+  else if (item.kind === 'net') highlightOnPcb([], [item.token]);
+}
+
+function scoreMention(it, q) {
+  const tok = it.token.toLowerCase();
+  const det = (it.detail || '').toLowerCase();
+  if (!q) return it.kind === 'special' ? 0 : (it.kind === 'part' ? 1 : 2);
+  if (tok === q) return 0;
+  if (tok.startsWith(q)) return it.kind === 'part' ? 1 : (it.kind === 'net' ? 2 : 3);
+  if (tok.includes(q)) return it.kind === 'part' ? 4 : (it.kind === 'net' ? 5 : 6);
+  if (det.includes(q) && it.kind !== 'special') return 7;
+  return 99;
+}
+
+function checkMentionTrigger() {
+  const input = document.getElementById('promptInput');
+  const cursor = input.selectionStart;
+  const before = input.value.slice(0, cursor);
+  const match = before.match(/(^|\s)@([A-Za-z0-9_+\-\.\/]*)$/);
+  if (!match) {
+    closeMentionMenu();
+    return;
+  }
+  const q = match[2].toLowerCase();
+  state.mentionRange = { start: cursor - match[2].length - 1, end: cursor };
+  if (state.mentionCatalog.length <= 3 || (Date.now() - state.mentionsFetchedAt) > 15000) {
+    loadMentions(true);
+  }
+  const scored = [];
+  state.mentionCatalog.forEach((it, origIdx) => {
+    const sc = scoreMention(it, q);
+    if (sc < 99) scored.push({ it, sc, origIdx });
+  });
+  scored.sort((a, b) => (a.sc - b.sc) || (a.origIdx - b.origIdx));
+  state.mentionMatches = scored.slice(0, 12).map(x => x.it);
+  state.mentionIndex = 0;
+  renderMentionMenu();
+}
+
+// ---------------------------------------------------------------------------
+// Data Loading & Chat Streaming
+// ---------------------------------------------------------------------------
+async function loadAgents() {
+  try {
+    const data = await (await fetch('/agents')).json();
+    state.agents = data.agents || [];
+    const cur = state.agents.find(a => a.id === state.selectedAgentId && a.available);
+    if (!cur) {
+      const fallback = state.agents.find(a => a.available);
+      if (fallback) state.selectedAgentId = fallback.id;
+    }
+    renderAgentSelector();
+  } catch (_) {}
+}
+
+async function refreshHistory(loadActive = false) {
+  try {
+    const data = await (await fetch('/conversations')).json();
+    state.conversations = data.conversations || [];
+    state.activeLocalId = data.active_local_id;
+    renderConvoPopover();
+    if (loadActive && state.activeLocalId) {
+      const full = await (await fetch(`/conversations/${state.activeLocalId}`)).json();
+      state.messages = full.messages || [];
+      state.changes = full.changes || [];
+      renderMessages();
+      renderReviewTray();
+    }
+  } catch (_) {}
+}
+
+async function startNewChat() {
+  if (state.busy) return;
+  closeAllPopovers();
+  const convo = await (await fetch('/conversations/new', { method: 'POST' })).json();
+  state.activeLocalId = convo.local_id;
+  state.messages = [];
+  state.changes = [];
+  state.activeChangeId = null;
+  renderMessages();
+  renderReviewTray();
+  await refreshHistory(false);
+}
+
+function renderAttachmentTray() {
+  const tray = document.getElementById('attachmentTray');
+  if (!state.attachments.length) {
+    tray.classList.remove('visible');
+    tray.innerHTML = '';
+    return;
+  }
+  tray.classList.add('visible');
+  tray.innerHTML = state.attachments.map(a =>
+    `<div class="att-thumb" title="${esc(a.name || 'Screenshot')}">
+      <img src="${esc(a.url)}" alt="${esc(a.name || 'Screenshot')}" />
+      <button class="att-rm" data-id="${esc(a.id)}" title="Remove">×</button>
+    </div>`
+  ).join('');
+  tray.querySelectorAll('.att-rm').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      state.attachments = state.attachments.filter(a => a.id !== btn.dataset.id);
+      renderAttachmentTray();
+    };
+  });
+}
+
+async function uploadImageFile(file) {
+  if (!file || !file.type || !file.type.startsWith('image/')) return;
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+  if (!dataUrl) return;
+  try {
+    const res = await (await fetch('/attachments/upload', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ data_url: dataUrl, name: file.name || 'screenshot.png' }),
+    })).json();
+    if (res.ok && res.attachment) {
+      state.attachments.push(res.attachment);
+      renderAttachmentTray();
+    }
+  } catch (_) {}
+}
+
+async function captureActiveCanvas() {
+  const btn = document.getElementById('captureBtn');
+  btn.disabled = true;
+  try {
+    const res = await (await fetch('/capture', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ editor: activeEditor }),
+    })).json();
+    if (res.ok && res.attachment) {
+      state.attachments.push(res.attachment);
+      renderAttachmentTray();
+    } else if (res.error) {
+      state.messages.push({ role: 'error', text: `Capture failed: ${res.error}` });
+      renderMessages(true);
+    }
+  } catch (err) {
+    state.messages.push({ role: 'error', text: `Capture failed: ${err}` });
+    renderMessages(true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function applyStreamEvent(ev) {
+  let last = state.messages[state.messages.length - 1];
+  if ((!last || last.role !== 'assistant') && ['activity', 'reasoning', 'token'].includes(ev.type)) {
+    last = { role: 'assistant', text: '', reasoning: '', steps: [] };
+    state.messages.push(last);
+  }
+  if (ev.type === 'activity') {
+    if (ev.msg_id && last && !last.id) last.id = ev.msg_id;
+    state.liveActivity = ev.current || 'Working...';
+    if (Array.isArray(ev.steps)) last.steps = ev.steps;
+    renderMessages();
+  } else if (ev.type === 'reasoning') {
+    state.liveActivity = ev.current || 'Reasoning...';
+    last.reasoning = (last.reasoning || '') + (ev.text || '');
+    renderMessages();
+  } else if (ev.type === 'token') {
+    state.liveActivity = 'Writing...';
+    last.text += ev.text || '';
+    renderMessages();
+  } else if (ev.type === 'change' && ev.change) {
+    if (ev.change.msg_id && last && !last.id) last.id = ev.change.msg_id;
+    if (!state.changes.some(c => c.id === ev.change.id)) {
+      state.changes.push(ev.change);
+      renderMessages();
+    }
+  } else if (ev.type === 'error') {
+    state.messages.push({ role: 'error', text: ev.text || 'Error' });
+    renderMessages();
+  } else if (ev.type === 'done' || ev.type === 'cancelled') {
+    state.busy = false;
+    state.liveActivity = null;
+    setSendButtonMode(false);
+    renderMessages();
+    refreshHistory(false);
+  }
+}
+
+function connectLiveBus() {
+  try {
+    const es = new EventSource('/events');
+    es.onmessage = (msg) => {
+      let ev;
+      try { ev = JSON.parse(msg.data); } catch (_) { return; }
+      if (!ev || !ev.type) return;
+      // Live cross-editor selection sync (PCB <-> Schematic)
+      if (ev.type === 'selection') {
+        window.setSelectedItems({ refs: ev.refs || [], copper: ev.copper || [] });
+        return;
+      }
+      if (ev.type === 'changes_updated') {
+        if (!ev.local_id || ev.local_id === state.activeLocalId) {
+          state.changes = ev.changes || [];
+          renderReviewTray();
+        }
+        return;
+      }
+      if (ev.type === 'convo_changed') {
+        if (!state.busy) refreshHistory(true);
+        return;
+      }
+      // Ignore our own turn's mirrored events (already handled via POST /chat stream)
+      if (ev.sender_id && ev.sender_id === CLIENT_ID) return;
+      if (ev.type === 'turn_start') {
+        if (ev.local_id && ev.local_id !== state.activeLocalId) {
+          state.activeLocalId = ev.local_id;
+        }
+        state.busy = true;
+        state.liveActivity = 'Reasoning...';
+        setSendButtonMode(true);
+        if (ev.user_msg) state.messages.push(ev.user_msg);
+        state.messages.push({ id: ev.assistant_msg_id || null, role: 'assistant', text: '', reasoning: '', steps: [] });
+        renderMessages(true);
+        return;
+      }
+      applyStreamEvent(ev);
+    };
+    es.onerror = () => {
+      es.close();
+      setTimeout(connectLiveBus, 1500);
+    };
+  } catch (_) {}
+}
+
+function setSendButtonMode(isBusy) {
+  const btn = document.getElementById('sendBtn');
+  if (!btn) return;
+  btn.disabled = false;
+  if (isBusy) {
+    btn.classList.add('stop-mode');
+    btn.innerHTML = '<svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor"><rect x="1" y="1" width="8" height="8" rx="1.5"/></svg>';
+    btn.title = 'Stop generating';
+  } else {
+    btn.classList.remove('stop-mode');
+    btn.textContent = '→';
+    btn.title = 'Send';
+  }
+}
+
+async function cancelActiveTurn() {
+  if (!state.busy) return;
+  state.liveActivity = 'Stopping...';
+  renderMessages();
+  try {
+    await fetch('/chat/cancel', { method: 'POST' });
+  } catch (_) {}
+  if (state.abortCtrl) {
+    try { state.abortCtrl.abort(); } catch (_) {}
+    state.abortCtrl = null;
+  }
+  state.busy = false;
+  state.liveActivity = null;
+  setSendButtonMode(false);
+  renderMessages();
+  refreshHistory(false);
+}
+
+async function sendPrompt() {
+  const input = document.getElementById('promptInput');
+  const text = input.value.trim();
+  const attachments = state.attachments.slice();
+  if ((!text && !attachments.length) || state.busy) return;
+  closeMentionMenu();
+  closeAllPopovers();
+
+  const refs = activeSelectedRefs();
+  const copper = activeSelectedCopper();
+  const displayMsg = text || 'Inspect the attached screenshot(s).';
+  input.value = '';
+  input.style.height = 'auto';
+  state.attachments = [];
+  renderAttachmentTray();
+  state.busy = true;
+  state.liveActivity = 'Reasoning...';
+  state.abortCtrl = new AbortController();
+  setSendButtonMode(true);
+
+  state.messages.push({
+    role: 'user',
+    text: displayMsg,
+    refs,
+    copper,
+    attachments: attachments.map(a => ({ id: a.id, name: a.name, url: a.url })),
+    steps: [],
+  });
+  state.messages.push({ role: 'assistant', text: '', reasoning: '', steps: [] });
+  renderMessages(true);
+
+  try {
+    const resp = await fetch('/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      signal: state.abortCtrl.signal,
+      body: JSON.stringify({
+        message: text,
+        selected_refs: refs,
+        selected_copper: copper,
+        attachments,
+        editor: activeEditor,
+        client_id: CLIENT_ID,
+        agent: state.selectedAgentId,
+      }),
+    });
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line.startsWith('data:')) continue;
+        const ev = JSON.parse(line.slice(5).trim());
+        applyStreamEvent(ev);
+      }
+    }
+  } catch (err) {
+    if (err && err.name !== 'AbortError') {
+      state.messages.push({ role: 'error', text: String(err) });
+    }
+  } finally {
+    state.abortCtrl = null;
+    state.busy = false;
+    state.liveActivity = null;
+    setSendButtonMode(false);
+    renderMessages();
+    input.focus();
+  }
+}
+
+// Event wiring
+const promptEl = document.getElementById('promptInput');
+promptEl.addEventListener('input', () => {
+  promptEl.style.height = 'auto';
+  promptEl.style.height = Math.min(promptEl.scrollHeight, 96) + 'px';
+  checkMentionTrigger();
+});
+promptEl.addEventListener('keydown', (e) => {
+  if (state.mentionMatches.length) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); state.mentionIndex = (state.mentionIndex + 1) % state.mentionMatches.length; renderMentionMenu(); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); state.mentionIndex = (state.mentionIndex - 1 + state.mentionMatches.length) % state.mentionMatches.length; renderMentionMenu(); return; }
+    if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); insertMention(state.mentionMatches[state.mentionIndex]); return; }
+    if (e.key === 'Escape') { e.preventDefault(); closeMentionMenu(); return; }
+  }
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendPrompt();
+  }
+});
+
+document.getElementById('convoTrigger').onclick = (e) => {
+  e.stopPropagation();
+  const pop = document.getElementById('convoPopover');
+  const open = !pop.classList.contains('visible');
+  closeAllPopovers();
+  if (open) pop.classList.add('visible');
+};
+document.getElementById('renameBtn').onclick = (e) => {
+  e.stopPropagation();
+  closeAllPopovers();
+  beginInlineRename();
+};
+const renameInp = document.getElementById('convoRenameInput');
+renameInp.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); commitInlineRename(true); }
+  if (e.key === 'Escape') { e.preventDefault(); commitInlineRename(false); }
+});
+renameInp.addEventListener('blur', () => commitInlineRename(true));
+
+document.getElementById('archivedToggle').onclick = (e) => {
+  e.stopPropagation();
+  state.showArchived = !state.showArchived;
+  renderConvoPopover();
+};
+document.getElementById('agentTrigger').onclick = (e) => {
+  e.stopPropagation();
+  const pop = document.getElementById('agentPopover');
+  const open = !pop.classList.contains('visible');
+  closeAllPopovers();
+  if (open) pop.classList.add('visible');
+};
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.topbar') && !e.target.closest('.agent-popover') && !e.target.closest('#agentTrigger')) {
+    closeAllPopovers();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeAllPopovers();
+});
+
+document.getElementById('sendBtn').onclick = () => {
+  if (state.busy) cancelActiveTurn();
+  else sendPrompt();
+};
+document.getElementById('captureBtn').onclick = captureActiveCanvas;
+document.getElementById('attachImgBtn').onclick = () => document.getElementById('fileInput').click();
+document.getElementById('fileInput').onchange = async (e) => {
+  for (const f of Array.from(e.target.files || [])) {
+    await uploadImageFile(f);
+  }
+  e.target.value = '';
+};
+document.getElementById('imgLightbox').onclick = () => {
+  document.getElementById('imgLightbox').classList.remove('visible');
+};
+
+// Paste screenshot from clipboard (Cmd+V) anywhere in chat
+document.addEventListener('paste', async (e) => {
+  const items = (e.clipboardData && e.clipboardData.items) ? Array.from(e.clipboardData.items) : [];
+  for (const it of items) {
+    if (it.kind === 'file' && it.type && it.type.startsWith('image/')) {
+      e.preventDefault();
+      await uploadImageFile(it.getAsFile());
+    }
+  }
+});
+
+// Drag & drop screenshots onto composer
+const composerBox = document.getElementById('composerBox');
+composerBox.addEventListener('dragover', (e) => { e.preventDefault(); composerBox.classList.add('drag-over'); });
+composerBox.addEventListener('dragleave', () => composerBox.classList.remove('drag-over'));
+composerBox.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  composerBox.classList.remove('drag-over');
+  for (const f of Array.from((e.dataTransfer && e.dataTransfer.files) || [])) {
+    if (f.type && f.type.startsWith('image/')) await uploadImageFile(f);
+  }
+});
+
+document.getElementById('topNewBtn').onclick = startNewChat;
+
+loadAgents();
+loadMentions();
+refreshHistory(true);
+connectLiveBus();
+</script>
+</body>
+</html>

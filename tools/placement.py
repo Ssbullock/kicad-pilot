@@ -451,8 +451,9 @@ def _fp_bbox_mm(board, fp) -> tuple[float, float, float, float]:
 
     if item_bb and pad_bb:
         # Clamp any side where item_bb overhangs actual pads by > 6.0 mm (e.g. RF module keepout wing or far ref text)
+        # Castellated RF modules (e.g. ESP32-WROOM) have pads flush with the physical PCB edge, so 0.6 mm is accurate.
         overhang_limit = 6.0
-        body_pad = 2.5
+        body_pad = 0.6
         cx0 = max(item_bb[0], pad_bb[0] - body_pad) if (pad_bb[0] - item_bb[0]) > overhang_limit else item_bb[0]
         cy0 = max(item_bb[1], pad_bb[1] - body_pad) if (pad_bb[1] - item_bb[1]) > overhang_limit else item_bb[1]
         cx1 = min(item_bb[2], pad_bb[2] + body_pad) if (item_bb[2] - pad_bb[2]) > overhang_limit else item_bb[2]
@@ -548,6 +549,33 @@ def replicate_channel(
     dst_anchor = by_ref[target_refs[0]]
     sax, say = to_mm(src_anchor.position.x), to_mm(src_anchor.position.y)
     board_bbox = _get_board_edge_bbox(board)
+
+    # Guard: never blindly clone a template channel when one of its OWN source footprints sits outside Edge.Cuts!
+    if board_bbox is not None:
+        bx0_g, by0_g, bx1_g, by1_g = board_bbox
+        offboard_src = []
+        for sref in source_refs:
+            sfp = by_ref[sref]
+            sx_m, sy_m = to_mm(sfp.position.x), to_mm(sfp.position.y)
+            if not (bx0_g - 0.5 <= sx_m <= bx1_g + 0.5 and by0_g - 0.5 <= sy_m <= by1_g + 0.5):
+                offboard_src.append({"ref": sref, "pos_mm": [round(sx_m, 2), round(sy_m, 2)]})
+        if offboard_src:
+            bad_names = [o["ref"] for o in offboard_src]
+            return json.dumps(
+                {
+                    "status": "error",
+                    "error": (
+                        f"Template source footprint(s) {bad_names} are currently sitting outside Edge.Cuts! "
+                        f"Replicating them would clone off-board offsets across every target channel. "
+                        f"Place {bad_names} onto the board next to the template channel first (e.g. via "
+                        f"`place_near_pin` or `move_footprints`), or omit them from `source_refs`/`target_refs`."
+                    ),
+                    "offboard_source_refs": offboard_src,
+                    "board_edge_bbox_mm": [round(v, 2) for v in board_bbox],
+                },
+                indent=2,
+            )
+
     auto_placed_anchor = False
     if anchor_offset_mm and len(anchor_offset_mm) == 2:
         dax, day = sax + float(anchor_offset_mm[0]), say + float(anchor_offset_mm[1])
@@ -597,7 +625,7 @@ def replicate_channel(
                 if nx0 < min_x_lim or ny0 < min_y_lim or nx1 > max_x_lim or ny1 > max_y_lim:
                     return False
                 for sb in src_boxes:
-                    tx0_f, ty0_f, tx1_f, ty1_f = sb[0] + ox - 0.35, sb[1] + oy - 0.35, sb[2] + ox + 0.35, sb[3] + oy + 0.35
+                    tx0_f, ty0_f, tx1_f, ty1_f = sb[0] + ox - 0.20, sb[1] + oy - 0.20, sb[2] + ox + 0.20, sb[3] + oy + 0.20
                     if any(not (tx1_f < ob[0] or ob[2] < tx0_f or ty1_f < ob[1] or ob[3] < ty0_f) for ob in obs_boxes):
                         return False
                 return True

@@ -21,3 +21,7 @@ vendor/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local API secret (never commit)
+.server_token
+.server_token.tmp

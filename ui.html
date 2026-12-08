@@ -3,6 +3,29 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<script>
+// KiCad Pilot API auth: the server injects a per-install token into <meta name="kicad-pilot-token">.
+// Attach it to every same-origin fetch; EventSource gets it via query (it cannot set headers).
+(function () {
+  const meta = document.querySelector('meta[name="kicad-pilot-token"]');
+  const TOKEN = meta ? meta.getAttribute('content') : '';
+  window.KICAD_PILOT_TOKEN = TOKEN;
+  if (!TOKEN) return;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    try {
+      const url = new URL(typeof input === 'string' ? input : input.url, window.location.href);
+      if (url.origin === window.location.origin) {
+        init = Object.assign({}, init || {});
+        const headers = new Headers(init.headers || (typeof input !== 'string' ? input.headers : undefined) || {});
+        headers.set('X-KiCad-Pilot-Token', TOKEN);
+        init.headers = headers;
+      }
+    } catch (_) { /* fall through with original args */ }
+    return origFetch(input, init);
+  };
+})();
+</script>
 <title>AI Chat · KiCad Pilot</title>
 <style>
   :root {
@@ -2585,7 +2608,7 @@ function applyStreamEvent(ev) {
 
 function connectLiveBus() {
   try {
-    const es = new EventSource('/events');
+    const es = new EventSource('/events' + (window.KICAD_PILOT_TOKEN ? '?token=' + encodeURIComponent(window.KICAD_PILOT_TOKEN) : ''));
     es.onmessage = (msg) => {
       let ev;
       try { ev = JSON.parse(msg.data); } catch (_) { return; }

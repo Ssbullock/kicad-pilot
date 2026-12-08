@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 import pcbnew
@@ -80,6 +81,27 @@ INSTALL_DIR = _resolve_install_dir()
 VENV_PYTHON = _resolve_venv_python(INSTALL_DIR)
 SERVER_SCRIPT = os.path.join(INSTALL_DIR, "server.py")
 
+
+def _api_token() -> str:
+    """Per-install API secret written by server.py (<install>/.server_token, 0600)."""
+    env_tok = os.environ.get("KICAD_PILOT_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    try:
+        with open(os.path.join(INSTALL_DIR, ".server_token"), "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except Exception:
+        return ""
+
+
+def _auth_headers() -> dict:
+    tok = _api_token()
+    return {"X-KiCad-Pilot-Token": tok} if tok else {}
+
+
+def _open_url(url: str, timeout: float):
+    return urllib.request.urlopen(urllib.request.Request(url, headers=_auth_headers()), timeout=timeout)
+
 _server_proc = None
 _sch_watcher_timer = None
 _active_timers = set()
@@ -116,7 +138,7 @@ def _post_json(endpoint: str, payload: dict, timeout: float = 0.45, blocking: bo
             req = urllib.request.Request(
                 f"{SERVER_URL}{endpoint}",
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **_auth_headers()},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -195,7 +217,7 @@ atexit.register(_stop_all_timers)
 
 def _is_server_up() -> bool:
     try:
-        with urllib.request.urlopen(f"{SERVER_URL}/health", timeout=0.8) as resp:
+        with _open_url(f"{SERVER_URL}/health", timeout=0.8) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -404,7 +426,10 @@ class AIChatWebPanel(wx.Panel):
         theme = "dark" if dark else "light"
         try:
             if ok:
-                self._web.LoadURL(f"{SERVER_URL}/ui?theme={theme}&editor={self._editor}")
+                self._web.LoadURL(
+                    f"{SERVER_URL}/ui?theme={theme}&editor={self._editor}"
+                    f"&token={urllib.parse.quote(_api_token(), safe='')}"
+                )
             else:
                 bg = "#1e1e1e" if dark else "#ffffff"
                 fg = "#e0e0e0" if dark else "#1f2328"
@@ -719,7 +744,7 @@ def _start_schematic_auto_docker(owner_frame=None) -> None:
             return
         try:
             q = "1" if has_sch else "0"
-            with urllib.request.urlopen(f"{SERVER_URL}/dock-bridge/heartbeat?has_sch={q}", timeout=0.4) as resp:
+            with _open_url(f"{SERVER_URL}/dock-bridge/heartbeat?has_sch={q}", timeout=0.4) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("toggle_schematic") and not _app_exiting:
                     def _do_toggle():

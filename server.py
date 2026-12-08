@@ -50,9 +50,12 @@ from tools.snapshots import (
 )
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
+
+from security import LocalOnlyGuard, is_loopback_bind, load_or_create_token
 
 HOST = os.environ.get("KICAD_PILOT_HOST", "127.0.0.1")
 PORT = int(os.environ.get("KICAD_PILOT_PORT", "8765"))
@@ -62,6 +65,9 @@ MCP_CONFIG_FILE = BASE_DIR / ".mcp_runtime_config.json"
 HISTORY_FILE = BASE_DIR / ".conversations.json"
 ATTACHMENTS_DIR = BASE_DIR / ".attachments"
 ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+TOKEN_FILE = BASE_DIR / ".server_token"
+# Shared secret required on every request except /health (see security.py).
+API_TOKEN = load_or_create_token(TOKEN_FILE)
 
 
 def _ensure_runtime_mcp_config() -> Path:
@@ -597,7 +603,10 @@ _load_history()
 
 async def serve_ui(_request: Request) -> HTMLResponse:
     html_text = UI_HTML_FILE.read_text(encoding="utf-8") if UI_HTML_FILE.exists() else "<h1>ui.html missing</h1>"
-    return HTMLResponse(html_text)
+    # Only reachable with a valid token (LocalOnlyGuard), so embedding it here leaks nothing new.
+    meta = f'<meta name="kicad-pilot-token" content="{API_TOKEN}" />'
+    html_text = html_text.replace("<head>", f"<head>\n{meta}", 1)
+    return HTMLResponse(html_text, headers={"Cache-Control": "no-store"})
 
 
 async def health(_request: Request) -> JSONResponse:
@@ -1908,8 +1917,16 @@ app = Starlette(
         Route("/chat", chat, methods=["POST"]),
         Route("/chat/cancel", cancel_chat, methods=["POST"]),
     ],
+    middleware=[Middleware(LocalOnlyGuard, token=API_TOKEN, port=PORT)],
 )
 
 
 if __name__ == "__main__":
+    if not is_loopback_bind(HOST):
+        print(
+            f"[kicad-pilot] WARNING: binding to {HOST!r} exposes an agent launcher to the network. "
+            "Requests are still limited to loopback Host headers unless KICAD_PILOT_ALLOWED_HOSTS is set.",
+            file=sys.stderr,
+        )
+    print(f"[kicad-pilot] UI: http://127.0.0.1:{PORT}/ui?token=<see {TOKEN_FILE}>", file=sys.stderr)
     uvicorn.run(app, host=HOST, port=PORT, log_level="warning")

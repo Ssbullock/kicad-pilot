@@ -6,7 +6,6 @@ every mutating tool runs (zero async race conditions with streaming CLIs).
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 from pathlib import Path
@@ -17,6 +16,7 @@ from kipy.geometry import Angle, Vector2
 from kipy.util.units import from_mm, to_mm
 
 from tools.ipc_client import connect, fp_by_ref, get_board_file_path, live_commit, resolve_net, update_footprint_pads
+from tools.sch_guard import SchematicGuardError, file_hash, restore_schematic_files
 
 JOURNAL_FILE = Path(__file__).resolve().parent.parent / ".change_journal.jsonl"
 
@@ -629,7 +629,7 @@ def decompose_revert_into_changes(tool_name: str, rev: dict[str, Any]) -> list[d
                 f"{sch_verb} ({', '.join(names[:2])})",
                 sorted(hl_refs)[:8],
                 [],
-                {"schematic_files": sch_files},
+                {"schematic_files": sch_files, **({"schematic_after_hashes": sch_hashes} if sch_hashes else {})},
             )
         )
 
@@ -680,12 +680,15 @@ def apply_revert_on_board(change: dict[str, Any], refill_zones: bool = True) -> 
     if not has_revert_data(rev):
         return {"ok": False, "error": "No revert snapshot available (use Cmd+Z in KiCad)."}
 
-    # Restore `.kicad_sch` files first if this change includes schematic edits
+    # Restore `.kicad_sch` files first if this change includes schematic edits. All-or-nothing and
+    # refused (before touching the PCB) if the editor has unsaved edits or the file changed since.
     sch_files = rev.get("schematic_files") or {}
     sch_restored = 0
-    for fpath_str, before_text in sch_files.items():
-        Path(fpath_str).write_text(before_text, encoding="utf-8")
-        sch_restored += 1
+    if sch_files:
+        try:
+            sch_restored = restore_schematic_files(sch_files, rev.get("schematic_after_hashes") or {})
+        except SchematicGuardError as exc:
+            return {"ok": False, "error": str(exc), "code": exc.code}
 
     has_pcb_rev = any(
         rev.get(k)
@@ -978,8 +981,12 @@ def is_change_reverted_on_board(change: dict[str, Any], live_snap: dict[str, Any
     return checked_any
 
 
-def restore_discarded_schematic_if_unmodified(change: dict[str, Any]) -> int:
-    """If a discarded combined PCB+SCH change wrote `.kicad_sch` and the file wasn't later edited, restore it."""
+def restore_discarded_schematic_if_unmodified(change: dict[str, Any], *, raise_on_guard: bool = False) -> int:
+    """If a discarded combined PCB+SCH change wrote `.kicad_sch` and the file wasn't later edited, restore it.
+
+    With ``raise_on_guard=True`` (explicit user Reject) a refusal because the Schematic Editor has
+    unsaved edits is raised instead of silently skipped, so the change can stay pending.
+    """
     rev = change.get("revert") or {}
     sch_files = rev.get("schematic_files") or {}
     sch_hashes = rev.get("schematic_after_hashes") or {}
@@ -994,10 +1001,13 @@ def restore_discarded_schematic_if_unmodified(change: dict[str, Any]) -> int:
         if not p.exists():
             continue
         try:
-            cur_hash = hashlib.sha256(p.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
-            if cur_hash == expected_after_hash:
-                p.write_text(before_text, encoding="utf-8")
+            if file_hash(p) == expected_after_hash:
+                restore_schematic_files({fpath_str: before_text}, {fpath_str: expected_after_hash}, reason="discarded")
                 restored += 1
+        except SchematicGuardError:
+            if raise_on_guard:
+                raise
+            # automatic reconcile: editor holds unsaved edits, leave the file alone
         except Exception:
             pass
     return restored

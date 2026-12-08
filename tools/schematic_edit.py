@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.ipc_client import KICAD_CLI
+from tools.sch_guard import check_schematic_writable, write_schematic
 from tools.schematic import _extract_schematic_data, _find_project_schematics
 
 SCH_GRID_MM = 1.27  # Standard KiCad 50-mil schematic grid
@@ -588,7 +589,7 @@ def duplicate_schematic_circuit(
     backup = _backup_schematic(sch_path)
     erc_before = _run_erc_count(sch_path)
     updated = raw[:insert_pos] + "\n".join(new_blocks) + "\n" + raw[insert_pos:]
-    sch_path.write_text(updated, encoding="utf-8")
+    write_schematic(sch_path, updated)
     erc_after = _run_erc_count(sch_path)
 
     return json.dumps(
@@ -645,7 +646,7 @@ def move_schematic_circuit(
     for idx in sorted(chosen, reverse=True):
         s, e, _, blk = blocks[idx]
         out = out[:s] + _shift_block_coords(blk, dx, dy) + out[e:]
-    sch_path.write_text(out, encoding="utf-8")
+    write_schematic(sch_path, out)
     return json.dumps(
         {
             "status": "ok",
@@ -693,7 +694,7 @@ def delete_schematic_items(
         ls = out.rfind("\n", 0, s)
         start_cut = ls if ls >= 0 else s
         out = out[:start_cut] + out[e:]
-    sch_path.write_text(out, encoding="utf-8")
+    write_schematic(sch_path, out)
     return json.dumps(
         {
             "status": "ok",
@@ -761,7 +762,7 @@ def add_schematic_symbol(
         insert_pos = nl + 1 if nl >= 0 else insert_pos
 
     backup = _backup_schematic(sch_path)
-    sch_path.write_text(raw[:insert_pos] + "\t" + nb + "\n" + raw[insert_pos:], encoding="utf-8")
+    write_schematic(sch_path, raw[:insert_pos] + "\t" + nb + "\n" + raw[insert_pos:])
     return json.dumps(
         {
             "status": "ok",
@@ -822,7 +823,7 @@ def add_schematic_wire_and_label(
         insert_pos = nl + 1 if nl >= 0 else insert_pos
 
     backup = _backup_schematic(sch_path)
-    sch_path.write_text(raw[:insert_pos] + "\n".join(snippets) + "\n" + raw[insert_pos:], encoding="utf-8")
+    write_schematic(sch_path, raw[:insert_pos] + "\n".join(snippets) + "\n" + raw[insert_pos:])
     return json.dumps(
         {
             "status": "ok",
@@ -848,6 +849,8 @@ def rename_schematic_net_labels(
     _, sheets = _find_project_schematics()
     if not sheets:
         return json.dumps({"status": "error", "error": "No .kicad_sch file found."})
+    # Multi-sheet edit: validate every sheet up front so a refusal never leaves a partial rename.
+    check_schematic_writable(sheets)
 
     renamed_total = 0
     touched_sheets = []
@@ -873,7 +876,7 @@ def rename_schematic_net_labels(
             out = raw
             for s, e in sorted(hits, key=lambda t: t[0], reverse=True):
                 out = out[:s] + new_net + out[e:]
-            sh.write_text(out, encoding="utf-8")
+            write_schematic(sh, out, check=False)
             renamed_total += len(hits)
             touched_sheets.append(sh.name)
 

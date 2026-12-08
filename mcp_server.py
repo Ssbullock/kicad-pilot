@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import inspect
+import json
 from typing import Callable
 
 try:
@@ -17,6 +19,7 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer
 
 from tools import ALL_TOOLS
+from tools.sch_guard import SchematicGuardError, check_schematic_writable, guard_error_payload
 from tools.snapshots import (
     MUTATING_KICAD_TOOLS,
     MUTATING_SCHEMATIC_TOOLS,
@@ -72,16 +75,51 @@ except TypeError:
     )
 
 
+def _writes_schematic_now(fn: Callable, args: tuple, kwargs: dict) -> bool:
+    """Whether this call will write `.kicad_sch` immediately (pin swaps are staged by default)."""
+    if fn.__name__ != "apply_pin_swaps":
+        return True
+    try:
+        bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+        bound.apply_defaults()
+        return bool(bound.arguments.get("update_schematic")) and not bool(bound.arguments.get("stage_schematic"))
+    except TypeError:
+        return True
+
+
+def _add_notes(result, notes: list[str]):
+    if not notes or not isinstance(result, str):
+        return result
+    try:
+        data = json.loads(result)
+    except ValueError:
+        return result
+    if not isinstance(data, dict):
+        return result
+    data.setdefault("schematic_editor_notes", notes)
+    return json.dumps(data, indent=2)
+
+
 def _wrap_with_journal(fn: Callable) -> Callable:
     """Synchronously capture before/after KiCad PCB & Schematic snapshots around mutating MCP tools."""
     is_sch = fn.__name__ in MUTATING_SCHEMATIC_TOOLS
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        before_pcb = None if (is_sch and fn.__name__ != "apply_pin_swaps") else capture_board_snapshot()
         before_sch = capture_schematic_snapshot() if is_sch else {}
+        sch_notes: list[str] = []
+        if is_sch and _writes_schematic_now(fn, args, kwargs):
+            # Refuse BEFORE touching anything (incl. PCB pads for apply_pin_swaps) if the
+            # Schematic Editor holds unsaved edits that a disk write would clobber.
+            try:
+                sch_notes = check_schematic_writable(list(before_sch.keys()))
+            except SchematicGuardError as exc:
+                return json.dumps(guard_error_payload(exc), indent=2)
+        before_pcb = None if (is_sch and fn.__name__ != "apply_pin_swaps") else capture_board_snapshot()
         try:
             result = fn(*args, **kwargs)
+        except SchematicGuardError as exc:
+            result = json.dumps(guard_error_payload(exc), indent=2)
         except Exception as exc:
             if "busy" in str(exc).lower():
                 import json as _json
@@ -109,6 +147,8 @@ def _wrap_with_journal(fn: Callable) -> Callable:
                 }
         if has_revert_data(rev):
             append_journal_entry(fn.__name__, rev)
+        if rev.get("schematic_files"):
+            result = _add_notes(result, sch_notes)
         return result
 
     return wrapper

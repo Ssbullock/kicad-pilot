@@ -189,6 +189,19 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 | `KICAD_PILOT_CWD` | Default workspace directory for agent CLIs | Active KiCad board's project directory |
 | `KICAD_PILOT_PORT` | Local port for the `AI Chat` backend server | `8765` |
 | `KICAD_MCP_DATASHEET_DIR` | Shared global cache for downloaded PDF datasheets | `~/.kicad-mcp/datasheets` |
+| `KICAD_PILOT_AUTO_RELOAD_SCH` | Set to `0` to stop the plugin from reloading the Schematic Editor (File → Revert) after agent edits | `1` |
+
+---
+
+## Schematic Edits While the Schematic Editor Is Open
+
+Schematic tools edit `.kicad_sch` on disk, while KiCad's Schematic Editor keeps its own copy in memory. To avoid losing work on either side:
+
+- The plugin publishes the Schematic Editor state (open / unsaved, from the `*` in the window title) to `.editor_state/<pid>.json`.
+- Agent writes, Accept of staged pin swaps, and Reject are **refused while the Schematic Editor has unsaved changes**. Save (Ctrl+S) or discard your edits, then retry.
+- After an agent write the plugin reloads a clean Schematic Editor automatically (File → Revert; KiCad may ask for confirmation). If it cannot (unsaved edits appeared meanwhile, or the menu item isn't found in a non-English UI) a warning appears in the chat: **don't save the editor before reloading**, or it will overwrite the agent's change.
+- Reject only restores a `.kicad_sch` that still matches what the agent wrote; if you saved changes to it afterwards, Reject refuses instead of overwriting them.
+- Without the plugin (MCP used from a plain CLI), the guard can't see the editor; it only blocks when a newer KiCad `_autosave-*` file exists and otherwise returns a warning.
 
 ---
 

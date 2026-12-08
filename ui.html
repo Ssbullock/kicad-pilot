@@ -2259,7 +2259,10 @@ function renderMessages(forceScroll = false) {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ id }),
       })).json();
-      state.changes = res.changes || [];
+      if (!res.ok && res.error) {
+        state.messages.push({ role: 'error', text: res.error });
+      }
+      if (res.changes) state.changes = res.changes;
       if (state.activeChangeId === id) state.activeChangeId = null;
       renderMessages();
     };
@@ -2277,7 +2280,7 @@ function renderMessages(forceScroll = false) {
       if (!res.ok && res.error) {
         state.messages.push({ role: 'error', text: res.error });
       }
-      state.changes = res.changes || [];
+      if (res.changes) state.changes = res.changes;
       if (state.activeChangeId === id) state.activeChangeId = null;
       renderMessages();
     };
@@ -2291,7 +2294,10 @@ function renderMessages(forceScroll = false) {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ msg_id: mid }),
       })).json();
-      state.changes = res.changes || [];
+      if (!res.ok && res.errors && res.errors.length) {
+        state.messages.push({ role: 'error', text: res.errors.join('; ') });
+      }
+      if (res.changes) state.changes = res.changes;
       state.expandedReviews.delete(mid);
       state.activeChangeId = null;
       renderMessages();
@@ -2311,7 +2317,7 @@ function renderMessages(forceScroll = false) {
       if (!res.ok && res.errors && res.errors.length) {
         state.messages.push({ role: 'error', text: res.errors.join('; ') });
       }
-      state.changes = res.changes || [];
+      if (res.changes) state.changes = res.changes;
       state.expandedReviews.delete(mid);
       state.activeChangeId = null;
       renderMessages();
@@ -2604,6 +2610,12 @@ function connectLiveBus() {
       }
       if (ev.type === 'convo_changed') {
         if (!state.busy) refreshHistory(true);
+        return;
+      }
+      if (ev.type === 'notice' && ev.text) {
+        // e.g. Schematic Editor could not be reloaded after an agent edit
+        state.messages.push({ role: 'error', text: ev.text });
+        renderMessages();
         return;
       }
       // Ignore our own turn's mirrored events (already handled via POST /chat stream)

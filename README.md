@@ -6,6 +6,30 @@ Plug KiCad directly into **Claude Code**, **Cursor**, **OpenAI Codex**, **Antigr
 
 ---
 
+## Screenshots
+
+### Docked `AI Chat` in KiCad PCB Editor (Live Diff & Review Changes)
+Move component clusters, preserve trace widths & differential pairs, and accept or revert individual copper/placement edits live in RAM:
+
+![Docked AI Chat in KiCad PCB Editor showing expanded Review Changes diff](docs/screenshots/pcb-docked-diff.png)
+
+### Docked `AI Chat` in KiCad Schematic Editor (Cross-Probed Pin Swaps & Diffs)
+The same shared conversation auto-docks inside Schematic Editor with live selection sync, cross-probing highlights, and per-change Accept/Reject:
+
+![Docked AI Chat in KiCad Schematic Editor showing Review Changes and live cross-probing](docs/screenshots/schematic-docked-diff.png)
+
+### Color-Coded Pin-Swap Crossing Diff & Staged Schematic SVG Preview (Dark & Light Themes)
+Inspect before/after pin assignments with an interactive color-coded signal crossing map (left) and a tightly cropped vector schematic SVG preview with highlighted diff boxes before committing edits to `.kicad_sch` (right):
+
+![Color-coded pin-swap diff and cropped staged schematic SVG preview in dark and light mode](docs/screenshots/pinswap-and-schematic-svg-diff.png)
+
+### Multi-Channel Copper Replication (`replicate_channel`)
+Select a routed channel and replicate its exact placement, trace widths, layers, and vias across identical channels with live DRC delta reporting:
+
+![Multi-channel PCB replication inside KiCad PCB Editor](docs/screenshots/pcb-channel-replication.png)
+
+---
+
 ## Highlights
 
 - **Non-Destructive Live IPC Editing:** Every PCB edit happens live in KiCad RAM via the KiCad 9/10 IPC API (`kicad-python`). Tools never overwrite your saved `.kicad_pcb` on disk — `Cmd+Z` / `Ctrl+Z` and **Discard Changes** always work cleanly.

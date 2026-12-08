@@ -14,7 +14,8 @@
   const origFetch = window.fetch.bind(window);
   window.fetch = function (input, init) {
     try {
-      const url = new URL(typeof input === 'string' ? input : input.url, window.location.href);
+      const raw = (typeof Request !== 'undefined' && input instanceof Request) ? input.url : String(input);
+      const url = new URL(raw, window.location.href);
       if (url.origin === window.location.origin) {
         init = Object.assign({}, init || {});
         const headers = new Headers(init.headers || (typeof input !== 'string' ? input.headers : undefined) || {});
@@ -25,6 +26,17 @@
     return origFetch(input, init);
   };
 })();
+// <img>/<a> cannot send headers: append ?token= to same-origin server URLs (e.g. /attachments/...).
+function authUrl(u) {
+  const TOKEN = window.KICAD_PILOT_TOKEN;
+  if (!TOKEN || !u) return u;
+  try {
+    const url = new URL(u, window.location.href);
+    if (url.origin !== window.location.origin) return u;
+    url.searchParams.set('token', TOKEN);
+    return url.pathname + url.search + url.hash;
+  } catch (_) { return u; }
+}
 </script>
 <title>AI Chat · KiCad Pilot</title>
 <style>
@@ -2030,7 +2042,7 @@ function renderMessages(forceScroll = false) {
       if ((m.copper || []).length > 3) chipEls.push(`<span class="overflow-pill">+${m.copper.length - 3} nets</span>`);
       const chips = chipEls.length ? `<div class="bubble-chips">${chipEls.join('')}</div>` : '';
       const imgs = (m.attachments && m.attachments.length)
-        ? `<div class="bubble-imgs">${m.attachments.map(a => `<img class="bubble-img" src="${esc(a.url)}" alt="${esc(a.name || 'Screenshot')}" title="Click to enlarge" />`).join('')}</div>`
+        ? `<div class="bubble-imgs">${m.attachments.map(a => `<img class="bubble-img" src="${esc(authUrl(a.url))}" alt="${esc(a.name || 'Screenshot')}" title="Click to enlarge" />`).join('')}</div>`
         : '';
       htmlParts.push(`<div class="msg-user-wrap"><div class="msg-user">${chips}${imgs}${mdToHtml(m.text)}</div></div>`);
     } else if (m.role === 'assistant') {
@@ -2510,7 +2522,7 @@ function renderAttachmentTray() {
   tray.classList.add('visible');
   tray.innerHTML = state.attachments.map(a =>
     `<div class="att-thumb" title="${esc(a.name || 'Screenshot')}">
-      <img src="${esc(a.url)}" alt="${esc(a.name || 'Screenshot')}" />
+      <img src="${esc(authUrl(a.url))}" alt="${esc(a.name || 'Screenshot')}" />
       <button class="att-rm" data-id="${esc(a.id)}" title="Remove">×</button>
     </div>`
   ).join('');

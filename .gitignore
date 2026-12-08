@@ -24,4 +24,4 @@ Thumbs.db
 
 # Local API secret (never commit)
 .server_token
-.server_token.tmp
+.server_token.*.tmp

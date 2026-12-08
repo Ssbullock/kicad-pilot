@@ -217,7 +217,7 @@ atexit.register(_stop_all_timers)
 
 def _is_server_up() -> bool:
     try:
-        with _open_url(f"{SERVER_URL}/health", timeout=0.8) as resp:
+        with urllib.request.urlopen(f"{SERVER_URL}/health", timeout=0.8) as resp:
             return resp.status == 200
     except Exception:
         return False

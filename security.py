@@ -15,8 +15,11 @@ independent checks on every HTTP/WebSocket request:
    be our own origin; ``Sec-Fetch-Site`` must be ``same-origin`` or ``none``.
    Defeats classic CSRF from other sites and from other localhost ports.
 3. **Secret token** – every endpoint except ``/health`` requires a random
-   per-install token, delivered as ``X-KiCad-Pilot-Token`` header, an
-   ``HttpOnly; SameSite=Strict`` cookie, or a ``token`` query parameter.
+   per-install token, delivered as ``X-KiCad-Pilot-Token`` header or a
+   ``token`` query parameter (for ``<img>``/``EventSource``/initial ``/ui``).
+   No cookie is used on purpose: cookies on 127.0.0.1 are shared across all
+   ports, so they would leak to any other local listener and act as ambient
+   credentials.
    The token lives in a 0600 file next to ``server.py`` that only the
    KiCad plugin (same user) reads.  Defense in depth for browsers that do not
    send Origin / Fetch-Metadata headers and for other local users.
@@ -28,13 +31,12 @@ import hmac
 import json
 import os
 import secrets
-from http.cookies import SimpleCookie
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import parse_qs
 
 TOKEN_HEADER = "x-kicad-pilot-token"
-TOKEN_COOKIE = "kicad_pilot_token"
 TOKEN_QUERY = "token"
 TOKEN_ENV = "KICAD_PILOT_TOKEN"
 
@@ -54,21 +56,50 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 # Token storage
 # ---------------------------------------------------------------------------
 
-def _write_private_file(path: Path, text: str) -> None:
-    """Create/overwrite ``path`` with owner-only permissions (0600 on POSIX)."""
+def _read_token(path: Path) -> str:
+    try:
+        tok = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return tok if len(tok) >= 32 else ""
+
+
+def _publish_private_file_once(path: Path, text: str) -> bool:
+    """Atomically create ``path`` (0600 on POSIX) only if it does not exist yet.
+
+    The content is written to a unique temp file first and then hard-linked into
+    place, so concurrent starters never observe a half-written file and never
+    overwrite each other.  Returns False if another process won the race.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(str(tmp), flags, 0o600)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         os.write(fd, text.encode("utf-8"))
     finally:
         os.close(fd)
-    os.replace(str(tmp), str(path))
     try:
-        os.chmod(str(path), 0o600)
-    except OSError:
-        pass
+        try:
+            os.link(str(tmp), str(path))
+            return True
+        except FileExistsError:
+            return False
+        except (OSError, NotImplementedError):
+            # Filesystem without hard links: fall back to exclusive create.
+            try:
+                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                return False
+            try:
+                os.write(fd, text.encode("utf-8"))
+            finally:
+                os.close(fd)
+            return True
+    finally:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
 
 
 def load_or_create_token(path: Path) -> str:
@@ -76,15 +107,25 @@ def load_or_create_token(path: Path) -> str:
     env_tok = os.environ.get(TOKEN_ENV, "").strip()
     if env_tok:
         return env_tok
-    try:
-        existing = path.read_text(encoding="utf-8").strip()
-        if len(existing) >= 32:
-            return existing
-    except OSError:
-        pass
+    existing = _read_token(path)
+    if existing:
+        return existing
     token = secrets.token_urlsafe(32)
-    _write_private_file(path, token)
-    return token
+    if path.exists():
+        # Present but unusable (empty/truncated): replace it.
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    if _publish_private_file_once(path, token):
+        return token
+    # Another starter (e.g. PCB and Schematic panels at once) won: use its token.
+    for _ in range(20):
+        existing = _read_token(path)
+        if existing:
+            return existing
+        time.sleep(0.05)
+    raise RuntimeError(f"Could not read KiCad Pilot token from {path}")
 
 
 # ---------------------------------------------------------------------------
@@ -184,26 +225,13 @@ class LocalOnlyGuard:
             return "Forbidden: cross-site request"
         return None
 
-    def _token_from_request(self, scope: Scope, headers: dict[str, str]) -> tuple[str, str]:
-        """Return (token, source) where source is header|cookie|query|''."""
-        hdr = headers.get(TOKEN_HEADER, "")
-        if hdr:
-            return hdr.strip(), "header"
-        raw_cookie = headers.get("cookie", "")
-        if raw_cookie:
-            try:
-                c = SimpleCookie()
-                c.load(raw_cookie)
-                if TOKEN_COOKIE in c:
-                    return c[TOKEN_COOKIE].value, "cookie"
-            except Exception:
-                pass
+    def _is_authenticated(self, scope: Scope, headers: dict[str, str]) -> bool:
+        """True if the header or any ``token`` query value matches."""
+        candidates = [headers.get(TOKEN_HEADER, "").strip()]
         qs = scope.get("query_string") or b""
         if qs:
-            vals = parse_qs(qs.decode("latin-1")).get(TOKEN_QUERY)
-            if vals:
-                return vals[0], "query"
-        return "", ""
+            candidates.extend(parse_qs(qs.decode("latin-1")).get(TOKEN_QUERY, []))
+        return any(_consteq(c, self.token) for c in candidates)
 
     # -- ASGI -----------------------------------------------------------------
 
@@ -219,13 +247,9 @@ class LocalOnlyGuard:
             return
 
         path = scope.get("path") or "/"
-        supplied, source = self._token_from_request(scope, headers)
-        authed = _consteq(supplied, self.token)
-        if not authed and path not in self.public_paths:
+        if path not in self.public_paths and not self._is_authenticated(scope, headers):
             await self._deny(scope, receive, send, 401, "Unauthorized: missing or invalid KiCad Pilot token")
             return
-
-        set_cookie = authed and source in ("query", "header") and scope.get("type") == "http"
 
         async def send_wrapper(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
@@ -234,9 +258,8 @@ class LocalOnlyGuard:
                 hdrs.append((b"x-content-type-options", b"nosniff"))
                 hdrs.append((b"x-frame-options", b"DENY"))
                 hdrs.append((b"cross-origin-resource-policy", b"same-origin"))
-                if set_cookie:
-                    cookie = f"{TOKEN_COOKIE}={self.token}; Path=/; HttpOnly; SameSite=Strict"
-                    hdrs.append((b"set-cookie", cookie.encode("latin-1")))
+                if not any(k.lower() == b"cache-control" for k, _ in hdrs):
+                    hdrs.append((b"cache-control", b"no-store"))
                 message = {**message, "headers": hdrs}
             await send(message)
 

@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from security import TOKEN_COOKIE, LocalOnlyGuard, load_or_create_token  # noqa: E402
+from security import LocalOnlyGuard, load_or_create_token  # noqa: E402
 
 TOKEN = "t" * 43
 PORT = 8765
@@ -103,22 +103,36 @@ def test_valid_local_requests_pass() -> None:
         origin = f"http://{host}"
         h = {"Host": host, "Origin": origin, "Sec-Fetch-Site": "same-origin", "X-KiCad-Pilot-Token": TOKEN}
         assert _request(guard, headers=h)[0] == 200, host
-    # Cookie (images / EventSource).
-    h = {"Host": f"127.0.0.1:{PORT}", "Cookie": f"other=1; {TOKEN_COOKIE}={TOKEN}"}
-    assert _request(guard, path="/attachments/x.png", method="GET", headers=h)[0] == 200
+    # Query token (<img src>, EventSource).
+    h = {"Host": f"127.0.0.1:{PORT}"}
+    assert _request(guard, path="/attachments/x.png", method="GET", headers=h, query=f"token={TOKEN}".encode())[0] == 200
     assert app.calls == 5
 
 
-def test_ui_with_query_token_sets_strict_httponly_cookie() -> None:
+def test_ui_with_query_token_no_cookie_and_no_referrer() -> None:
     guard, _ = _guard()
     status, headers = _request(
         guard, path="/ui", method="GET", headers={"Host": f"127.0.0.1:{PORT}"}, query=f"theme=dark&token={TOKEN}".encode()
     )
     assert status == 200
-    cookie = headers["set-cookie"]
-    assert cookie.startswith(f"{TOKEN_COOKIE}={TOKEN}")
-    assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
+    assert "set-cookie" not in headers
     assert headers["referrer-policy"] == "no-referrer"
+    assert headers["cache-control"] == "no-store"
+
+
+def test_cookie_is_not_a_credential() -> None:
+    # Cookies on 127.0.0.1 are shared across ports -> must never authenticate.
+    guard, app = _guard()
+    h = {"Host": f"127.0.0.1:{PORT}", "Cookie": f"kicad_pilot_token={TOKEN}"}
+    assert _request(guard, headers=h)[0] == 401
+    assert app.calls == 0
+
+
+def test_any_matching_token_source_is_accepted() -> None:
+    # A stale header/query value must not shadow a valid one.
+    guard, _ = _guard()
+    h = {"Host": f"127.0.0.1:{PORT}", "X-KiCad-Pilot-Token": "stale"}
+    assert _request(guard, headers=h, query=f"token=old&token={TOKEN}".encode())[0] == 200
 
 
 def test_ui_without_token_rejected() -> None:
@@ -142,6 +156,35 @@ def test_token_file_created_private_and_reused(tmp_path, monkeypatch) -> None:
     assert load_or_create_token(p) == t1
     if os.name == "posix":
         assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_truncated_token_file_is_replaced(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("KICAD_PILOT_TOKEN", raising=False)
+    p = tmp_path / ".server_token"
+    p.write_text("short", encoding="utf-8")
+    tok = load_or_create_token(p)
+    assert len(tok) >= 32 and p.read_text(encoding="utf-8").strip() == tok
+
+
+def test_concurrent_first_start_agrees_on_one_token(tmp_path, monkeypatch) -> None:
+    # PCB and Schematic panels may both spawn server.py on first run.
+    import subprocess
+
+    monkeypatch.delenv("KICAD_PILOT_TOKEN", raising=False)
+    p = tmp_path / ".server_token"
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path;"
+        "from security import load_or_create_token; print(load_or_create_token(Path(sys.argv[2])))"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "KICAD_PILOT_TOKEN"}
+    procs = [
+        subprocess.Popen([sys.executable, "-c", code, str(ROOT), str(p)], stdout=subprocess.PIPE, text=True, env=env)
+        for _ in range(8)
+    ]
+    tokens = {pr.communicate(timeout=30)[0].strip() for pr in procs}
+    assert len(tokens) == 1
+    assert tokens == {p.read_text(encoding="utf-8").strip()}
 
 
 def test_server_and_clients_are_wired() -> None:
@@ -149,7 +192,11 @@ def test_server_and_clients_are_wired() -> None:
     assert "Middleware(LocalOnlyGuard, token=API_TOKEN, port=PORT)" in server_src
     plugin_src = (ROOT / "plugin" / "kicad_ai_chat_plugin.py").read_text(encoding="utf-8")
     assert "_auth_headers()" in plugin_src and "&token=" in plugin_src
-    assert "urllib.request.urlopen(f\"{SERVER_URL}" not in plugin_src
+    assert '_open_url(f"{SERVER_URL}/dock-bridge/heartbeat' in plugin_src
+    # /health is public: never send the token to whatever happens to own the port.
+    assert 'urlopen(f"{SERVER_URL}/health"' in plugin_src
     ui_src = (ROOT / "ui.html").read_text(encoding="utf-8")
     assert "X-KiCad-Pilot-Token" in ui_src
     assert "new EventSource('/events')" not in ui_src
+    assert "esc(a.url)" not in ui_src and "authUrl(a.url)" in ui_src
+    assert "html.escape(API_TOKEN" in server_src

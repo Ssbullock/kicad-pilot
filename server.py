@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import json
 import os
 import re
@@ -604,7 +605,7 @@ _load_history()
 async def serve_ui(_request: Request) -> HTMLResponse:
     html_text = UI_HTML_FILE.read_text(encoding="utf-8") if UI_HTML_FILE.exists() else "<h1>ui.html missing</h1>"
     # Only reachable with a valid token (LocalOnlyGuard), so embedding it here leaks nothing new.
-    meta = f'<meta name="kicad-pilot-token" content="{API_TOKEN}" />'
+    meta = f'<meta name="kicad-pilot-token" content="{html.escape(API_TOKEN, quote=True)}" />'
     html_text = html_text.replace("<head>", f"<head>\n{meta}", 1)
     return HTMLResponse(html_text, headers={"Cache-Control": "no-store"})
 

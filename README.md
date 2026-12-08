@@ -189,6 +189,21 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 | `KICAD_PILOT_CWD` | Default workspace directory for agent CLIs | Active KiCad board's project directory |
 | `KICAD_PILOT_PORT` | Local port for the `AI Chat` backend server | `8765` |
 | `KICAD_MCP_DATASHEET_DIR` | Shared global cache for downloaded PDF datasheets | `~/.kicad-mcp/datasheets` |
+| `KICAD_PILOT_TOKEN` | Pin the local API token instead of using `.server_token` | Generated on first start |
+| `KICAD_PILOT_ALLOWED_HOSTS` | Extra `Host` header values to accept (comma-separated) | Loopback only |
+| `KICAD_PILOT_ALLOWED_ORIGINS` | Extra browser origins to accept (comma-separated) | Same origin only |
+
+---
+
+## Security Model
+
+The `AI Chat` backend launches agent CLIs with `--dangerously-skip-permissions`, so the local HTTP server is treated as a privileged endpoint. Every request goes through `security.LocalOnlyGuard`, which rejects it unless:
+
+- the `Host` header is `127.0.0.1`, `localhost` or `[::1]` on the configured port (blocks DNS rebinding);
+- the browser-reported `Origin` / `Sec-Fetch-Site` is our own origin (blocks pages on other sites and on other localhost ports);
+- it carries the per-install token from `.server_token` as `X-KiCad-Pilot-Token` header or `?token=` query parameter (only `/health` is exempt).
+
+The KiCad plugin reads `.server_token` and passes it automatically. To open the UI in a regular browser, use `http://127.0.0.1:8765/ui?token=<contents of .server_token>`. Delete the file and restart the server to rotate the token. On Windows the file inherits the folder ACL, so keep the install under your user profile rather than a shared location such as `C:\`.
 
 ---
 
@@ -196,6 +211,7 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 
 ```bash
 .venv/bin/python tests/test_crash_and_discard.py
+.venv/bin/python -m pytest tests/test_security.py
 ```
 
 ---

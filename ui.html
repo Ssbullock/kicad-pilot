@@ -1318,7 +1318,23 @@
 </div>
 
 <script>
+const KP_TOKEN = (document.querySelector('meta[name="kicad-pilot-token"]') || {}).content || '';
 const params = new URLSearchParams(window.location.search);
+if (params.has('token')) {
+  const _cleanUrl = new URL(window.location.href);
+  _cleanUrl.searchParams.delete('token');
+  try { history.replaceState(null, '', _cleanUrl.pathname + _cleanUrl.search); } catch (_) {}
+}
+const _origFetch = window.fetch.bind(window);
+window.fetch = (input, init = {}) => {
+  const urlStr = typeof input === 'string' ? input : (input && input.url) || '';
+  if (urlStr.startsWith('/') && KP_TOKEN) {
+    const hdrs = new Headers(init.headers || {});
+    if (!hdrs.has('X-KiCad-Pilot-Token')) hdrs.set('X-KiCad-Pilot-Token', KP_TOKEN);
+    init = { ...init, headers: hdrs };
+  }
+  return _origFetch(input, init);
+};
 const activeEditor = (params.get('editor') || 'pcb').toLowerCase();
 const editorPillEl = document.getElementById('editorPill');
 if (activeEditor === 'schematic') {
@@ -2585,7 +2601,8 @@ function applyStreamEvent(ev) {
 
 function connectLiveBus() {
   try {
-    const es = new EventSource('/events');
+    const evUrl = KP_TOKEN ? `/events?token=${encodeURIComponent(KP_TOKEN)}` : '/events';
+    const es = new EventSource(evUrl);
     es.onmessage = (msg) => {
       let ev;
       try { ev = JSON.parse(msg.data); } catch (_) { return; }

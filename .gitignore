@@ -12,6 +12,7 @@ build/
 .conversations.json
 .change_journal.jsonl
 .mcp_runtime_config.json
+.session_token
 .attachments/
 .renders/
 vendor/

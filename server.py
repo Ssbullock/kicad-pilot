@@ -12,15 +12,19 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -50,18 +54,160 @@ from tools.snapshots import (
 )
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 HOST = os.environ.get("KICAD_PILOT_HOST", "127.0.0.1")
 PORT = int(os.environ.get("KICAD_PILOT_PORT", "8765"))
+ALLOW_UNSAFE_PERMISSIONS = (
+    os.environ.get("KICAD_PILOT_ALLOW_UNSAFE_PERMISSIONS", "0").strip().lower() in ("1", "true", "yes")
+)
 BASE_DIR = Path(__file__).resolve().parent
 UI_HTML_FILE = BASE_DIR / "ui.html"
 MCP_CONFIG_FILE = BASE_DIR / ".mcp_runtime_config.json"
 HISTORY_FILE = BASE_DIR / ".conversations.json"
 ATTACHMENTS_DIR = BASE_DIR / ".attachments"
 ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+
+TOKEN_HEADER = "X-KiCad-Pilot-Token"
+SESSION_COOKIE = "kicad_pilot_session"
+TOKEN_FILE = Path(os.environ.get("KICAD_PILOT_TOKEN_FILE", str(Path.home() / ".kicad-pilot" / ".session_token"))).expanduser()
+SESSION_TOKEN = os.environ.get("KICAD_PILOT_TOKEN", "").strip() or secrets.token_urlsafe(32)
+
+
+def _write_session_token_file() -> None:
+    """Persist the per-launch session token with strict 0600 owner-only permissions."""
+    for target in (TOKEN_FILE, BASE_DIR / ".session_token"):
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(SESSION_TOKEN)
+            try:
+                os.chmod(str(target), 0o600)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
+def _cleanup_session_token_file() -> None:
+    for target in (TOKEN_FILE, BASE_DIR / ".session_token"):
+        try:
+            if target.exists() and target.read_text(encoding="utf-8").strip() == SESSION_TOKEN:
+                target.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+_write_session_token_file()
+atexit.register(_cleanup_session_token_file)
+
+
+def _allowed_hosts() -> set[str]:
+    hosts = {
+        f"127.0.0.1:{PORT}",
+        f"localhost:{PORT}",
+        f"[::1]:{PORT}",
+        f"{HOST}:{PORT}",
+    }
+    if PORT == 80:
+        hosts.update({"127.0.0.1", "localhost", "[::1]", HOST})
+    return {h.lower() for h in hosts}
+
+
+def _allowed_origins() -> set[str]:
+    origins = {
+        f"http://127.0.0.1:{PORT}",
+        f"http://localhost:{PORT}",
+        f"http://[::1]:{PORT}",
+        f"http://{HOST}:{PORT}",
+    }
+    if PORT == 80:
+        origins.update({"http://127.0.0.1", "http://localhost", "http://[::1]", f"http://{HOST}"})
+    return {o.lower() for o in origins}
+
+
+def _token_matches(candidate: str | None) -> bool:
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate.strip(), SESSION_TOKEN)
+
+
+class LocalSecurityMiddleware(BaseHTTPMiddleware):
+    """Defense-in-depth protection against localhost CSRF, DNS rebinding, and unauthorized callers.
+
+    1. Strict `Host` header allowlist (blocks DNS rebinding such as evil.com -> 127.0.0.1).
+    2. Strict `Origin`, `Referer`, and `Sec-Fetch-Site` enforcement + zero CORS (blocks cross-origin browsers).
+    3. Constant-time per-launch session token (`X-KiCad-Pilot-Token` required on every POST route;
+       token/HttpOnly SameSite=Strict cookie required on all non-health GET routes).
+    4. Strict `Content-Type: application/json` enforcement on JSON POST routes (blocks text/plain CSRF).
+    """
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        # 1. Host header validation (anti-DNS-rebinding)
+        host_hdr = (request.headers.get("host") or "").strip().lower()
+        if not host_hdr or host_hdr not in _allowed_hosts():
+            return JSONResponse({"ok": False, "error": "Forbidden: invalid Host header."}, status_code=403)
+
+        # 2. Reject CORS preflights outright
+        if request.method == "OPTIONS":
+            return JSONResponse({"ok": False, "error": "Forbidden: cross-origin preflight rejected."}, status_code=403)
+
+        # 3. Origin / Referer / Sec-Fetch-Site validation (anti-CSRF)
+        allowed_orig = _allowed_origins()
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin and origin not in allowed_orig:
+            return JSONResponse({"ok": False, "error": "Forbidden: invalid Origin header."}, status_code=403)
+
+        referer = (request.headers.get("referer") or "").strip()
+        if referer:
+            parsed = urllib.parse.urlsplit(referer)
+            ref_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+            if ref_origin not in allowed_orig:
+                return JSONResponse({"ok": False, "error": "Forbidden: invalid Referer header."}, status_code=403)
+
+        sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch and sec_fetch not in ("same-origin", "none"):
+            return JSONResponse({"ok": False, "error": "Forbidden: cross-site request rejected."}, status_code=403)
+
+        path = request.url.path
+        hdr_tok = request.headers.get(TOKEN_HEADER)
+        cookie_tok = request.cookies.get(SESSION_COOKIE)
+        query_tok = request.query_params.get("token")
+
+        # 4. Token authentication
+        if path == "/health" and request.method == "GET":
+            pass  # minimal liveness check only (no sensitive metadata returned)
+        elif request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            # All state-changing routes MUST present the custom token header (immune to cookie-CSRF).
+            if not _token_matches(hdr_tok):
+                return JSONResponse({"ok": False, "error": "Unauthorized: missing or invalid session token."}, status_code=401)
+            # Block simple-request non-JSON Content-Type CSRF attempts on JSON endpoints
+            if path != "/attachments/upload":
+                ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+                clen = int(request.headers.get("content-length") or "0") if (request.headers.get("content-length") or "").isdigit() else 0
+                if (ctype and ctype != "application/json") or (clen > 0 and ctype != "application/json"):
+                    return JSONResponse({"ok": False, "error": "Unsupported Media Type: expected application/json."}, status_code=415)
+        elif path == "/ui":
+            if not (_token_matches(query_tok) or _token_matches(cookie_tok) or _token_matches(hdr_tok)):
+                return JSONResponse({"ok": False, "error": "Unauthorized: open AI Chat from KiCad or provide session token."}, status_code=401)
+        elif path == "/events" or path.startswith("/attachments/"):
+            if not (_token_matches(hdr_tok) or _token_matches(cookie_tok) or _token_matches(query_tok)):
+                return JSONResponse({"ok": False, "error": "Unauthorized: missing or invalid session token."}, status_code=401)
+        else:
+            if not (_token_matches(hdr_tok) or _token_matches(cookie_tok)):
+                return JSONResponse({"ok": False, "error": "Unauthorized: missing or invalid session token."}, status_code=401)
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
 
 
 def _ensure_runtime_mcp_config() -> Path:
@@ -597,20 +743,24 @@ _load_history()
 
 async def serve_ui(_request: Request) -> HTMLResponse:
     html_text = UI_HTML_FILE.read_text(encoding="utf-8") if UI_HTML_FILE.exists() else "<h1>ui.html missing</h1>"
-    return HTMLResponse(html_text)
+    meta_tag = f'<meta name="kicad-pilot-token" content="{SESSION_TOKEN}" />'
+    if "</head>" in html_text:
+        html_text = html_text.replace("</head>", f"  {meta_tag}\n</head>", 1)
+    else:
+        html_text = meta_tag + html_text
+    resp = HTMLResponse(html_text)
+    resp.set_cookie(
+        key=SESSION_COOKIE,
+        value=SESSION_TOKEN,
+        httponly=True,
+        samesite="strict",
+        path="/",
+    )
+    return resp
 
 
 async def health(_request: Request) -> JSONResponse:
-    convo = _conversations.get(_active_local_id) if _active_local_id else None
-    return JSONResponse(
-        {
-            "ok": True,
-            "ready": True,
-            "active_local_id": _active_local_id,
-            "conversation_id": convo.get("agy_conversation_id") if convo else None,
-            "agents": AGENT_PROFILES,
-        }
-    )
+    return JSONResponse({"ok": True, "ready": True})
 
 
 async def list_agents(_request: Request) -> JSONResponse:
@@ -1089,8 +1239,11 @@ async def _stream_agy(
         "--output-format",
         "stream-json",
         "--disable-slash-commands",
-        "--dangerously-skip-permissions",
     ]
+    if ALLOW_UNSAFE_PERMISSIONS:
+        cmd.append("--dangerously-skip-permissions")
+    else:
+        cmd.append("--sandbox")
     if agy_cid:
         cmd.extend(["--conversation", agy_cid, "-p", prompt_text])
     else:
@@ -1224,15 +1377,24 @@ async def _stream_claude(
         "--strict-mcp-config",
         "--mcp-config",
         str(MCP_CONFIG_FILE),
-        "--dangerously-skip-permissions",
         "--model",
         model_id or "sonnet",
     ]
+    if ALLOW_UNSAFE_PERMISSIONS:
+        cmd.append("--dangerously-skip-permissions")
+    else:
+        # Least-privilege sandbox: allow ONLY kicad-pilot MCP tools + read-only Read (for screenshots/datasheets);
+        # explicitly remove shell execution and arbitrary file-write tools (Bash/Write/Edit/WebFetch).
+        cmd.extend([
+            "--tools", "Read",
+            "--allowedTools", "mcp__kicad-pilot__*", "Read",
+            "--disallowedTools", "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch",
+        ])
     sess_id = convo.get("claude_session_id")
     if sess_id:
-        cmd.extend(["--resume", sess_id, prompt_text])
+        cmd.extend(["--resume", sess_id, "--", prompt_text])
     else:
-        cmd.extend(["--append-system-prompt", KICAD_SYSTEM_PREAMBLE, prompt_text])
+        cmd.extend(["--append-system-prompt", KICAD_SYSTEM_PREAMBLE, "--", prompt_text])
 
     global _active_proc
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
@@ -1326,7 +1488,10 @@ async def _stream_codex(
     if not CODEX_BIN:
         yield f"data: {json.dumps({'type': 'error', 'text': 'Codex CLI not installed on this machine (npm i -g @openai/codex).'})}\n\n"
         return
-    cmd = [CODEX_BIN, "exec", "--json", f"{KICAD_SYSTEM_PREAMBLE}\n\nUser: {prompt_text}"]
+    cmd = [CODEX_BIN, "exec"]
+    if not ALLOW_UNSAFE_PERMISSIONS:
+        cmd.extend(["--sandbox", "read-only"])
+    cmd.extend(["--json", "--", f"{KICAD_SYSTEM_PREAMBLE}\n\nUser: {prompt_text}"])
     global _active_proc
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     proc = await asyncio.create_subprocess_exec(
@@ -1874,6 +2039,7 @@ async def dock_bridge_reload_schematic(_request: Request) -> JSONResponse:
 
 
 app = Starlette(
+    middleware=[Middleware(LocalSecurityMiddleware)],
     routes=[
         Route("/ui", serve_ui, methods=["GET"]),
         Route("/health", health, methods=["GET"]),

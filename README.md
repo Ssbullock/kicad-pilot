@@ -32,7 +32,9 @@ Select a routed channel and replicate its exact placement, trace widths, layers,
 
 ## Highlights
 
+- **Pure KiCad IPC MCP Server (`--mcp-only` = Zero SWIG):** `mcp_server.py` and all 87 tools run purely over the KiCad 9/10 IPC API (`kicad-python`) + `kicad-cli` with **zero `pcbnew` / SWIG dependency**. *(See [Architecture & KiCad API Notes](#architecture--kicad-api-notes) below regarding the optional docked UI plugin.)*
 - **Non-Destructive Live IPC Editing:** Every PCB edit happens live in KiCad RAM via the KiCad 9/10 IPC API (`kicad-python`). Tools never overwrite your saved `.kicad_pcb` on disk — `Cmd+Z` / `Ctrl+Z` and **Discard Changes** always work cleanly.
+- **Hardened Local Backend & Least-Privilege Agent Execution:** Strict `Host` allowlist (anti-DNS-rebinding), `Origin`/`Referer`/`Sec-Fetch-Site` enforcement (anti-CSRF), per-launch `0600` session token (`X-KiCad-Pilot-Token` + `HttpOnly; SameSite=Strict` cookie), and sandboxed least-privilege CLI flags (no `--dangerously-skip-permissions` by default).
 - **Native Docked `AI Chat` Panel (PCB + Schematic):** Embeds a native WebView dock pane inside KiCad's `wxAuiManager` that auto-docks in both **PCB Editor** and **Schematic Editor**, syncs live selection pills, supports `@mentions` (footprints, nets, `@DRC`, `@unrouted`), screenshot capture/paste, Stop/Cancel generation (`■`), and dark/light theme matching.
 - **Bring Your Own Agent (BYO CLI):** Switch between **Claude Code** (`sonnet`/`haiku`/`opus`), **OpenAI Codex**, and **Antigravity** inside the docked panel — or use the `kicad-pilot` MCP server standalone from your favorite IDE/CLI.
 - **Cursor-Style Review Changes & Staged Schematic Diffs:**
@@ -157,25 +159,45 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 
 ---
 
-## Architecture
+## Architecture & KiCad API Notes
 
 ```
 ┌──────────────────────────────────────────────────────────┐
 │ KiCad 9/10 PCB Editor & Schematic Editor                 │
-│  ├── Native Docked "AI Chat" Plugin (wxAuiManager +      │
-│  │   wx.html2.WebView, crash-safe timers, Discard sync)  │
+│  ├── Native Docked "AI Chat" Plugin (optional; uses      │
+│  │   pcbnew.ActionPlugin + wxAuiManager + WebView)       │
 │  └── KiCad IPC API (in-memory live board edits)          │
 └───────────────┬──────────────────────────────┬───────────┘
                 │ HTTP + SSE (127.0.0.1:8765)  │ IPC Socket
+                │ Host/Origin + Session Token  │ (Pure IPC, 0 SWIG)
 ┌───────────────▼──────────────┐   ┌───────────▼───────────┐
 │ server.py + ui.html          │   │ mcp_server.py         │
 │ • BYO Agent Switcher         ├──►│ (kicad-pilot, stdio)  │
-│ • Review Changes + SVG Diff  │   │ • 87 Engineering Tools│
-│ • Live @mentions & Stop (■)  │   │ • Atomic Snapshots    │
-└──────────────────────────────┘   │ • Rust A* Autorouter  │
-                                   │ • kicad-cli DRC/ERC   │
+│ • Least-Privilege CLI Mode   │   │ • 87 Engineering Tools│
+│ • Review Changes + SVG Diff  │   │ • Atomic Snapshots    │
+│ • Live @mentions & Stop (■)  │   │ • Rust A* Autorouter  │
+└──────────────────────────────┘   │ • kicad-cli DRC/ERC   │
                                    └───────────────────────┘
 ```
+
+### Pure IPC vs. SWIG (`pcbnew`) Separation
+- **`mcp_server.py` + all 87 tools (`tools/*.py`):** 100% pure KiCad 9/10 **IPC API** (`kicad-python` / `kipy`) + `kicad-cli` — **completely free of SWIG (`pcbnew`)**. If you want a strictly SWIG-free setup, install with `./install.sh --mcp-only` and connect `kicad-pilot` directly to Claude Code, Cursor, or Codex.
+- **`plugin/kicad_ai_chat_plugin.py` (optional docked UI):** Imports `pcbnew` (`pcbnew.ActionPlugin`, `pcbnew.GetBoard()`) solely because KiCad 9/10's IPC plugin API does not yet expose an in-process `wxAuiManager` dockable WebView pane hook. Once KiCad IPC adds native UI docking panes, this bridge can drop `pcbnew` completely.
+
+---
+
+## Security Model
+
+The local `AI Chat` HTTP backend (`server.py`, bound to `127.0.0.1:8765`) enforces defense-in-depth protections against browser CSRF, DNS rebinding, and unintended shell execution:
+
+1. **Anti-DNS-Rebinding (`Host` allowlist):** Rejects any request whose `Host` header is not strictly loopback (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`) with `403 Forbidden`.
+2. **Anti-CSRF (`Origin` / `Referer` / `Sec-Fetch-Site` + Zero CORS):** Rejects cross-origin `Origin`, `Referer`, `Sec-Fetch-Site: cross-site`, and `OPTIONS` preflights with `403 Forbidden`, and enforces `Content-Type: application/json` on JSON POST routes.
+3. **Per-Launch Cryptographic Session Token (`0600`):** Generates a fresh 256-bit token on startup written owner-only (`0600`) to `~/.kicad-pilot/.session_token`. Every `POST` route requires the custom `X-KiCad-Pilot-Token` header (never cookie-only), and `/ui` sets an `HttpOnly; SameSite=Strict` session cookie. `/health` returns only `{"ok": true, "ready": true}`.
+4. **Least-Privilege CLI Sandboxing (No `--dangerously-skip-permissions` by default):**
+   - **Claude Code:** Launched with `--strict-mcp-config`, `--tools Read`, `--allowedTools mcp__kicad-pilot__* Read`, and `--disallowedTools Bash Write Edit MultiEdit NotebookEdit WebFetch WebSearch` — shell and arbitrary file-write tools are completely disabled.
+   - **Antigravity (`agy`):** Launched with `--sandbox` (terminal restrictions enabled).
+   - **Codex CLI:** Launched with `--sandbox read-only`.
+   - Set `KICAD_PILOT_ALLOW_UNSAFE_PERMISSIONS=1` **only** if you intentionally want unrestricted agent CLI permissions in an isolated environment.
 
 ---
 
@@ -188,6 +210,8 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 | `KICAD_PILOT_DIR` | Override install directory used by the KiCad plugin | Read from `~/.kicad-pilot/config.json` |
 | `KICAD_PILOT_CWD` | Default workspace directory for agent CLIs | Active KiCad board's project directory |
 | `KICAD_PILOT_PORT` | Local port for the `AI Chat` backend server | `8765` |
+| `KICAD_PILOT_TOKEN` | Optional fixed session token (otherwise generated per launch) | Random 256-bit token (`0600`) |
+| `KICAD_PILOT_ALLOW_UNSAFE_PERMISSIONS` | Opt-in (`1`) to allow `--dangerously-skip-permissions` | `0` (disabled / sandboxed) |
 | `KICAD_MCP_DATASHEET_DIR` | Shared global cache for downloaded PDF datasheets | `~/.kicad-mcp/datasheets` |
 
 ---
@@ -196,6 +220,7 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 
 ```bash
 .venv/bin/python tests/test_crash_and_discard.py
+.venv/bin/python tests/test_security.py
 ```
 
 ---

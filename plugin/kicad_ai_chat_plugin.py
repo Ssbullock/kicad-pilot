@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 import pcbnew
@@ -109,14 +110,42 @@ def _stat_mtime_ns(path: str | None) -> int:
         return 0
 
 
+TOKEN_HEADER = "X-KiCad-Pilot-Token"
+
+
+def _read_session_token() -> str:
+    """Read the per-launch 0600 session token written by server.py."""
+    env_tok = os.environ.get("KICAD_PILOT_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    candidates = [
+        os.path.join(os.path.expanduser("~"), ".kicad-pilot", ".session_token"),
+        os.path.join(INSTALL_DIR, ".session_token"),
+    ]
+    for p in candidates:
+        try:
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as fh:
+                    tok = fh.read().strip()
+                if tok:
+                    return tok
+        except Exception:
+            pass
+    return ""
+
+
 def _post_json(endpoint: str, payload: dict, timeout: float = 0.45, blocking: bool = False) -> None:
     def _send():
         try:
             body = json.dumps(payload).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            tok = _read_session_token()
+            if tok:
+                headers[TOKEN_HEADER] = tok
             req = urllib.request.Request(
                 f"{SERVER_URL}{endpoint}",
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -404,7 +433,9 @@ class AIChatWebPanel(wx.Panel):
         theme = "dark" if dark else "light"
         try:
             if ok:
-                self._web.LoadURL(f"{SERVER_URL}/ui?theme={theme}&editor={self._editor}")
+                tok = _read_session_token()
+                tok_q = f"&token={urllib.parse.quote(tok)}" if tok else ""
+                self._web.LoadURL(f"{SERVER_URL}/ui?theme={theme}&editor={self._editor}{tok_q}")
             else:
                 bg = "#1e1e1e" if dark else "#ffffff"
                 fg = "#e0e0e0" if dark else "#1f2328"
@@ -719,7 +750,12 @@ def _start_schematic_auto_docker(owner_frame=None) -> None:
             return
         try:
             q = "1" if has_sch else "0"
-            with urllib.request.urlopen(f"{SERVER_URL}/dock-bridge/heartbeat?has_sch={q}", timeout=0.4) as resp:
+            headers = {}
+            tok = _read_session_token()
+            if tok:
+                headers[TOKEN_HEADER] = tok
+            req = urllib.request.Request(f"{SERVER_URL}/dock-bridge/heartbeat?has_sch={q}", headers=headers)
+            with urllib.request.urlopen(req, timeout=0.4) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("toggle_schematic") and not _app_exiting:
                     def _do_toggle():

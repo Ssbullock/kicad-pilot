@@ -56,6 +56,7 @@ Select a routed channel and replicate its exact placement, trace widths, layers,
 
 - **KiCad 9.0 or 10.0** with IPC API enabled (`Preferences -> Plugins -> [x] Enable KiCad API`)
 - **Python 3.10+**
+- **Linux (Debian/Ubuntu) — for the docked `AI Chat` panel only:** `sudo apt install python3-wxgtk-webview4.0` *(provides `wx.html2` WebView for KiCad's system wxPython; not needed for `--mcp-only`)*
 - At least one MCP client or CLI agent:
   - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`)
   - [Cursor](https://cursor.com)
@@ -227,6 +228,8 @@ The local `AI Chat` HTTP backend (`server.py`, bound to `127.0.0.1:8765`) enforc
 
 ## Troubleshooting
 
+- **"AI Chat backend failed to start"**: Check `~/.kicad-pilot/server.log` for the exact Python traceback, or start `.venv/bin/python server.py` manually to test.
+- **Plugin missing or WebView error on Linux**: Debian/Ubuntu ships `wx.html2` separately — install it with `sudo apt install python3-wxgtk-webview4.0` (Fedora: `sudo dnf install python3-wxpython4-webview`) and restart KiCad.
 - **"Could not connect to KiCad IPC API"**: Make sure KiCad 9/10 PCB Editor is open with a `.kicad_pcb` loaded and **Preferences → Plugins → Enable KiCad API** is checked.
 - **"KiCad PCB Editor is currently busy"**: Click the PCB canvas and press `Esc` (or close any open modal dialog such as DRC or Properties), then retry.
 - **"KiCadRoutingTools not found"**: Run `./install.sh --with-router` (or set `KICAD_ROUTING_TOOLS_DIR` to your local checkout of [drandyhaas/KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)).

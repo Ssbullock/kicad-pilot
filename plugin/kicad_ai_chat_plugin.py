@@ -25,11 +25,27 @@ import urllib.request
 import pcbnew
 import wx
 import wx.aui
-import wx.html2
+
+try:
+    import wx.html2 as _wx_html2
+    _HAS_WEBVIEW = True
+except ImportError:
+    _wx_html2 = None
+    _HAS_WEBVIEW = False
 
 SERVER_URL = os.environ.get("KICAD_PILOT_URL", "http://127.0.0.1:8765")
+SERVER_LOG_PATH = os.path.join(os.path.expanduser("~"), ".kicad-pilot", "server.log")
 PCB_PANE_NAME = "KiCadAIChatPane"
 SCH_PANE_NAME = "KiCadAIChatSchPane"
+
+_MISSING_WEBVIEW_MSG = (
+    "KiCad's Python environment is missing wx.html2 (WebView), which is required for the docked AI Chat panel.\n\n"
+    "On Debian / Ubuntu, install it with:\n"
+    "  sudo apt install python3-wxgtk-webview4.0\n\n"
+    "On Fedora:\n"
+    "  sudo dnf install python3-wxpython4-webview\n\n"
+    "Then restart KiCad."
+)
 
 
 def _resolve_install_dir() -> str:
@@ -230,6 +246,17 @@ def _is_server_up() -> bool:
         return False
 
 
+_STRIPPED_ENV_KEYS = ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__")
+
+
+def _build_server_env(base_env: dict | None = None) -> dict:
+    """Strip KiCad's inherited Python paths so the plugin's .venv resolves its own site-packages."""
+    src = os.environ if base_env is None else base_env
+    env = {k: v for k, v in src.items() if k not in _STRIPPED_ENV_KEYS}
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
 def _ensure_server_running() -> bool:
     global _server_proc, INSTALL_DIR, VENV_PYTHON, SERVER_SCRIPT
     if _is_server_up():
@@ -242,14 +269,29 @@ def _ensure_server_running() -> bool:
     kwargs = {}
     if sys.platform.startswith("win"):
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    _server_proc = subprocess.Popen(
-        [VENV_PYTHON, SERVER_SCRIPT],
-        cwd=INSTALL_DIR,
-        env=os.environ.copy(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        **kwargs,
-    )
+    log_fh = None
+    try:
+        os.makedirs(os.path.dirname(SERVER_LOG_PATH), exist_ok=True)
+        log_fh = open(SERVER_LOG_PATH, "a", encoding="utf-8")
+        log_fh.write(f"\n--- KiCad Pilot server start ({time.strftime('%Y-%m-%d %H:%M:%S')}) ---\n")
+        log_fh.flush()
+    except Exception:
+        log_fh = None
+    try:
+        _server_proc = subprocess.Popen(
+            [VENV_PYTHON, SERVER_SCRIPT],
+            cwd=INSTALL_DIR,
+            env=_build_server_env(),
+            stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL,
+            **kwargs,
+        )
+    finally:
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
     for _ in range(40):
         time.sleep(0.25)
         if _is_server_up():
@@ -339,11 +381,11 @@ class AIChatWebPanel(wx.Panel):
             self._board_path = _get_live_board_path()
 
         sizer = wx.BoxSizer(wx.VERTICAL)
-        self._web = wx.html2.WebView.New(self)
+        self._web = _wx_html2.WebView.New(self)
         sizer.Add(self._web, 1, wx.EXPAND)
         self.SetSizer(sizer)
 
-        self._web.Bind(wx.html2.EVT_WEBVIEW_LOADED, self._on_loaded)
+        self._web.Bind(_wx_html2.EVT_WEBVIEW_LOADED, self._on_loaded)
         self.Bind(wx.EVT_SYS_COLOUR_CHANGED, self._on_theme_changed)
         self.Bind(wx.EVT_SIZE, self._on_size)
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
@@ -442,6 +484,7 @@ class AIChatWebPanel(wx.Panel):
                 self._web.SetPage(
                     f"<html><body style='background:{bg};color:{fg};font-family:-apple-system,Segoe UI,sans-serif;padding:16px;font-size:13px;'>"
                     "<b>AI Chat backend failed to start.</b><br><br>"
+                    f"Check <code>{SERVER_LOG_PATH}</code> for the exact error.<br><br>"
                     "Run <code>./install.sh</code> (macOS/Linux) or <code>./install.ps1</code> (Windows) in your "
                     "<code>kicad-pilot</code> directory, or start <code>server.py</code> manually.</body></html>",
                     SERVER_URL,
@@ -827,7 +870,7 @@ def _start_schematic_auto_docker(owner_frame=None) -> None:
 
         sch_frame = _find_frame_by_kind("schematic")
         has_sch = _is_wx_alive(sch_frame) and sch_frame.IsShown()
-        if has_sch and not _state["auto_docked"]:
+        if _HAS_WEBVIEW and has_sch and not _state["auto_docked"]:
             _state["auto_docked"] = True
             _dock_in_frame(sch_frame, SCH_PANE_NAME, editor="schematic", toggle=False)
         elif not _is_wx_alive(sch_frame):
@@ -846,6 +889,9 @@ class AIChatDockPlugin(pcbnew.ActionPlugin):
         self.show_toolbar_button = True
 
     def Run(self) -> None:
+        if not _HAS_WEBVIEW:
+            wx.MessageBox(_MISSING_WEBVIEW_MSG, "AI Chat — Missing wx.html2", wx.OK | wx.ICON_WARNING)
+            return
         pcb_frame = _find_frame_by_kind("pcb")
         if not _is_wx_alive(pcb_frame):
             wx.MessageBox("Could not locate KiCad PCB Editor window.", "AI Chat")
@@ -865,6 +911,9 @@ class AIChatSchematicDockPlugin(pcbnew.ActionPlugin):
         self.show_toolbar_button = False
 
     def Run(self) -> None:
+        if not _HAS_WEBVIEW:
+            wx.MessageBox(_MISSING_WEBVIEW_MSG, "AI Chat — Missing wx.html2", wx.OK | wx.ICON_WARNING)
+            return
         sch_frame = _find_frame_by_kind("schematic")
         if not _is_wx_alive(sch_frame):
             wx.MessageBox(

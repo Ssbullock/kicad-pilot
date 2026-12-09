@@ -74,6 +74,21 @@ if [ "$SKIP_PLUGIN" -eq 0 ]; then
     echo "NOTE: Could not find an existing KiCad 9.0/10.0 user folder."
     echo "      Copy $PLUGIN_SRC manually into your KiCad scripting/plugins/ folder."
   fi
+
+  # On Linux, KiCad's system wxPython often omits wx.html2 unless the webview package is installed
+  if [ "$(uname -s)" = "Linux" ]; then
+    if ! "$PYTHON_BIN" -c "import wx.html2" >/dev/null 2>&1; then
+      echo ""
+      echo "WARN: System Python is missing 'wx.html2' (required for the docked AI Chat WebView panel)."
+      if command -v apt-get >/dev/null 2>&1; then
+        echo "      Install it on Debian/Ubuntu with:  sudo apt install python3-wxgtk-webview4.0"
+      elif command -v dnf >/dev/null 2>&1; then
+        echo "      Install it on Fedora with:         sudo dnf install python3-wxpython4-webview"
+      else
+        echo "      Install your distro's wxPython WebView package (wx.html2), then restart KiCad."
+      fi
+    fi
+  fi
 fi
 
 # 5. Optional: Install KiCadRoutingTools for Rust A* & Dubins diff-pair autorouting

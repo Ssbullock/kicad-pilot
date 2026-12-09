@@ -296,10 +296,39 @@ def test_swap_entries_and_router_drc_guards() -> None:
         assert token in ui_src, f"Missing {token} in ui.html"
 
 
+def test_linux_plugin_env_and_webview_guards() -> None:
+    """Regression test for GitHub Issue #4: inherited PYTHONPATH/PYTHONHOME, server.log, and missing wx.html2."""
+    plugin_src = (ROOT / "plugin" / "kicad_ai_chat_plugin.py").read_text(encoding="utf-8")
+    # 1) Must strip KiCad's inherited PYTHONPATH / PYTHONHOME / VIRTUAL_ENV before spawning .venv server.py
+    assert '"PYTHONPATH"' in plugin_src and '"PYTHONHOME"' in plugin_src
+    assert "def _build_server_env(" in plugin_src
+    assert "env=_build_server_env()" in plugin_src
+    # 2) Must log backend output to ~/.kicad-pilot/server.log instead of silently discarding to DEVNULL
+    assert "server.log" in plugin_src
+    assert "SERVER_LOG_PATH" in plugin_src
+    # 3) Must guard wx.html2 import so missing python3-wxgtk-webview4.0 doesn't silently hide the plugin
+    assert "import wx.html2 as _wx_html2" in plugin_src
+    assert "python3-wxgtk-webview4.0" in plugin_src
+    # 4) Verify _build_server_env behavior directly by extracting & evaluating its strip list
+    ns: dict = {"os": __import__("os")}
+    m = re.search(r"(_STRIPPED_ENV_KEYS\s*=.*?\n\n\ndef _build_server_env.*?return env)", plugin_src, re.S)
+    assert m, "Could not locate _build_server_env in plugin"
+    exec(m.group(1), ns)
+    cleaned = ns["_build_server_env"](
+        {"PATH": "/usr/bin", "PYTHONPATH": "/usr/lib/python3/dist-packages", "PYTHONHOME": "/usr", "VIRTUAL_ENV": "/bad", "HOME": "/home/u"}
+    )
+    assert "PYTHONPATH" not in cleaned
+    assert "PYTHONHOME" not in cleaned
+    assert "VIRTUAL_ENV" not in cleaned
+    assert cleaned["PATH"] == "/usr/bin"
+    assert cleaned["PYTHONUNBUFFERED"] == "1"
+
+
 if __name__ == "__main__":
     test_plugin_no_owned_wx_timers()
     test_live_board_reconciliation()
     test_discard_vs_save_and_schematic_rollback()
     test_no_fake_review_changes_on_noop()
     test_swap_entries_and_router_drc_guards()
+    test_linux_plugin_env_and_webview_guards()
     print("ALL_REGRESSION_TESTS_PASSED")

@@ -22,3 +22,8 @@ vendor/
 Thumbs.db
 .vscode/
 .idea/
+
+# Schematic write guard runtime state
+.editor_state/
+.sch_reload_request.json
+*.tmp

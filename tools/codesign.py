@@ -27,6 +27,7 @@ from scipy.optimize import linear_sum_assignment
 
 from tools.autoroute import autoroute_nets, get_unrouted_nets
 from tools.datasheets import get_mcu_pin_constraints
+from tools.sch_guard import write_schematic
 from tools.design_rules import compute_drc_delta, load_project_rules_dict, snapshot_drc_signatures
 from tools.ipc_client import (
     KICAD_CLI,
@@ -482,8 +483,14 @@ def analyze_pin_swaps(
     )
 
 
-def _swap_labels_in_schematic(sch_path: Path, net_swap_map: dict[str, str], reference: str) -> dict[str, Any]:
-    """Swap local/global net labels connected directly to `reference`'s pins in `.kicad_sch` (with backup + ERC)."""
+def _swap_labels_in_schematic(
+    sch_path: Path, net_swap_map: dict[str, str], reference: str, *, guarded: bool = True
+) -> dict[str, Any]:
+    """Swap local/global net labels connected directly to `reference`'s pins in `.kicad_sch` (with backup + ERC).
+
+    ``guarded=False`` is only for throw-away temp copies (review previews): no editor check,
+    no reload request, no backup.
+    """
     raw = sch_path.read_text(encoding="utf-8")
     data = _extract_schematic_data(sch_path)
     sym = next((s for s in data.get("symbols") or [] if s["reference"] == reference), None)
@@ -515,10 +522,12 @@ def _swap_labels_in_schematic(sch_path: Path, net_swap_map: dict[str, str], refe
             ),
         }
 
-    backup_dir = sch_path.parent / ".sch_backups"
-    backup_dir.mkdir(exist_ok=True)
-    backup_file = backup_dir / f"{sch_path.stem}_{int(time.time())}.kicad_sch"
-    shutil.copy2(sch_path, backup_file)
+    backup_file: Path | None = None
+    if guarded:
+        backup_dir = sch_path.parent / ".sch_backups"
+        backup_dir.mkdir(exist_ok=True)
+        backup_file = backup_dir / f"{sch_path.stem}_{int(time.time())}.kicad_sch"
+        shutil.copy2(sch_path, backup_file)
 
     new_text = raw
     swapped_log = []
@@ -526,7 +535,10 @@ def _swap_labels_in_schematic(sch_path: Path, net_swap_map: dict[str, str], refe
         new_text = new_text[:s_idx] + new_n + new_text[e_idx:]
         swapped_log.append({"at_mm": [lx, ly], "from": old_n, "to": new_n})
 
-    sch_path.write_text(new_text, encoding="utf-8")
+    if guarded:
+        write_schematic(sch_path, new_text)
+    else:
+        sch_path.write_text(new_text, encoding="utf-8")  # temp preview copy only
 
     erc_errors = 0
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
@@ -547,7 +559,7 @@ def _swap_labels_in_schematic(sch_path: Path, net_swap_map: dict[str, str], refe
     return {
         "updated": True,
         "schematic": str(sch_path),
-        "backup": str(backup_file),
+        "backup": str(backup_file) if backup_file else None,
         "labels_swapped": swapped_log,
         "erc_error_count_after": erc_errors,
     }

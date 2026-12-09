@@ -52,6 +52,7 @@ from tools.snapshots import (
     refill_live_board_zones as _refill_live_board_zones,
     restore_discarded_schematic_if_unmodified as _restore_discarded_schematic_if_unmodified,
 )
+from tools.sch_guard import SchematicGuardError, check_schematic_writable, restore_schematic_files
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -946,20 +947,36 @@ def _commit_staged_schematic_sync(ch: dict[str, Any]) -> list[dict[str, Any]]:
     if not staged:
         return []
     from tools.codesign import commit_staged_schematic_swap
+    from tools.schematic import _find_project_schematics
+
+    # Refuse up front (keeping the change pending and staged) if the editor has unsaved edits.
+    try:
+        _, sheets = _find_project_schematics()
+        check_schematic_writable(sheets)
+    except SchematicGuardError as exc:
+        return [{"blocked": True, "updated": False, "error": str(exc), "code": exc.code}]
 
     results: list[dict[str, Any]] = []
+    remaining: list[dict[str, Any]] = []
     any_ok = False
     for item in staged:
         ref = str(item.get("ref") or "")
         nmap = item.get("net_swap_map") or {}
         if ref and nmap:
-            res = commit_staged_schematic_swap(ref, nmap)
+            try:
+                res = commit_staged_schematic_swap(ref, nmap)
+            except SchematicGuardError as exc:
+                res = {"blocked": True, "updated": False, "error": str(exc), "code": exc.code}
+                remaining.append(item)  # keep for the next Accept
             results.append({"ref": ref, **res})
             if res.get("updated"):
                 any_ok = True
-    if any_ok:
-        ch["label"] = str(ch.get("label") or "").replace("(PCB · SCH staged)", "(PCB + SCH synced)")
-    ch.pop("staged_schematic_sync", None)
+    if remaining:
+        ch["staged_schematic_sync"] = remaining
+    else:
+        if any_ok:
+            ch["label"] = str(ch.get("label") or "").replace("(PCB · SCH staged)", "(PCB + SCH synced)")
+        ch.pop("staged_schematic_sync", None)
     return results
 
 
@@ -972,6 +989,19 @@ async def approve_change(request: Request) -> JSONResponse:
         if ch.get("id") == cid and ch.get("status", "pending") == "pending":
             if ch.get("staged_schematic_sync"):
                 sch_synced = await asyncio.to_thread(_commit_staged_schematic_sync, ch)
+                blocked = next((r for r in sch_synced if r.get("blocked")), None)
+                if blocked:  # keep pending; un-committed swaps stay staged
+                    _save_history()
+                    return JSONResponse(
+                        {
+                            "ok": False,
+                            "error": blocked.get("error"),
+                            "code": blocked.get("code"),
+                            "schematic_synced": sch_synced,
+                            "changes": [_public_change(c) for c in convo["changes"]],
+                        },
+                        status_code=409,
+                    )
             _mark_change_resolved(ch, "accepted")
             break
     _save_history()
@@ -992,19 +1022,32 @@ async def accept_all_changes(request: Request) -> JSONResponse:
     _hydrate_convo_msg_ids(convo)
     accepted = 0
     sch_synced: list[dict[str, Any]] = []
+    blocked_errors: list[str] = []
     for ch in convo.get("changes") or []:
         if ch.get("status", "pending") != "pending":
             continue
         if msg_id and ch.get("msg_id") != msg_id:
             continue
         if ch.get("staged_schematic_sync"):
-            sch_synced.extend(await asyncio.to_thread(_commit_staged_schematic_sync, ch))
+            res_list = await asyncio.to_thread(_commit_staged_schematic_sync, ch)
+            sch_synced.extend(res_list)
+            if any(r.get("blocked") for r in res_list):
+                blocked_errors.append(next(r.get("error") for r in res_list if r.get("blocked")))
+                continue  # keep this change pending + staged
         _mark_change_resolved(ch, "accepted")
         accepted += 1
     _save_history()
     pub = [_public_change(ch) for ch in convo["changes"]]
     _broadcast_event({"type": "changes_updated", "local_id": convo["local_id"], "changes": pub})
-    return JSONResponse({"ok": True, "accepted": accepted, "schematic_synced": sch_synced, "changes": pub})
+    return JSONResponse(
+        {
+            "ok": not blocked_errors,
+            "accepted": accepted,
+            "schematic_synced": sch_synced,
+            "errors": blocked_errors,
+            "changes": pub,
+        }
+    )
 
 
 async def reject_change(request: Request) -> JSONResponse:
@@ -1020,7 +1063,11 @@ async def reject_change(request: Request) -> JSONResponse:
     # If already reverted/discarded on the live board, mark cleanly rejected without re-mutating!
     live_snap = await asyncio.to_thread(_capture_board_snapshot) if _has_pcb_revert_data(target) else None
     if live_snap is not None and _is_change_reverted_on_board(target, live_snap):
-        _restore_discarded_schematic_if_unmodified(target)
+        try:
+            _restore_discarded_schematic_if_unmodified(target, raise_on_guard=True)
+        except SchematicGuardError as exc:
+            pub = [_public_change(ch) for ch in convo["changes"]]
+            return JSONResponse({"ok": False, "error": str(exc), "code": exc.code, "changes": pub}, status_code=409)
         _mark_change_resolved(target, "rejected", reason="Discarded in KiCad")
         _save_history()
         res: dict[str, Any] = {"ok": True, "already_reverted": True}
@@ -1062,17 +1109,35 @@ async def reject_all_changes(request: Request) -> JSONResponse:
     base_snap = _turn_baseline_snaps.get(msg_id) if (msg_id and not any_accepted_in_msg) else None
 
     if base_snap is not None and has_pcb_targets and targets:
-        # 1) Restore earliest pre-turn `.kicad_sch` snapshots if any schematic files were edited
+        # 1) Restore earliest pre-turn `.kicad_sch` snapshots if any schematic files were edited.
+        #    Validated first (unsaved editor edits / file changed since the agent's last write) so a
+        #    refusal leaves both schematic and PCB untouched.
         earliest_sch: dict[str, str] = {}
+        latest_hashes: dict[str, str] = {}
         for ch in targets:
-            for fpath_str, btxt in ((ch.get("revert") or {}).get("schematic_files") or {}).items():
+            r = ch.get("revert") or {}
+            for fpath_str, btxt in (r.get("schematic_files") or {}).items():
                 if fpath_str not in earliest_sch:
                     earliest_sch[fpath_str] = btxt
-        for fpath_str, btxt in earliest_sch.items():
+            for fpath_str, hval in (r.get("schematic_after_hashes") or {}).items():
+                latest_hashes[fpath_str] = hval
+        if earliest_sch:
             try:
-                Path(fpath_str).write_text(btxt, encoding="utf-8")
+                await asyncio.to_thread(restore_schematic_files, earliest_sch, latest_hashes)
+            except SchematicGuardError as exc:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "reverted": 0,
+                        "error": str(exc),
+                        "code": exc.code,
+                        "errors": [str(exc)],
+                        "changes": [_public_change(c) for c in convo["changes"]],
+                    },
+                    status_code=409,
+                )
             except Exception as exc:
-                errors.append(f"{Path(fpath_str).name}: {exc}")
+                errors.append(f"schematic restore: {exc}")
 
         # 2) Compute exact net PCB diff from pre-turn baseline to current live board and revert atomically!
         live_snap = await asyncio.to_thread(_capture_board_snapshot)
@@ -1110,7 +1175,11 @@ async def reject_all_changes(request: Request) -> JSONResponse:
     live_snap = await asyncio.to_thread(_capture_board_snapshot) if (len(targets) == 1 and has_pcb_targets) else None
     for ch in reversed(targets):
         if live_snap is not None and _is_change_reverted_on_board(ch, live_snap):
-            _restore_discarded_schematic_if_unmodified(ch)
+            try:
+                _restore_discarded_schematic_if_unmodified(ch, raise_on_guard=True)
+            except SchematicGuardError as exc:
+                errors.append(f"{ch.get('label')}: {exc}")
+                continue
             _mark_change_resolved(ch, "rejected", reason="Discarded in KiCad")
             reverted += 1
             continue
@@ -1926,7 +1995,7 @@ def _build_schematic_preview_sync(ch: dict[str, Any]) -> dict[str, Any]:
                 ref = str(item.get("ref") or "")
                 nmap = item.get("net_swap_map") or {}
                 if ref and nmap:
-                    _swap_labels_in_schematic(tmp_sch, nmap, ref)
+                    _swap_labels_in_schematic(tmp_sch, nmap, ref, guarded=False)
                     if ref not in focus_refs:
                         focus_refs.append(ref)
             after_text = tmp_sch.read_text(encoding="utf-8")
@@ -1996,7 +2065,7 @@ def _build_msg_schematic_preview_sync(msg_changes: list[dict[str, Any]], cache_k
                 ref = str(item.get("ref") or "")
                 nmap = item.get("net_swap_map") or {}
                 if ref and nmap:
-                    _swap_labels_in_schematic(tmp_sch, nmap, ref)
+                    _swap_labels_in_schematic(tmp_sch, nmap, ref, guarded=False)
                     if ref not in focus_refs:
                         focus_refs.append(ref)
             after_text = tmp_sch.read_text(encoding="utf-8")
@@ -2030,6 +2099,33 @@ async def get_change_schematic_preview(request: Request) -> JSONResponse:
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
 
+_SCH_RELOAD_NOTICES = {
+    "menu_not_found": (
+        "The agent changed the schematic, but KiCad Pilot could not reload the Schematic Editor "
+        "(File -> Revert menu item not found, e.g. non-English KiCad UI). Use File -> Revert in the "
+        "Schematic Editor now; saving it before that would overwrite the agent's change."
+    ),
+    "skipped_unsaved": (
+        "The agent changed the schematic while the Schematic Editor had (new) unsaved edits, so it was "
+        "not reloaded. Its canvas shows the old version: saving it will overwrite the agent's change. "
+        "Discard your edits with File -> Revert, or Reject the agent's change."
+    ),
+}
+
+
+async def dock_bridge_sch_reload_status(request: Request) -> JSONResponse:
+    """Plugin reports problems with the automatic Schematic Editor reload after an agent write."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    status = str(body.get("status") or "")
+    text = _SCH_RELOAD_NOTICES.get(status)
+    if text:
+        _broadcast_event({"type": "notice", "level": "warning", "code": f"sch_reload_{status}", "text": text})
+    return JSONResponse({"ok": True})
+
+
 async def dock_bridge_reload_schematic(_request: Request) -> JSONResponse:
     global _dock_reload_sch_seq
     alive = (time.time() - _dock_bridge_last_seen) < 4.5 and _dock_bridge_has_schematic
@@ -2051,6 +2147,7 @@ app = Starlette(
         Route("/dock-bridge/heartbeat", dock_bridge_heartbeat, methods=["GET", "POST"]),
         Route("/dock-bridge/request-schematic", dock_bridge_request_schematic, methods=["POST"]),
         Route("/dock-bridge/reload-schematic", dock_bridge_reload_schematic, methods=["POST"]),
+        Route("/dock-bridge/sch-reload-status", dock_bridge_sch_reload_status, methods=["POST"]),
         Route("/agents", list_agents, methods=["GET"]),
         Route("/mentions", get_mentions, methods=["GET"]),
         Route("/conversations", list_conversations, methods=["GET"]),

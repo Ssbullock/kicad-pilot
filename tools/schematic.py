@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.ipc_client import KICAD_CLI, connect, fp_by_ref, get_board_file_path
+from tools.sch_guard import write_schematic
 
 
 # ---------------------------------------------------------------------------
@@ -347,8 +348,9 @@ def update_schematic_symbol_property(reference: str, property_name: str, new_val
             )
         old_val = pat.search(block).group(2)  # type: ignore[union-attr]
         new_block = pat.sub(rf"\g<1>{new_value}\g<3>", block, count=1)
+        new_txt = txt[:start] + new_block + txt[end:]
         shutil.copy2(sp, sp.with_suffix(".kicad_sch.bak"))
-        sp.write_text(txt[:start] + new_block + txt[end:], encoding="utf-8")
+        write_schematic(sp, new_txt)
         return json.dumps(
             {
                 "status": "ok",
@@ -358,7 +360,7 @@ def update_schematic_symbol_property(reference: str, property_name: str, new_val
                 "old_value": old_val,
                 "new_value": new_value,
                 "backup": sp.with_suffix(".kicad_sch.bak").name,
-                "note": "Revert/reload schematic in KiCad to see the updated property immediately.",
+                "note": "If the Schematic Editor is open, KiCad Pilot reloads it (File -> Revert) to show the update.",
             },
             indent=2,
         )

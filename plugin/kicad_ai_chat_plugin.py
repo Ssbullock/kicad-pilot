@@ -97,6 +97,91 @@ INSTALL_DIR = _resolve_install_dir()
 VENV_PYTHON = _resolve_venv_python(INSTALL_DIR)
 SERVER_SCRIPT = os.path.join(INSTALL_DIR, "server.py")
 
+# Schematic write guard bridge (see tools/sch_guard.py): publish whether the Schematic Editor has
+# unsaved edits so agent tools refuse to write `.kicad_sch` underneath it, and reload it after writes.
+EDITOR_STATE_DIRNAME = ".editor_state"  # one <pid>.json per KiCad process
+SCH_RELOAD_REQUEST_NAME = ".sch_reload_request.json"
+AUTO_RELOAD_SCH = os.environ.get("KICAD_PILOT_AUTO_RELOAD_SCH", "1").strip() not in ("0", "false", "no")
+
+
+def _editor_state_path() -> str:
+    return os.path.join(INSTALL_DIR, EDITOR_STATE_DIRNAME, f"{os.getpid()}.json")
+
+
+def _remove_editor_state() -> None:
+    try:
+        os.remove(_editor_state_path())
+    except Exception:
+        pass
+
+
+def _write_json_atomic(path: str, data: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except Exception:
+        pass
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+
+def _sch_frame_title(frame) -> str:
+    try:
+        return str(frame.GetTitle() or "")
+    except Exception:
+        return ""
+
+
+def _is_sch_title_dirty(title: str) -> bool:
+    """KiCad prefixes the editor window title with '*' while the document has unsaved changes."""
+    return title.lstrip().startswith("*")
+
+
+def _read_reload_request() -> tuple[str, list]:
+    """(request id, paths) of the latest reload request written by tools/sch_guard.py."""
+    try:
+        with open(os.path.join(INSTALL_DIR, SCH_RELOAD_REQUEST_NAME), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        rid = str(data.get("id") or data.get("at") or "")
+        return rid, [str(p) for p in (data.get("paths") or [])]
+    except Exception:
+        return "", []
+
+
+def _ui_is_busy() -> bool:
+    """True while a modal dialog is up or a mouse button is held (drag/move in progress)."""
+    try:
+        for win in wx.GetTopLevelWindows():
+            if isinstance(win, wx.Dialog) and win.IsShown() and win.IsModal():
+                return True
+    except Exception:
+        pass
+    try:
+        ms = wx.GetMouseState()
+        if ms.LeftIsDown() or ms.RightIsDown() or ms.MiddleIsDown():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _paths_in_project(paths: list, project_dir: str | None) -> bool:
+    if not project_dir:
+        return True
+    root = os.path.normcase(os.path.abspath(project_dir))
+    for p in paths:
+        ap = os.path.normcase(os.path.abspath(p))
+        if ap == root or ap.startswith(root + os.sep):
+            return True
+    return False
+
 _server_proc = None
 _sch_watcher_timer = None
 _active_timers = set()
@@ -236,6 +321,7 @@ def _stop_all_timers() -> None:
 
 
 atexit.register(_stop_all_timers)
+atexit.register(_remove_editor_state)
 
 
 def _is_server_up() -> bool:
@@ -764,19 +850,74 @@ def _start_schematic_auto_docker(owner_frame=None) -> None:
         "had_pcb": False,
         "last_board_path": None,
         "last_board_mtime_ns": 0,
+        # Ignore reload requests that predate this KiCad session.
+        "reload_id": _read_reload_request()[0],
+        "editor_state_sig": None,
+        "editor_state_written_at": 0.0,
     }
+
+    def _publish_editor_state(sch_frame, has_sch: bool) -> bool:
+        """Write .editor_state.json (on change, and every ~2 s as a liveness heartbeat). Returns dirty."""
+        title = _sch_frame_title(sch_frame) if has_sch else ""
+        dirty = bool(has_sch and _is_sch_title_dirty(title))
+        bp = _state.get("last_board_path")
+        project_dir = os.path.dirname(bp) if bp else None
+        sig = (has_sch, dirty, title, project_dir)
+        now = time.time()
+        if sig != _state["editor_state_sig"] or now - _state["editor_state_written_at"] > 2.0:
+            _write_json_atomic(
+                _editor_state_path(),
+                {
+                    "version": 1,
+                    "updated_at": now,
+                    "pid": os.getpid(),
+                    "project_dir": project_dir,
+                    "schematic": {"open": has_sch, "dirty": dirty, "title": title},
+                },
+            )
+            _state["editor_state_sig"] = sig
+            _state["editor_state_written_at"] = now
+        return dirty
+
+    def _report_reload(status: str) -> None:
+        _post_json("/dock-bridge/sch-reload-status", {"status": status, "pid": os.getpid()}, timeout=0.4)
+
+    def _reload_and_report() -> None:
+        if _trigger_schematic_revert() is False:
+            _report_reload("menu_not_found")
+
+    def _maybe_auto_reload(has_sch: bool, dirty: bool) -> None:
+        """After an agent write/reject, reload the Schematic Editor — only when it has no unsaved edits."""
+        rid, paths = _read_reload_request()
+        if not rid or rid == _state["reload_id"]:
+            return
+        bp = _state.get("last_board_path")
+        in_project = _paths_in_project(paths, os.path.dirname(bp) if bp else None)
+        if not (AUTO_RELOAD_SCH and has_sch and in_project):
+            _state["reload_id"] = rid
+            return
+        if dirty:
+            # Edited between the agent's write and now: reloading would drop those edits.
+            _state["reload_id"] = rid
+            _report_reload("skipped_unsaved")
+            return
+        if _ui_is_busy():
+            return  # retry on the next tick (request stays pending)
+        _state["reload_id"] = rid
+        wx.CallAfter(_reload_and_report)
 
     def _trigger_schematic_revert():
         """Invoke Schematic Editor's native File -> Revert menu item when explicitly requested by user."""
+        # Returns True if Revert was dispatched, False if the menu item was not found, None if N/A.
         if _app_exiting:
-            return
+            return None
         sch_f = _find_frame_by_kind("schematic")
         if not _is_wx_alive(sch_f):
-            return
+            return None
         try:
             mb = sch_f.GetMenuBar() if hasattr(sch_f, "GetMenuBar") else None
             if mb is None:
-                return
+                return False
             for i in range(mb.GetMenuCount()):
                 menu = mb.GetMenu(i)
                 for item in menu.GetMenuItems():
@@ -784,9 +925,10 @@ def _start_schematic_auto_docker(owner_frame=None) -> None:
                     if lbl == "revert" or lbl.startswith("revert"):
                         evt = wx.CommandEvent(wx.wxEVT_MENU, item.GetId())
                         sch_f.GetEventHandler().ProcessEvent(evt)
-                        return
+                        return True
         except Exception:
             pass
+        return False
 
     def _poll_bridge(has_sch: bool):
         if _app_exiting:
@@ -875,6 +1017,11 @@ def _start_schematic_auto_docker(owner_frame=None) -> None:
             _dock_in_frame(sch_frame, SCH_PANE_NAME, editor="schematic", toggle=False)
         elif not _is_wx_alive(sch_frame):
             _state["auto_docked"] = False
+        try:
+            sch_dirty = _publish_editor_state(sch_frame, has_sch)
+            _maybe_auto_reload(has_sch, sch_dirty)
+        except Exception:
+            pass
         threading.Thread(target=_poll_bridge, args=(has_sch,), daemon=True).start()
 
     _sch_watcher_timer = _SafeCallbackTimer(_check)

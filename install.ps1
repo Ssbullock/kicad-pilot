@@ -50,10 +50,38 @@ if (-not $McpOnly) {
 if ($WithRouter) {
     $VendorDir = Join-Path $RepoDir "vendor"
     $KrtDir = Join-Path $VendorDir "KiCadRoutingTools"
-    New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
-    if (-not (Test-Path $KrtDir)) {
-        git clone --depth 1 https://github.com/drandyhaas/KiCadRoutingTools.git $KrtDir
+    $LockFile = Join-Path $RepoDir "router.lock"
+    $Lock = @{}
+    foreach ($line in Get-Content $LockFile) {
+        if ($line -match '^\s*(KRT_[A-Z_]+)=(.*)$') { $Lock[$Matches[1]] = $Matches[2].Trim() }
     }
+    $KrtRepo = if ($env:KRT_REPO) { $env:KRT_REPO } else { $Lock["KRT_REPO"] }
+    $KrtCommit = if ($env:KRT_COMMIT) { $env:KRT_COMMIT } else { $Lock["KRT_COMMIT"] }
+    if ($KrtCommit -cnotmatch '^[0-9a-f]{40}$') {
+        throw "router.lock must pin KRT_COMMIT to a full 40-char commit SHA (got: '$KrtCommit'). Refusing to install an unpinned KiCadRoutingTools."
+    }
+
+    function Invoke-Git { & git @args; if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed ($LASTEXITCODE)" } }
+
+    New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
+    if (-not (Test-Path (Join-Path $KrtDir ".git"))) {
+        if (Test-Path $KrtDir) { throw "$KrtDir exists but is not a git checkout; remove it and re-run." }
+        Invoke-Git init -q $KrtDir
+    }
+    # -q keeps stderr empty on a fresh repo (no HEAD), so EAP=Stop in Windows PowerShell 5.1 won't trip.
+    $Head = (& git -C $KrtDir rev-parse -q --verify HEAD)
+    if ($Head -ne $KrtCommit) {
+        if (& git -C $KrtDir status --porcelain --untracked-files=no) {
+            throw "$KrtDir has local modifications; refusing to switch it to the pinned commit."
+        }
+        Write-Host "==> Fetching KiCadRoutingTools @ $($KrtCommit.Substring(0,12)) (pinned in router.lock)..."
+        Invoke-Git -C $KrtDir fetch -q --depth 1 $KrtRepo $KrtCommit
+        Invoke-Git -C $KrtDir -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+    }
+    if ((& git -C $KrtDir rev-parse HEAD) -ne $KrtCommit) {
+        throw "KiCadRoutingTools checkout does not match pinned commit $KrtCommit."
+    }
+    Write-Host "==> KiCadRoutingTools pinned at $KrtCommit"
 }
 
 Write-Host ""

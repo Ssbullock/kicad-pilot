@@ -1,0 +1,10 @@
+# Pinned version of the optional external autorouter installed by
+# `./install.sh --with-router` / `.\install.ps1 -WithRouter`.
+#
+# KRT_COMMIT must be a full 40-character commit SHA (not a branch or tag), so every
+# install gets byte-identical router code. To bump it, test the new commit locally, then:
+#   git ls-remote https://github.com/drandyhaas/KiCadRoutingTools.git HEAD
+# and paste the SHA below. One-off override without editing this file:
+#   KRT_COMMIT=<sha> ./install.sh --with-router      ($env:KRT_COMMIT on Windows)
+KRT_REPO=https://github.com/drandyhaas/KiCadRoutingTools.git
+KRT_COMMIT=6708668ccdae676bdf90bb5ed707e67ad3c70270

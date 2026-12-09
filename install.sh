@@ -94,11 +94,38 @@ fi
 # 5. Optional: Install KiCadRoutingTools for Rust A* & Dubins diff-pair autorouting
 if [ "$WITH_ROUTER" -eq 1 ]; then
   KRT_DIR="$REPO_DIR/vendor/KiCadRoutingTools"
-  mkdir -p "$REPO_DIR/vendor"
-  if [ ! -d "$KRT_DIR" ]; then
-    echo "==> Cloning drandyhaas/KiCadRoutingTools..."
-    git clone --depth 1 https://github.com/drandyhaas/KiCadRoutingTools.git "$KRT_DIR"
+  KRT_LOCK="$REPO_DIR/router.lock"
+  read_lock() { sed -n "s/^$1=//p" "$KRT_LOCK" | tr -d '\r[:space:]' | head -n1; }
+  KRT_REPO="${KRT_REPO:-$(read_lock KRT_REPO)}"
+  KRT_COMMIT="${KRT_COMMIT:-$(read_lock KRT_COMMIT)}"
+  if ! [[ "$KRT_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "ERROR: router.lock must pin KRT_COMMIT to a full 40-char commit SHA (got: '${KRT_COMMIT}')." >&2
+    echo "       Refusing to install an unpinned KiCadRoutingTools. See router.lock for how to set it." >&2
+    exit 1
   fi
+
+  mkdir -p "$REPO_DIR/vendor"
+  if [ ! -d "$KRT_DIR/.git" ]; then
+    if [ -e "$KRT_DIR" ]; then
+      echo "ERROR: $KRT_DIR exists but is not a git checkout; remove it and re-run." >&2
+      exit 1
+    fi
+    git init -q "$KRT_DIR"
+  fi
+  if [ "$(git -C "$KRT_DIR" rev-parse -q --verify HEAD || true)" != "$KRT_COMMIT" ]; then
+    if [ -n "$(git -C "$KRT_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+      echo "ERROR: $KRT_DIR has local modifications; refusing to switch it to the pinned commit." >&2
+      exit 1
+    fi
+    echo "==> Fetching KiCadRoutingTools @ ${KRT_COMMIT:0:12} (pinned in router.lock)..."
+    git -C "$KRT_DIR" fetch -q --depth 1 "$KRT_REPO" "$KRT_COMMIT"
+    git -C "$KRT_DIR" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+  fi
+  if [ "$(git -C "$KRT_DIR" rev-parse HEAD)" != "$KRT_COMMIT" ]; then
+    echo "ERROR: KiCadRoutingTools checkout does not match pinned commit $KRT_COMMIT." >&2
+    exit 1
+  fi
+  echo "==> KiCadRoutingTools pinned at $KRT_COMMIT"
   if [ -f "$KRT_DIR/requirements.txt" ]; then
     "$VENV_PY" -m pip install -r "$KRT_DIR/requirements.txt" || true
   fi

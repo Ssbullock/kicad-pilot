@@ -62,7 +62,7 @@ Select a routed channel and replicate its exact placement, trace widths, layers,
   - [Cursor](https://cursor.com)
   - [OpenAI Codex CLI](https://github.com/openai/codex) (`codex`)
   - Antigravity (`agy`)
-- *(Optional, recommended for Rust A\* & Dubins diff-pair autorouting)* [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools) — installed automatically with `--with-router`.
+- *(Optional, recommended for Rust A\* & Dubins diff-pair autorouting)* [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools) — installed automatically with `--with-router`, at the exact commit pinned in [`router.lock`](router.lock) (the installer refuses to fetch an unpinned version; bump the SHA there after testing a newer upstream commit).
 
 ---
 

@@ -75,6 +75,7 @@ ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
 
 TOKEN_HEADER = "X-KiCad-Pilot-Token"
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB cap on screenshot uploads
+SUBPROCESS_STREAM_LIMIT = 64 * 1024 * 1024  # 64 MiB line buffer for large stream-json tool results
 TOKEN_FILE = Path(os.environ.get("KICAD_PILOT_TOKEN_FILE", str(Path.home() / ".kicad-pilot" / ".session_token"))).expanduser()
 
 
@@ -1344,7 +1345,11 @@ async def _stream_agy(
     global _active_proc
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     proc = await asyncio.create_subprocess_exec(
-        *cmd, cwd=work_cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        *cmd,
+        cwd=work_cwd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=SUBPROCESS_STREAM_LIMIT,
     )
     _active_proc = proc
     streamed_any = False
@@ -1491,7 +1496,11 @@ async def _stream_claude(
     global _active_proc
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     proc = await asyncio.create_subprocess_exec(
-        *cmd, cwd=work_cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        *cmd,
+        cwd=work_cwd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=SUBPROCESS_STREAM_LIMIT,
     )
     _active_proc = proc
     streamed_any = False
@@ -1587,7 +1596,11 @@ async def _stream_codex(
     global _active_proc
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     proc = await asyncio.create_subprocess_exec(
-        *cmd, cwd=work_cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        *cmd,
+        cwd=work_cwd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=SUBPROCESS_STREAM_LIMIT,
     )
     _active_proc = proc
     assert proc.stdout is not None

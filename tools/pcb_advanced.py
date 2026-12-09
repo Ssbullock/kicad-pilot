@@ -167,6 +167,26 @@ def set_values_visibility(visible: bool = False, references: list[str] | None = 
     return json.dumps({"status": "ok", "updated_count": len(updated), "visible": visible, "undoable": True}, indent=2)
 
 
+def _read_text_angle_deg(attrs) -> float:
+    """Safely read TextAttributes.angle as float degrees across kipy versions (float or Angle)."""
+    raw = getattr(attrs, "angle", 0.0)
+    if hasattr(raw, "degrees"):
+        return float(raw.degrees)
+    try:
+        return float(raw)
+    except Exception:
+        return 0.0
+
+
+def _write_text_angle_deg(attrs, deg: float) -> None:
+    """Safely assign TextAttributes.angle across kipy versions (plain float preferred, Angle fallback)."""
+    val = float(deg)
+    try:
+        attrs.angle = val
+    except TypeError:
+        attrs.angle = Angle.from_degrees(val)
+
+
 def move_reference_text(
     reference: str,
     x_mm: float | None = None,
@@ -189,7 +209,7 @@ def move_reference_text(
     ny = float(y_mm) if y_mm is not None else cur_y + float(dy_mm)
     rf.text.position = Vector2.from_xy_mm(nx, ny)
     if angle_deg is not None:
-        rf.text.attributes.angle = Angle.from_degrees(float(angle_deg))
+        _write_text_angle_deg(rf.text.attributes, float(angle_deg))
     if font_size_mm is not None:
         sz = from_mm(float(font_size_mm))
         rf.text.attributes.size = Vector2.from_xy(sz, sz)
@@ -251,8 +271,8 @@ def tidy_silkscreen(
         # Normalize font size, stroke, and readable angle (0° or 90°)
         rf.text.attributes.size = Vector2.from_xy(sz, sz)
         rf.text.attributes.stroke_width = sw
-        cur_ang = rf.text.attributes.angle.degrees % 180.0
-        rf.text.attributes.angle = Angle.from_degrees(90.0 if 45.0 <= cur_ang <= 135.0 else 0.0)
+        cur_ang = _read_text_angle_deg(rf.text.attributes) % 180.0
+        _write_text_angle_deg(rf.text.attributes, 90.0 if 45.0 <= cur_ang <= 135.0 else 0.0)
 
         # Pick best N/S/W/E candidate just outside the footprint bbox clear of pads/vias
         bb = board.get_item_bounding_box(fp)
@@ -413,8 +433,13 @@ def fanout_ic(
     via_diameter_mm: float = 0.6,
     via_drill_mm: float = 0.3,
     skip_already_connected: bool = True,
+    nets: list[str] | None = None,
+    clearance_mm: float = 0.2,
 ) -> str:
     """Create radial escape fanout stubs + vias outward from an SMD IC's pads in one Cmd+Z commit.
+
+    Automatically skips NC / `unconnected-(...)` single-pin nets and checks clearance against all
+    existing foreign tracks, vias, and pads before placing each stub and via.
 
     Args:
         reference: IC footprint reference (e.g. 'U7', 'U8').
@@ -423,49 +448,128 @@ def fanout_ic(
         via_diameter_mm: Via outer diameter in mm (default 0.6).
         via_drill_mm: Via drill diameter in mm (default 0.3).
         skip_already_connected: Skip pads that already have a track or via attached (default True).
+        nets: Optional list of specific net names to fan out (if omitted, fans out all eligible multi-pin nets).
+        clearance_mm: Minimum copper clearance to foreign tracks/vias/pads in mm (default 0.2).
     """
     _, board = connect()
-    fp = fp_by_ref(board).get(reference)
+    all_fps = list(board.get_footprints())
+    fp = next((f for f in all_fps if f.reference_field and f.reference_field.text.value == reference), None)
     if fp is None or not fp.definition:
         return json.dumps({"status": "error", "error": f"Footprint '{reference}' not found."})
 
-    cx, cy = to_mm(fp.position.x), to_mm(fp.position.y)
-    existing_pts: list[tuple[float, float]] = []
-    if skip_already_connected:
-        for tr in board.get_tracks():
-            existing_pts.append((to_mm(tr.start.x), to_mm(tr.start.y)))
-            existing_pts.append((to_mm(tr.end.x), to_mm(tr.end.y)))
-        for v in board.get_vias():
-            existing_pts.append((to_mm(v.position.x), to_mm(v.position.y)))
+    # Count total pads per net across the board so single-pin / NC nets are never fanned out
+    net_pad_counts: dict[str, int] = {}
+    foreign_pads: list[tuple[str, float, float, float]] = []
+    for ofp in all_fps:
+        if not ofp.definition:
+            continue
+        for op in ofp.definition.pads:
+            on = op.net.name if op.net and op.net.name else ""
+            if on:
+                net_pad_counts[on.lower()] = net_pad_counts.get(on.lower(), 0) + 1
+            opx, opy = to_mm(op.position.x), to_mm(op.position.y)
+            try:
+                sz = op.padstack.copper_layers[0].size
+                opr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+            except Exception:
+                opr = 0.45
+            foreign_pads.append((on.lower(), opx, opy, max(opr, 0.25)))
 
-    existing_vias = [(to_mm(v.position.x), to_mm(v.position.y)) for v in board.get_vias()]
+    cx, cy = to_mm(fp.position.x), to_mm(fp.position.y)
+    fp_layer = fp.layer if fp.layer in (BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu) else BoardLayer.BL_F_Cu
+    net_filter = {n.strip().lower() for n in nets if n.strip()} if nets else None
+
+    existing_pts_by_net: dict[str, list[tuple[float, float]]] = {}
+    all_tracks_obs: list[tuple[str, int, float, float, float, float, float]] = []
+    for tr in board.get_tracks():
+        if not isinstance(tr, Track):
+            continue
+        tn = (tr.net.name if tr.net and tr.net.name else "").lower()
+        sx, sy = to_mm(tr.start.x), to_mm(tr.start.y)
+        ex, ey = to_mm(tr.end.x), to_mm(tr.end.y)
+        all_tracks_obs.append((tn, int(tr.layer), sx, sy, ex, ey, to_mm(tr.width) * 0.5))
+        if skip_already_connected:
+            existing_pts_by_net.setdefault(tn, []).extend([(sx, sy), (ex, ey)])
+
+    placed_vias: list[tuple[str, float, float, float]] = []
+    for v in board.get_vias():
+        vn = (v.net.name if v.net and v.net.name else "").lower()
+        vx0, vy0 = to_mm(v.position.x), to_mm(v.position.y)
+        vr0 = to_mm(v.diameter) * 0.5
+        placed_vias.append((vn, vx0, vy0, vr0))
+        if skip_already_connected:
+            existing_pts_by_net.setdefault(vn, []).append((vx0, vy0))
+
+    def _pt_seg(px: float, py: float, sx: float, sy: float, ex: float, ey: float) -> float:
+        dx, dy = ex - sx, ey - sy
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            return math.hypot(px - sx, py - sy)
+        t = max(0.0, min(1.0, ((px - sx) * dx + (py - sy) * dy) / l2))
+        return math.hypot(px - (sx + t * dx), py - (sy + t * dy))
+
     created_tracks: list[Track] = []
     created_vias: list[Via] = []
-    placed_vias: list[tuple[float, float]] = list(existing_vias)
+    placed_details: list[dict[str, Any]] = []
+    skipped_nc = 0
+    skipped_blocked: list[dict[str, Any]] = []
+    v_rad = float(via_diameter_mm) * 0.5
+    stub_hw = float(track_width_mm) * 0.5
 
     for p in fp.definition.pads:
         if not p.net or not p.net.name:
+            skipped_nc += 1
+            continue
+        pnet = p.net.name
+        pnet_l = pnet.lower()
+        if pnet_l.startswith("unconnected-") or net_pad_counts.get(pnet_l, 0) <= 1:
+            skipped_nc += 1
+            continue
+        if net_filter is not None and pnet_l not in net_filter:
             continue
         px, py = to_mm(p.position.x), to_mm(p.position.y)
-        if skip_already_connected and any(math.hypot(px - ex, py - ey) <= 0.12 for ex, ey in existing_pts):
-            continue
+        if skip_already_connected:
+            pts_same = existing_pts_by_net.get(pnet_l, ())
+            if any(math.hypot(px - ex, py - ey) <= 0.20 for ex, ey in pts_same):
+                continue
         dx, dy = px - cx, py - cy
         if abs(dx) < 0.05 and abs(dy) < 0.05:
             continue
-        # Snap outward direction to cardinal axis (N/S/E/W) for clean orthogonal fanout
         if abs(dx) >= abs(dy):
             ux, uy = (1.0 if dx > 0 else -1.0), 0.0
         else:
             ux, uy = 0.0, (1.0 if dy > 0 else -1.0)
         vx, vy = px + ux * via_offset_mm, py + uy * via_offset_mm
 
-        # Avoid overlapping another via
-        if any(math.hypot(vx - ox, vy - oy) < (via_diameter_mm + 0.18) for ox, oy in placed_vias):
+        blocked_reason = None
+        for vn, ox, oy, orad in placed_vias:
+            if math.hypot(vx - ox, vy - oy) < (v_rad + orad + clearance_mm):
+                blocked_reason = f"via ({vn or 'unnetted'})"
+                break
+        if blocked_reason is None:
+            for on, opx, opy, opr in foreign_pads:
+                if on != pnet_l and math.hypot(vx - opx, vy - opy) < (v_rad + opr + clearance_mm):
+                    blocked_reason = f"pad ({on})"
+                    break
+        if blocked_reason is None:
+            for tn, tlyr, sx, sy, ex, ey, thw in all_tracks_obs:
+                if tn == pnet_l:
+                    continue
+                if _pt_seg(vx, vy, sx, sy, ex, ey) < (v_rad + thw + clearance_mm):
+                    blocked_reason = f"track ({tn})"
+                    break
+                if tlyr == int(fp_layer):
+                    mx, my = 0.5 * (px + vx), 0.5 * (py + vy)
+                    if _pt_seg(mx, my, sx, sy, ex, ey) < (stub_hw + thw + clearance_mm):
+                        blocked_reason = f"same-layer track ({tn})"
+                        break
+        if blocked_reason is not None:
+            skipped_blocked.append({"pad": p.number, "net": pnet, "reason": blocked_reason})
             continue
 
         tr = Track()
         tr.net = p.net
-        tr.layer = fp.layer if fp.layer in (BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu) else BoardLayer.BL_F_Cu
+        tr.layer = fp_layer
         tr.width = from_mm(float(track_width_mm))
         tr.start = Vector2.from_xy_mm(px, py)
         tr.end = Vector2.from_xy_mm(vx, vy)
@@ -478,16 +582,33 @@ def fanout_ic(
         v.diameter = from_mm(float(via_diameter_mm))
         v.drill_diameter = from_mm(float(via_drill_mm))
         created_vias.append(v)
-        placed_vias.append((vx, vy))
+        placed_vias.append((pnet_l, vx, vy, v_rad))
+        placed_details.append({"pad": p.number, "net": pnet, "via_mm": [round(vx, 3), round(vy, 3)]})
 
     if not created_vias:
-        return json.dumps({"status": "no_op", "note": f"No unrouted clear pads needed fanout on {reference}."})
+        return json.dumps(
+            {
+                "status": "no_op",
+                "note": f"No unrouted clear pads needed fanout on {reference}.",
+                "skipped_nc_or_single_pin": skipped_nc,
+                "skipped_blocked": skipped_blocked,
+            },
+            indent=2,
+        )
 
     with live_commit(board, f"KiCad Pilot: fanout {reference} ({len(created_vias)} vias)"):
         board.create_items(created_tracks + created_vias)
 
     return json.dumps(
-        {"status": "ok", "reference": reference, "fanout_vias": len(created_vias), "undoable": True},
+        {
+            "status": "ok",
+            "reference": reference,
+            "fanout_vias": len(created_vias),
+            "placed_vias": placed_details,
+            "skipped_nc_or_single_pin": skipped_nc,
+            "skipped_blocked": skipped_blocked,
+            "undoable": True,
+        },
         indent=2,
     )
 

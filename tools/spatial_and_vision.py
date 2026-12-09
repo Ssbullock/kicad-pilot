@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -117,43 +118,83 @@ def inspect_region(
     focus_ref: str = "",
     center_uv: list[float] | None = None,
     radius_uv: float = 15.0,
+    radius_mm: float | None = None,
+    include_pads: bool = True,
+    include_zones: bool = True,
 ) -> str:
-    """Zoom into a region around a footprint OR [u, v] coordinate and list every part, its pads/nets, and close neighbors.
+    """Zoom into a region around a footprint OR [u, v] coordinate and list parts, pads/nets, local zones, and close neighbors.
 
     Args:
         focus_ref: Reference designator to center on (e.g. 'U3', 'U1').
         center_uv: Optional [u, v] in [0..100] coordinates (used if focus_ref is empty).
-        radius_uv: Half-width/height of the inspection window in [0..100] units (default 15.0).
+        radius_uv: Half-width/height of the inspection window in [0..100] units (default 15.0; overridden by radius_mm).
+        radius_mm: Optional half-width/height in mm around focus_ref/center (preferred for exact local queries).
+        include_pads: Include pad numbers, nets, and exact (x_mm, y_mm) coordinates for each part (default True).
+        include_zones: Include overlapping copper pours and keepout zones with bbox_mm (default True).
     """
     _, board = connect()
     by_ref = fp_by_ref(board)
+    bx0, by0, bx1, by1 = get_board_bounds_mm(board)
+    bw, bh = max(bx1 - bx0, 1.0), max(by1 - by0, 1.0)
 
     if focus_ref:
         fp = by_ref.get(focus_ref)
         if fp is None:
             return json.dumps({"status": "error", "error": f"Footprint '{focus_ref}' not found."})
-        cu, cv = mm_to_uv(board, to_mm(fp.position.x), to_mm(fp.position.y))
+        cx_mm, cy_mm = to_mm(fp.position.x), to_mm(fp.position.y)
+        cu, cv = mm_to_uv(board, cx_mm, cy_mm)
     elif center_uv and len(center_uv) == 2:
         cu, cv = float(center_uv[0]), float(center_uv[1])
+        cx_mm, cy_mm = uv_to_mm(board, cu, cv)
     else:
         cu, cv = 50.0, 50.0
+        cx_mm, cy_mm = uv_to_mm(board, cu, cv)
 
-    u0, v0 = max(0.0, cu - radius_uv), max(0.0, cv - radius_uv)
-    u1, v1 = min(100.0, cu + radius_uv), min(100.0, cv + radius_uv)
+    if radius_mm is not None:
+        r = max(1.0, float(radius_mm))
+        wx0, wy0, wx1, wy1 = cx_mm - r, cy_mm - r, cx_mm + r, cy_mm + r
+        u0, v0 = mm_to_uv(board, wx0, wy0)
+        u1, v1 = mm_to_uv(board, wx1, wy1)
+    else:
+        u0, v0 = max(0.0, cu - radius_uv), max(0.0, cv - radius_uv)
+        u1, v1 = min(100.0, cu + radius_uv), min(100.0, cv + radius_uv)
+        wx0, wy0 = uv_to_mm(board, u0, v0)
+        wx1, wy1 = uv_to_mm(board, u1, v1)
 
     parts_in_view = []
     for fp in board.get_footprints():
         x_mm, y_mm = to_mm(fp.position.x), to_mm(fp.position.y)
-        u, v = mm_to_uv(board, x_mm, y_mm)
-        if u0 <= u <= u1 and v0 <= v <= v1:
-            info = fp_to_dict(fp, board, include_pads=False)
+        if wx0 <= x_mm <= wx1 and wy0 <= y_mm <= wy1:
+            info = fp_to_dict(fp, board, include_pads=include_pads)
             nets = sorted(
                 {p.net.name for p in (fp.definition.pads if fp.definition else []) if p.net and p.net.name}
             )
             info["nets"] = nets[:20]
             parts_in_view.append(info)
 
-    # Check close pairs (< 1.5 mm center distance) for crowding hints
+    zones_in_view = []
+    if include_zones:
+        for z in board.get_zones():
+            try:
+                bb = board.get_item_bounding_box(z)
+                if not bb:
+                    continue
+                zx0, zy0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
+                zx1, zy1 = zx0 + to_mm(bb.size.x), zy0 + to_mm(bb.size.y)
+                if not (zx1 < wx0 or zx0 > wx1 or zy1 < wy0 or zy0 > wy1):
+                    znet = z.net.name if getattr(z, "net", None) and z.net.name else ""
+                    zlyrs = [board.get_layer_name(int(l)) for l in (getattr(z, "layers", []) or [])]
+                    zones_in_view.append(
+                        {
+                            "net": znet or "(keepout)",
+                            "layers": zlyrs,
+                            "bbox_mm": [round(zx0, 3), round(zy0, 3), round(zx1, 3), round(zy1, 3)],
+                        }
+                    )
+            except Exception:
+                pass
+
+    # Check close pairs (< 2.0 mm center distance) for crowding hints
     crowded_pairs = []
     for i in range(len(parts_in_view)):
         for j in range(i + 1, len(parts_in_view)):
@@ -164,10 +205,13 @@ def inspect_region(
 
     return json.dumps(
         {
+            "center_mm": [round(cx_mm, 3), round(cy_mm, 3)],
+            "window_mm": [round(wx0, 3), round(wy0, 3), round(wx1, 3), round(wy1, 3)],
             "center_uv": [round(cu, 2), round(cv, 2)],
             "window_uv": [round(u0, 2), round(v0, 2), round(u1, 2), round(v1, 2)],
             "parts_count": len(parts_in_view),
             "parts": parts_in_view,
+            "zones": zones_in_view[:20],
             "crowded_pairs": crowded_pairs[:20],
         },
         indent=2,
@@ -259,13 +303,36 @@ def run_live_drc(select_offending: bool = False) -> str:
     unconnected = report.get("unconnected_items") or []
 
     by_type: dict[str, int] = {}
+    errors_by_type: dict[str, int] = {}
+    warnings_by_type: dict[str, int] = {}
     sample_violations = []
     offending_refs: set[str] = set()
     all_refs = fp_by_ref(board)
 
-    for v in violations:
+    # Always sort severity=='error' first, then actionable warnings (silk/dangling/thermal), then noisy lib warnings
+    def _viol_rank(v: dict[str, Any]) -> tuple[int, int]:
+        sev = v.get("severity", "")
+        vt = v.get("type", "")
+        if sev == "error":
+            return (0, 0)
+        if sev == "warning":
+            return (1, 1 if vt.startswith("lib_footprint_") else 0)
+        return (2, 0)
+
+    sorted_violations = sorted(violations, key=_viol_rank)
+    error_count = 0
+    warning_count = 0
+
+    for v in sorted_violations:
         vtype = v.get("type", "unknown")
+        sev = v.get("severity", "")
         by_type[vtype] = by_type.get(vtype, 0) + 1
+        if sev == "error":
+            error_count += 1
+            errors_by_type[vtype] = errors_by_type.get(vtype, 0) + 1
+        elif sev == "warning":
+            warning_count += 1
+            warnings_by_type[vtype] = warnings_by_type.get(vtype, 0) + 1
         items = v.get("items") or []
         pos_mm = None
         uv = None
@@ -280,11 +347,12 @@ def run_live_drc(select_offending: bool = False) -> str:
             if pos and pos_mm is None:
                 pos_mm = [round(float(pos.get("x", 0.0)), 3), round(float(pos.get("y", 0.0)), 3)]
                 uv = list(mm_to_uv(board, pos_mm[0], pos_mm[1]))
-        if len(sample_violations) < 25:
+        # Include all errors up to 50 before sampling warnings (capped at 35 total when warnings only)
+        if (sev == "error" and len(sample_violations) < 50) or len(sample_violations) < 30:
             sample_violations.append(
                 {
                     "type": vtype,
-                    "severity": v.get("severity", ""),
+                    "severity": sev,
                     "description": v.get("description", ""),
                     "pos_mm": pos_mm,
                     "uv": uv,
@@ -299,8 +367,12 @@ def run_live_drc(select_offending: bool = False) -> str:
     return json.dumps(
         {
             "board": board.name,
+            "error_count": error_count,
+            "warning_count": warning_count,
             "violation_count": len(violations),
             "unconnected_count": len(unconnected),
+            "errors_by_type": errors_by_type,
+            "warnings_by_type": warnings_by_type,
             "violations_by_type": by_type,
             "offending_footprints": sorted(offending_refs),
             "sample_violations": sample_violations,
@@ -378,6 +450,38 @@ def _render_live_board_pillow(
             draw.text((gx - 8, y0p - 16), f"{tick}", fill=(160, 185, 205, 220))
             draw.text((x0p - 26, gy - 5), f"{tick}", fill=(160, 185, 205, 220))
 
+    # Copper zones & keepout rule areas (bottom-to-top so F.Cu pours appear over B.Cu)
+    if mode.strip().lower() != "floorplan":
+        try:
+            f_cu_z = resolve_layer(board, "F.Cu")
+            b_cu_z = resolve_layer(board, "B.Cu")
+            z_items = []
+            for z in board.get_zones():
+                bb = board.get_item_bounding_box(z)
+                if not bb:
+                    continue
+                zlyrs = [int(l) for l in (getattr(z, "layers", []) or [])]
+                znet = z.net.name if getattr(z, "net", None) and z.net.name else ""
+                is_f = f_cu_z in zlyrs
+                is_b = b_cu_z in zlyrs
+                prio = 2 if is_f else (0 if is_b else 1)
+                z_items.append((prio, is_f, is_b, znet, bb))
+            z_items.sort(key=lambda x: x[0])
+            for _prio, is_f, is_b, znet, bb in z_items:
+                zx0, zy0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
+                zx1, zy1 = zx0 + to_mm(bb.size.x), zy0 + to_mm(bb.size.y)
+                zp0, zp1 = px(zx0, zy0), px(zx1, zy1)
+                if not znet:
+                    draw.rectangle([zp0[0], zp0[1], zp1[0], zp1[1]], fill=(239, 68, 68, 28), outline=(239, 68, 68, 120), width=1)
+                elif is_f:
+                    draw.rectangle([zp0[0], zp0[1], zp1[0], zp1[1]], fill=(232, 74, 95, 36), outline=(232, 74, 95, 110), width=1)
+                elif is_b:
+                    draw.rectangle([zp0[0], zp0[1], zp1[0], zp1[1]], fill=(66, 153, 225, 28), outline=(66, 153, 225, 85), width=1)
+                else:
+                    draw.rectangle([zp0[0], zp0[1], zp1[0], zp1[1]], fill=(246, 173, 85, 26), outline=(246, 173, 85, 80), width=1)
+        except Exception:
+            pass
+
     # Copper tracks & vias (in routed mode)
     if mode.strip().lower() != "floorplan":
         f_cu = resolve_layer(board, "F.Cu")
@@ -441,6 +545,10 @@ def render_board_view(
     mode: str = "routed",
     include_drc_hotspots: bool = False,
     max_size: int = 1024,
+    focus_ref: str = "",
+    radius_mm: float = 15.0,
+    box_mm: list[float] | None = None,
+    errors_only_hotspots: bool = True,
 ) -> list[Any]:
     """Render a pixel-aligned [0..100] (u, v) gridded PNG of the live in-memory board (never saves to disk).
 
@@ -448,24 +556,75 @@ def render_board_view(
     placement, routing congestion, copper pours, and DRC hotspots.
 
     Args:
-        mode: 'routed' (copper traces + vias + pads + grid) or 'floorplan' (courtyards + color-coded parts + grid).
+        mode: 'routed' (copper traces + vias + pads + zones + grid) or 'floorplan' (courtyards + parts + grid).
         include_drc_hotspots: If True, runs live DRC and overlays red hotspot markers on violation coordinates.
         max_size: Maximum image dimension in pixels (default 1024).
+        focus_ref: Optional footprint reference (e.g. 'U1', 'Y1') to zoom tightly into a local region.
+        radius_mm: Zoom half-width in mm around `focus_ref` (default 15.0 mm).
+        box_mm: Optional explicit [x0, y0, x1, y1] mm crop window (overrides focus_ref if provided).
+        errors_only_hotspots: When True (default), plot only DRC error-severity hotspots so warnings don't clutter.
     """
+    from PIL import Image
+
     _, board = connect()
-    out_png = _ensure_render_dir() / f"live_{mode}.png"
+    suffix = f"_{focus_ref}" if focus_ref.strip() else ("_crop" if box_mm else "")
+    # Unique per-call filename prevents cross-board overwrite races when parallel sessions render concurrently
+    out_png = _ensure_render_dir() / f"live_{mode}{suffix}_{os.getpid()}_{uuid.uuid4().hex[:6]}.png"
+    bx0, by0, bx1, by1 = get_board_bounds_mm(board)
+    bw = max(bx1 - bx0, 1.0)
+    bh = max(by1 - by0, 1.0)
+
+    crop_mm: tuple[float, float, float, float] | None = None
+    if box_mm and len(box_mm) == 4:
+        crop_mm = (
+            min(float(box_mm[0]), float(box_mm[2])),
+            min(float(box_mm[1]), float(box_mm[3])),
+            max(float(box_mm[0]), float(box_mm[2])),
+            max(float(box_mm[1]), float(box_mm[3])),
+        )
+    elif focus_ref.strip():
+        fp = fp_by_ref(board).get(focus_ref.strip())
+        if fp is not None:
+            fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
+            r = max(4.0, float(radius_mm))
+            crop_mm = (fx - r, fy - r, fx + r, fy + r)
+
+    # Render higher base resolution when zooming so zoomed crop stays crisp and legible
+    render_size = max(max_size, 1600) if crop_mm is not None else max_size
+
     with temp_board_snapshot(board) as pcb_path:
         hotspots = []
-        drc_count = 0
+        drc_err_count = 0
+        drc_warn_count = 0
+        drc_unconn_count = 0
+        hotspots_in_crop = 0
         if include_drc_hotspots:
             rep = _run_drc_raw(pcb_path)
-            for v in (rep.get("violations") or [])[:30]:
-                drc_count += 1
+            raw_viols = rep.get("violations") or []
+            drc_unconn_count = len(rep.get("unconnected_items") or [])
+            errs = [v for v in raw_viols if v.get("severity") == "error"]
+            warns = [v for v in raw_viols if v.get("severity") == "warning"]
+            drc_err_count = len(errs)
+            drc_warn_count = len(warns)
+            selected_viols = errs[:35] if errors_only_hotspots else (errs + warns)[:35]
+            for v in selected_viols:
+                sev = v.get("severity", "error")
                 for it in v.get("items") or []:
                     pos = it.get("pos")
                     if pos:
-                        u, v_coord = mm_to_uv(board, float(pos.get("x", 0.0)), float(pos.get("y", 0.0)))
-                        hotspots.append({"uv": [u, v_coord], "label": v.get("type", "DRC")[:16]})
+                        hx_mm, hy_mm = float(pos.get("x", 0.0)), float(pos.get("y", 0.0))
+                        u, v_coord = mm_to_uv(board, hx_mm, hy_mm)
+                        hs = {
+                            "u": u,
+                            "v": v_coord,
+                            "uv": [u, v_coord],
+                            "label": v.get("type", "DRC")[:16],
+                        }
+                        if sev != "error":
+                            hs["color"] = [245, 158, 11]
+                        hotspots.append(hs)
+                        if crop_mm is None or (crop_mm[0] <= hx_mm <= crop_mm[2] and crop_mm[1] <= hy_mm <= crop_mm[3]):
+                            hotspots_in_crop += 1
                         break
 
         used_external = False
@@ -476,12 +635,12 @@ def render_board_view(
                 import vlm_board_renderer as vbr
                 if mode.strip().lower() == "floorplan":
                     vbr.render_unrouted_floorplan(
-                        pcb_path, out_png, max_size=max_size, show_grid=True,
+                        pcb_path, out_png, max_size=render_size, show_grid=True,
                         hotspots=hotspots or None, title=f"{board.name} (Floorplan [0..100] UV Grid)",
                     )
                 else:
                     vbr.render_routed_board_with_grid(
-                        pcb_path, out_png, max_size=max_size, show_grid=True,
+                        pcb_path, out_png, max_size=render_size, show_grid=True,
                         hotspots=hotspots or None, title=f"{board.name} (Routed [0..100] UV Grid)",
                     )
                 used_external = True
@@ -489,14 +648,39 @@ def render_board_view(
                 used_external = False
 
         if not used_external:
-            _render_live_board_pillow(board, out_png, mode=mode, max_size=max_size, hotspots=hotspots or None)
+            _render_live_board_pillow(board, out_png, mode=mode, max_size=render_size, hotspots=hotspots or None)
+
+    if crop_mm is not None and out_png.exists():
+        try:
+            im = Image.open(out_png)
+            w, h = im.size
+            cx0, cy0, cx1, cy1 = crop_mm
+            u0 = max(0.0, min(0.95, (cx0 - bx0) / bw))
+            v0 = max(0.0, min(0.95, (cy0 - by0) / bh))
+            u1 = max(u0 + 0.05, min(1.0, (cx1 - bx0) / bw))
+            v1 = max(v0 + 0.05, min(1.0, (cy1 - by0) / bh))
+            px0 = max(0, int((0.05 + u0 * 0.90) * w) - 36)
+            py0 = max(0, int((0.08 + v0 * 0.86) * h) - 36)
+            px1 = min(w, int((0.05 + u1 * 0.90) * w) + 36)
+            py1 = min(h, int((0.08 + v1 * 0.86) * h) + 36)
+            if px1 - px0 >= 100 and py1 - py0 >= 100:
+                cropped = im.crop((px0, py0, px1, py1))
+                cropped.save(out_png, optimize=True)
+        except Exception:
+            pass
 
     meta = {
         "status": "ok",
         "mode": mode,
         "image_path": str(out_png),
+        "focus_ref": focus_ref or None,
+        "crop_mm": [round(c, 2) for c in crop_mm] if crop_mm else None,
         "drc_hotspots_plotted": len(hotspots),
-        "drc_violations_sampled": drc_count,
+        "drc_hotspots_in_crop": hotspots_in_crop,
+        "drc_errors_total": drc_err_count,
+        "drc_warnings_total": drc_warn_count,
+        "drc_unconnected_total": drc_unconn_count,
+        "drc_violations_sampled": len(hotspots),
         "grid_convention": "u in [0..100] West->East, v in [0..100] North->South",
     }
     return [

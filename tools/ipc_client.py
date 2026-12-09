@@ -72,11 +72,20 @@ LAYER_NAME_MAP: dict[str, int] = {
 def connect():
     """Connect to the running KiCad 9/10 PCB Editor and return (kicad, board).
 
+    If `KICAD_PILOT_HEADLESS_PCB` is set to a `.kicad_pcb` file path, returns `(None, HeadlessBoard(path))`
+    so every MCP tool runs headlessly in parallel with zero GUI windows.
+
     When standalone eeschema.app is opened before pcbnew.app on macOS, eeschema
     claims the default `/tmp/kicad/api.sock` and pcbnew binds `/tmp/kicad/api-<pid>.sock`.
     We try the default socket first, then automatically scan all `/tmp/kicad/api*.sock`
     sockets (newest first) to find the live PCB Editor!
     """
+    headless_pcb = os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip()
+    if headless_pcb:
+        from tools.headless_board import get_headless_board
+
+        return None, get_headless_board(headless_pcb)
+
     candidates: list[str | None] = [None]
     sock_dir = Path("/tmp/kicad")
     if sock_dir.is_dir():

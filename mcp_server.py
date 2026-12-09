@@ -1,4 +1,4 @@
-"""KiCad Pilot MCP Server — 87 Live KiCad 9/10 IPC + Schematic + Datasheet + Rust A* Tools.
+"""KiCad Pilot MCP Server — 88 Live KiCad 9/10 IPC + Schematic + Datasheet + Rust A* Tools.
 
 Works with Claude Code, OpenAI Codex, Cursor, Antigravity, or any MCP-compatible agent.
 Every mutating board/schematic tool captures a synchronous before/after snapshot in
@@ -7,10 +7,12 @@ Every mutating board/schematic tool captures a synchronous before/after snapshot
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import inspect
 import json
+import sys
 from typing import Callable
 
 try:
@@ -65,7 +67,7 @@ try:
     mcp = _MCPServer(
         "kicad-pilot",
         title="KiCad Pilot MCP Server",
-        description="Interoperable KiCad 9/10 PCB + Schematic + Datasheet + Rust A* Autorouting MCP Harness (87 tools).",
+        description="Interoperable KiCad 9/10 PCB + Schematic + Datasheet + Rust A* Autorouting MCP Harness (88 tools).",
         instructions=HARNESS_INSTRUCTIONS,
     )
 except TypeError:
@@ -117,7 +119,8 @@ def _wrap_with_journal(fn: Callable) -> Callable:
                 return json.dumps(guard_error_payload(exc), indent=2)
         before_pcb = None if (is_sch and fn.__name__ != "apply_pin_swaps") else capture_board_snapshot()
         try:
-            result = fn(*args, **kwargs)
+            with contextlib.redirect_stdout(sys.stderr):
+                result = fn(*args, **kwargs)
         except SchematicGuardError as exc:
             result = json.dumps(guard_error_payload(exc), indent=2)
         except Exception as exc:
@@ -154,11 +157,22 @@ def _wrap_with_journal(fn: Callable) -> Callable:
     return wrapper
 
 
+def _wrap_stdio_safe(fn: Callable) -> Callable:
+    """Redirect accidental library prints to stderr so MCP stdio JSON-RPC framing stays intact."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with contextlib.redirect_stdout(sys.stderr):
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
 for _tool_fn in ALL_TOOLS:
     if _tool_fn.__name__ in MUTATING_KICAD_TOOLS:
         mcp.tool()(_wrap_with_journal(_tool_fn))
     else:
-        mcp.tool()(_tool_fn)
+        mcp.tool()(_wrap_stdio_safe(_tool_fn))
 
 
 def main() -> None:

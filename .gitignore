@@ -15,6 +15,7 @@ build/
 .session_token
 .attachments/
 .renders/
+evals/runs/
 vendor/
 
 # OS / Editor

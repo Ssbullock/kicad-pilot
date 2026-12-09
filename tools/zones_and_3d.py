@@ -547,8 +547,68 @@ def add_board_cutout(
     )
 
 
+def get_zones(
+    net_query: str = "",
+    layer: str = "",
+    focus_ref: str = "",
+    radius_mm: float = 15.0,
+) -> str:
+    """List copper pours and keepout rule-area zones on the live board with their net, layers, and exact bbox_mm.
+
+    Args:
+        net_query: Optional case-insensitive substring filter on zone net name (e.g. 'GND', 'IN1').
+        layer: Optional copper layer filter (e.g. 'F.Cu', 'B.Cu', 'In1.Cu').
+        focus_ref: Optional footprint reference to filter zones overlapping within `radius_mm`.
+        radius_mm: Search half-width in mm around `focus_ref` (default 15.0 mm).
+    """
+    _, board = connect()
+    q = net_query.strip().lower()
+    lyr_q = layer.strip().lower()
+    win = None
+    if focus_ref.strip():
+        fp = fp_by_ref(board).get(focus_ref.strip())
+        if fp is not None:
+            fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
+            r = max(1.0, float(radius_mm))
+            win = (fx - r, fy - r, fx + r, fy + r)
+
+    out = []
+    for z in board.get_zones():
+        znet = z.net.name if getattr(z, "net", None) and z.net.name else ""
+        if q and q not in znet.lower():
+            continue
+        zlyrs = []
+        for lid in getattr(z, "layers", []) or []:
+            try:
+                zlyrs.append(board.get_layer_name(int(lid)))
+            except Exception:
+                zlyrs.append(str(lid))
+        if lyr_q and not any(l.lower() == lyr_q for l in zlyrs):
+            continue
+        bb = board.get_item_bounding_box(z)
+        bbox_mm = None
+        if bb:
+            x0, y0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
+            x1, y1 = x0 + to_mm(bb.size.x), y0 + to_mm(bb.size.y)
+            if win is not None and (x1 < win[0] or x0 > win[2] or y1 < win[1] or y0 > win[3]):
+                continue
+            bbox_mm = [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)]
+        out.append(
+            {
+                "name": getattr(z, "name", "") or "",
+                "net": znet or None,
+                "is_keepout": not bool(znet),
+                "layers": zlyrs,
+                "bbox_mm": bbox_mm,
+            }
+        )
+
+    return json.dumps({"zone_count": len(out), "zones": out}, indent=2)
+
+
 ZONES_AND_3D_TOOLS = [
     get_board_outline,
+    get_zones,
     set_board_outline,
     add_board_cutout,
     add_keepout_zone,

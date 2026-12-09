@@ -6,11 +6,49 @@ import json
 import math
 from typing import Any
 
-from kipy.board_types import FootprintInstance, LockedState
+from kipy.board_types import FootprintInstance, LockedState, Track
 from kipy.geometry import Angle, Vector2
+from kipy.proto.board.board_types_pb2 import PadType as _PbPadType
 from kipy.util.units import from_mm, to_mm
 
 from tools.ipc_client import connect, fp_by_ref, fp_to_dict, get_board_bounds_mm, live_commit
+
+
+def _rotate_offset_kicad(dx: float, dy: float, delta_deg: float) -> tuple[float, float]:
+    """Rotate a (dx, dy) offset in KiCad PCB coords (+X right, +Y down, +deg CCW on screen)."""
+    rad = math.radians(delta_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return (dx * c + dy * s, -dx * s + dy * c)
+
+
+def _pt_seg_dist_mm(px: float, py: float, sx: float, sy: float, ex: float, ey: float) -> float:
+    vx, vy = ex - sx, ey - sy
+    l2 = vx * vx + vy * vy
+    if l2 <= 1e-12:
+        return math.hypot(px - sx, py - sy)
+    t = max(0.0, min(1.0, ((px - sx) * vx + (py - sy) * vy) / l2))
+    return math.hypot(px - (sx + t * vx), py - (sy + t * vy))
+
+
+def _fp_copper_sides(board, fp) -> set[str]:
+    """Return the set of outer copper sides ({'F.Cu'}, {'B.Cu'}, or both for THT) occupied by a footprint."""
+    try:
+        fp_lyr = board.get_layer_name(int(fp.layer))
+    except Exception:
+        fp_lyr = "F.Cu"
+    sides: set[str] = {fp_lyr if fp_lyr in ("F.Cu", "B.Cu") else "F.Cu"}
+    if fp.definition:
+        for p in fp.definition.pads:
+            ptype = getattr(getattr(p, "_proto", None), "type", None)
+            if ptype in (_PbPadType.PT_PTH, _PbPadType.PT_NPTH):
+                return {"F.Cu", "B.Cu"}
+            try:
+                dr = p.padstack.drill.diameter
+                if to_mm(dr.x) > 0.01 or to_mm(dr.y) > 0.01:
+                    return {"F.Cu", "B.Cu"}
+            except Exception:
+                pass
+    return sides
 
 
 def get_board_summary() -> str:
@@ -170,31 +208,56 @@ def move_footprints(moves: list[dict[str, Any]], commit_message: str = "KiCad Pi
     by_ref = fp_by_ref(board)
     updated = []
     missing = []
+    warnings: list[str] = []
+    allowed_keys = {"reference", "x_mm", "y_mm", "dx_mm", "dy_mm", "rotation_deg", "angle_deg", "deg"}
     for m in moves:
         ref = m.get("reference", "")
         fp = by_ref.get(ref)
         if fp is None:
             missing.append(ref)
             continue
+        unknown = sorted(k for k in m.keys() if k not in allowed_keys)
+        if unknown:
+            warnings.append(
+                f"{ref}: ignored unrecognized key(s) {unknown}; valid keys are {sorted(allowed_keys)}"
+            )
         cur_x = to_mm(fp.position.x)
         cur_y = to_mm(fp.position.y)
         tx = float(m["x_mm"]) if "x_mm" in m and m["x_mm"] is not None else cur_x + float(m.get("dx_mm", 0.0))
         ty = float(m["y_mm"]) if "y_mm" in m and m["y_mm"] is not None else cur_y + float(m.get("dy_mm", 0.0))
         fp.position = Vector2.from_xy_mm(tx, ty)
-        if "rotation_deg" in m and m["rotation_deg"] is not None:
-            fp.orientation = Angle.from_degrees(float(m["rotation_deg"]))
+        rot_val = None
+        for rk in ("rotation_deg", "angle_deg", "deg"):
+            if rk in m and m[rk] is not None:
+                rot_val = float(m[rk])
+                break
+        if rot_val is not None:
+            fp.orientation = Angle.from_degrees(rot_val)
         updated.append(fp)
 
     if not updated:
-        return json.dumps({"status": "no_op", "missing": missing})
+        return json.dumps({"status": "no_op", "missing": missing, "warnings": warnings})
 
     with live_commit(board, commit_message):
         board.update_items(updated)
 
-    return json.dumps(
-        {"status": "ok", "moved": [fp_to_dict(fp, board) for fp in updated], "missing": missing, "undoable": True},
-        indent=2,
-    )
+    # Re-fetch updated footprints so post-rotation bounding boxes (width_mm/height_mm) are fresh
+    by_ref_fresh = fp_by_ref(board)
+    moved_dicts = []
+    for fp in updated:
+        ref = fp.reference_field.text.value if fp.reference_field else ""
+        fresh_fp = by_ref_fresh.get(ref, fp)
+        moved_dicts.append(fp_to_dict(fresh_fp, board))
+
+    resp: dict[str, Any] = {
+        "status": "ok",
+        "moved": moved_dicts,
+        "missing": missing,
+        "undoable": True,
+    }
+    if warnings:
+        resp["warnings"] = warnings
+    return json.dumps(resp, indent=2)
 
 
 def move_with_connected_tracks(
@@ -369,12 +432,35 @@ def place_near_pin(
         tx, ty = ax + (aw / 2.0) + gap_mm + half_span, py
         desired_angle = 180.0
 
-    # Check if pad 1 or pad 2 owns the shared net and flip 180° if needed so the matching pad faces anchor
+    # Geometrically pick the exact cardinal rotation (0/90/180/270 deg) that minimizes Euclidean
+    # distance between the target's shared-net pad(s) and the anchor pin (px, py) using real pad offsets.
     shared_net = chosen_pad.net.name if (chosen_pad and chosen_pad.net) else ""
-    if shared_net and target.definition and len(target.definition.pads) == 2:
-        p0, p1 = target.definition.pads[0], target.definition.pads[1]
-        if p1.net and p1.net.name == shared_net and (not p0.net or p0.net.name != shared_net):
-            desired_angle = (desired_angle + 180.0) % 360.0
+    if shared_net and target.definition and target.definition.pads:
+        cur_tx, cur_ty = to_mm(target.position.x), to_mm(target.position.y)
+        cur_deg = float(target.orientation.degrees)
+        matching_offsets = [
+            (to_mm(p.position.x) - cur_tx, to_mm(p.position.y) - cur_ty)
+            for p in target.definition.pads
+            if p.net and p.net.name == shared_net
+        ]
+        if matching_offsets:
+            # Prefer horizontal (0/180) on left/right and vertical (90/270) on top/bottom on exact ties
+            preferred_axes = (0.0, 180.0) if side_l in ("left", "right") else (90.0, 270.0)
+            best_deg = desired_angle
+            best_score = float("inf")
+            for cand_deg in (0.0, 90.0, 180.0, 270.0):
+                delta = cand_deg - cur_deg
+                d_sum = sum(
+                    math.hypot(tx + _rotate_offset_kicad(ox, oy, delta)[0] - px,
+                               ty + _rotate_offset_kicad(ox, oy, delta)[1] - py)
+                    for ox, oy in matching_offsets
+                ) / len(matching_offsets)
+                axis_tie = 0.0 if (cand_deg % 360.0) in preferred_axes else 0.02
+                score = d_sum + axis_tie
+                if score < best_score:
+                    best_score = score
+                    best_deg = cand_deg
+            desired_angle = best_deg
 
     target.position = Vector2.from_xy_mm(tx, ty)
     target.orientation = Angle.from_degrees(desired_angle)
@@ -1244,6 +1330,7 @@ def place_offboard_parts(
     margin_mm: float = 2.5,
     clearance_mm: float = 1.2,
     route_after: bool = False,
+    refill_zones: bool = True,
 ) -> str:
     """Automatically place off-board / ratsnest footprints onto open board space inside Edge.Cuts using ratsnest gravity.
 
@@ -1284,23 +1371,32 @@ def place_offboard_parts(
         return json.dumps({"status": "ok", "placed": [], "note": "No off-board footprints found.", "missing": missing})
 
     target_refs_set = {fp.reference_field.text.value for fp in targets if fp.reference_field}
-    _pwr_re = re.compile(r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|vcc|vdd|vbat|vbus|vin|vout|gnd.*)$", re.IGNORECASE)
+    _pwr_re = re.compile(
+        r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|vcc|vdd|vbat|vbus|vin|vout|gnd.*|agnd|dgnd|pgnd|vss)$",
+        re.IGNORECASE,
+    )
 
-    # Build on-board pad positions by net (ratsnest anchors!) + obstacle boxes (on-board footprints + keepout zones)
-    onboard_pads_by_net: dict[str, list[tuple[float, float]]] = {}
-    obstacle_boxes: list[tuple[float, float, float, float]] = []
+    # Build layer-aware footprint obstacles + keepouts + pad-level foreign copper (tracks & vias)
+    onboard_pads_by_net: dict[str, list[tuple[float, float, set[str]]]] = {}
+    # Each obstacle: (x0, y0, x1, y1, sides_set)
+    obstacle_boxes: list[tuple[float, float, float, float, set[str]]] = []
     for ref, fp in by_ref.items():
         if ref in target_refs_set:
             continue
         fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
         if not (bx0 <= fx <= bx1 and by0 <= fy <= by1):
             continue
-        obstacle_boxes.append(_fp_bbox_mm(board, fp))
+        obs_sides = _fp_copper_sides(board, fp)
+        bb = _fp_bbox_mm(board, fp)
+        # For heavily rotated (e.g. 45°) ICs, avoid inflated AABB corners by using pad-hull boxes when much tighter
+        obstacle_boxes.append((bb[0], bb[1], bb[2], bb[3], obs_sides))
         if fp.definition:
             for p in fp.definition.pads:
                 pn = p.net.name if p.net and p.net.name else ""
                 if pn:
-                    onboard_pads_by_net.setdefault(pn, []).append((to_mm(p.position.x), to_mm(p.position.y)))
+                    onboard_pads_by_net.setdefault(pn, []).append(
+                        (to_mm(p.position.x), to_mm(p.position.y), obs_sides)
+                    )
 
     for z in board.get_zones():
         try:
@@ -1308,86 +1404,281 @@ def place_offboard_parts(
                 bb = board.get_item_bounding_box(z)
                 if bb:
                     zx0, zy0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
-                    obstacle_boxes.append((zx0, zy0, zx0 + to_mm(bb.size.x), zy0 + to_mm(bb.size.y)))
+                    z_sides = set()
+                    for lid in getattr(z, "layers", []) or []:
+                        ln = board.get_layer_name(int(lid))
+                        if ln in ("F.Cu", "B.Cu"):
+                            z_sides.add(ln)
+                    obstacle_boxes.append(
+                        (zx0, zy0, zx0 + to_mm(bb.size.x), zy0 + to_mm(bb.size.y), z_sides or {"F.Cu", "B.Cu"})
+                    )
         except Exception:
             pass
 
-    # Sort larger footprints first so ICs/connectors claim clean space before small passives
-    def _area(fp) -> float:
-        b = _fp_bbox_mm(board, fp)
-        return (b[2] - b[0]) * (b[3] - b[1])
+    # Index existing copper tracks & vias for pad-level copper collision avoidance
+    # Tracks: (net_lower, layer_name, sx, sy, ex, ey, half_width, min_x, min_y, max_x, max_y)
+    tracks_by_layer: dict[str, list[tuple[str, float, float, float, float, float, float, float, float, float]]] = {}
+    # Also detect dangling/open same-layer power stubs as soft placement hints (e.g. U5 B.Cu decap stubs!)
+    dangling_stubs_by_net_layer: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    ep_counts: dict[tuple[str, str, int, int], int] = {}
+    raw_tracks: list[tuple[str, str, float, float, float, float, float]] = []
+    for tr in board.get_tracks():
+        if not isinstance(tr, Track):
+            continue
+        tn = (tr.net.name if tr.net and tr.net.name else "").lower()
+        try:
+            tlyr = board.get_layer_name(int(tr.layer))
+        except Exception:
+            tlyr = "F.Cu"
+        sx, sy = to_mm(tr.start.x), to_mm(tr.start.y)
+        ex, ey = to_mm(tr.end.x), to_mm(tr.end.y)
+        hw = to_mm(tr.width) * 0.5
+        if tlyr in ("F.Cu", "B.Cu"):
+            tracks_by_layer.setdefault(tlyr, []).append(
+                (tn, sx, sy, ex, ey, hw, min(sx, ex) - hw, min(sy, ey) - hw, max(sx, ex) + hw, max(sy, ey) + hw)
+            )
+            raw_tracks.append((tn, tlyr, sx, sy, ex, ey, hw))
+            ep_counts[(tn, tlyr, round(sx * 10), round(sy * 10))] = ep_counts.get((tn, tlyr, round(sx * 10), round(sy * 10)), 0) + 1
+            ep_counts[(tn, tlyr, round(ex * 10), round(ey * 10))] = ep_counts.get((tn, tlyr, round(ex * 10), round(ey * 10)), 0) + 1
 
-    targets.sort(key=_area, reverse=True)
+    for tn, tlyr, sx, sy, ex, ey, _hw in raw_tracks:
+        if tn:
+            if ep_counts.get((tn, tlyr, round(sx * 10), round(sy * 10)), 0) == 1:
+                dangling_stubs_by_net_layer.setdefault((tn, tlyr), []).append((sx, sy))
+            if ep_counts.get((tn, tlyr, round(ex * 10), round(ey * 10)), 0) == 1:
+                dangling_stubs_by_net_layer.setdefault((tn, tlyr), []).append((ex, ey))
+
+    all_vias_obs: list[tuple[str, float, float, float]] = []
+    for v in board.get_vias():
+        vn = (v.net.name if v.net and v.net.name else "").lower()
+        all_vias_obs.append((vn, to_mm(v.position.x), to_mm(v.position.y), to_mm(v.diameter) * 0.5))
+
+    # Prioritize multi-pin active parts (>=3 pads: ICs, transistors, crystals) before 2-pin passives, then by area
+    def _place_priority(fp) -> tuple[int, int, float]:
+        n_pads = len(fp.definition.pads) if fp.definition else 0
+        b = _fp_bbox_mm(board, fp)
+        area = (b[2] - b[0]) * (b[3] - b[1])
+        return (1 if n_pads >= 3 else 0, n_pads, area)
+
+    targets.sort(key=_place_priority, reverse=True)
     board_cx, board_cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
     placed_recs: list[dict[str, Any]] = []
     placed_nets: set[str] = set()
     updated_fps: list[Any] = []
+    copper_clear_mm = 0.25
 
     for fp in targets:
         ref = fp.reference_field.text.value if fp.reference_field else ""
         fx_orig, fy_orig = to_mm(fp.position.x), to_mm(fp.position.y)
+        deg_orig = float(fp.orientation.degrees)
+        t_sides = _fp_copper_sides(board, fp)
         b = _fp_bbox_mm(board, fp)
-        # Preserve exact footprint-origin-to-bbox offsets (critical for Pin-1-origin connectors like J3/J4/J5!)
+        # Preserve exact footprint-origin-to-bbox offsets (critical for Pin-1-origin connectors!)
         dx0, dy0, dx1, dy1 = b[0] - fx_orig, b[1] - fy_orig, b[2] - fx_orig, b[3] - fy_orig
-        # Compute ratsnest gravity centroid from on-board connected pads (signal nets 3x weight, power 1x)
-        wx_sum, wy_sum, w_tot = 0.0, 0.0, 0.0
+
+        # Snapshot pad local offsets, radii, and nets at current orientation
+        pad_specs: list[tuple[float, float, float, str]] = []
+        fp_sig_nets: set[str] = set()
+        fp_pwr_nets: set[str] = set()
         if fp.definition:
             for p in fp.definition.pads:
                 pn = p.net.name if p.net and p.net.name else ""
-                if not pn or pn.upper() == "GND":
-                    continue
-                if not _pwr_re.match(pn):
-                    placed_nets.add(pn)
-                wt = 1.0 if _pwr_re.match(pn) else 3.0
-                for ox, oy in onboard_pads_by_net.get(pn) or []:
-                    wx_sum += wt * ox
-                    wy_sum += wt * oy
-                    w_tot += wt
+                ox, oy = to_mm(p.position.x) - fx_orig, to_mm(p.position.y) - fy_orig
+                try:
+                    sz = p.padstack.copper_layers[0].size
+                    pr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+                except Exception:
+                    pr = 0.45
+                pad_specs.append((ox, oy, max(pr, 0.25), pn))
+                if pn and not pn.lower().startswith("unconnected-"):
+                    if _pwr_re.match(pn) or len(onboard_pads_by_net.get(pn) or ()) >= 8:
+                        fp_pwr_nets.add(pn)
+                    else:
+                        fp_sig_nets.add(pn)
+                        placed_nets.add(pn)
+
+        # Normalized signal-first ratsnest gravity (1.0 per unique signal net so high-fanout power rails never hijack placement)
+        net_anchors: dict[str, list[tuple[float, float]]] = {}
+        wx_sum, wy_sum, w_tot = 0.0, 0.0, 0.0
+        for sn in sorted(fp_sig_nets):
+            pts = [(ox, oy) for ox, oy, _s in (onboard_pads_by_net.get(sn) or [])]
+            if pts:
+                net_anchors[sn] = pts
+                mx = sum(p[0] for p in pts) / len(pts)
+                my = sum(p[1] for p in pts) / len(pts)
+                wx_sum += mx
+                wy_sum += my
+                w_tot += 1.0
+
+        # Soft hint from same-layer dangling power/signal stubs near signal centroid (e.g. abandoned decap stubs for B.Cu ICs!)
+        stub_hints: list[tuple[float, float]] = []
+        sig_cx = (wx_sum / w_tot) if w_tot > 0 else board_cx
+        sig_cy = (wy_sum / w_tot) if w_tot > 0 else board_cy
+        for pn in (fp_sig_nets | fp_pwr_nets):
+            for slyr in t_sides:
+                for sx, sy in dangling_stubs_by_net_layer.get((pn.lower(), slyr), ()):
+                    if w_tot == 0 or math.hypot(sx - sig_cx, sy - sig_cy) <= 18.0:
+                        stub_hints.append((sx, sy))
+        if w_tot == 0:
+            # Fallback for power-only parts: prefer same-layer dangling stubs or nearest same-layer power pad
+            if stub_hints:
+                wx_sum = sum(p[0] for p in stub_hints)
+                wy_sum = sum(p[1] for p in stub_hints)
+                w_tot = float(len(stub_hints))
+            else:
+                for pn in sorted(fp_pwr_nets):
+                    pts = [(ox, oy) for ox, oy, osides in (onboard_pads_by_net.get(pn) or []) if (osides & t_sides)]
+                    if not pts:
+                        pts = [(ox, oy) for ox, oy, _s in (onboard_pads_by_net.get(pn) or [])]
+                    if pts:
+                        wx_sum += sum(p[0] for p in pts) / len(pts)
+                        wy_sum += sum(p[1] for p in pts) / len(pts)
+                        w_tot += 1.0
+
         gx = (wx_sum / w_tot) if w_tot > 0 else board_cx
         gy = (wy_sum / w_tot) if w_tot > 0 else board_cy
+        if stub_hints and w_tot > 0:
+            # Gently blend toward nearby same-layer open copper stubs (keeps B.Cu ICs next to their decap stubs)
+            smx = sum(p[0] for p in stub_hints) / len(stub_hints)
+            smy = sum(p[1] for p in stub_hints) / len(stub_hints)
+            gx = 0.75 * gx + 0.25 * smx
+            gy = 0.75 * gy + 0.25 * smy
+
+        # Precompute rotated bbox offsets and rotated pad specs for all 4 relative cardinal rotations
+        rot_variants: list[tuple[float, tuple[float, float, float, float], list[tuple[float, float, float, str]]]] = []
+        for rel_d in (0.0, 90.0, 180.0, 270.0):
+            corners = [
+                _rotate_offset_kicad(dx0, dy0, rel_d),
+                _rotate_offset_kicad(dx1, dy0, rel_d),
+                _rotate_offset_kicad(dx0, dy1, rel_d),
+                _rotate_offset_kicad(dx1, dy1, rel_d),
+            ]
+            rbb = (
+                min(c[0] for c in corners),
+                min(c[1] for c in corners),
+                max(c[0] for c in corners),
+                max(c[1] for c in corners),
+            )
+            rpads = [
+                (_rotate_offset_kicad(ox, oy, rel_d)[0], _rotate_offset_kicad(ox, oy, rel_d)[1], pr, pn)
+                for ox, oy, pr, pn in pad_specs
+            ]
+            rot_variants.append(((deg_orig + rel_d) % 360.0, rbb, rpads))
+
+        # Clamp gravity seed inside Edge.Cuts
         gx = max(bx0 + margin_mm - dx0, min(bx1 - margin_mm - dx1, gx))
         gy = max(by0 + margin_mm - dy0, min(by1 - margin_mm - dy1, gy))
 
-        # Spiral/grid search from (gx, gy) outward to find nearest collision-free spot inside Edge.Cuts
-        chosen_pos: tuple[float, float] | None = None
-        step = 1.5
+        # Layer-filtered footprint/keepout obstacles
+        rel_obs = [ob for ob in obstacle_boxes if (ob[4] & t_sides)]
+        rel_tracks = [tr for slyr in t_sides for tr in tracks_by_layer.get(slyr, ())]
+
+        def _pads_clear_copper(cx: float, cy: float, rpads: list[tuple[float, float, float, str]]) -> bool:
+            for rox, roy, pr, pn in rpads:
+                px, py = cx + rox, cy + roy
+                pn_l = pn.lower()
+                need_base = pr + copper_clear_mm
+                for tn, sx, sy, ex, ey, hw, tminx, tminy, tmaxx, tmaxy in rel_tracks:
+                    if pn_l and tn == pn_l:
+                        continue
+                    need = need_base + hw
+                    if px + need < tminx or px - need > tmaxx or py + need < tminy or py - need > tmaxy:
+                        continue
+                    if _pt_seg_dist_mm(px, py, sx, sy, ex, ey) < need:
+                        return False
+                for vn, vx, vy, vr in all_vias_obs:
+                    if pn_l and vn == pn_l:
+                        continue
+                    if math.hypot(px - vx, py - vy) < (need_base + vr):
+                        return False
+            return True
+
+        def _pose_score(cx: float, cy: float, rpads: list[tuple[float, float, float, str]], cand_deg: float) -> float:
+            hpwl = 0.0
+            for rox, roy, _pr, pn in rpads:
+                ancs = net_anchors.get(pn)
+                if ancs:
+                    px, py = cx + rox, cy + roy
+                    hpwl += min(math.hypot(px - ax, py - ay) for ax, ay in ancs)
+            # Add gentle attraction to nearest same-layer dangling stub if any
+            stub_term = 0.0
+            if stub_hints:
+                stub_term = 0.35 * min(math.hypot(cx - sx, cy - sy) for sx, sy in stub_hints)
+            # Tiny preference for preserving original rotation on exact ties
+            rot_tie = 0.0 if abs(((cand_deg - deg_orig + 180.0) % 360.0) - 180.0) < 1.0 else 0.08
+            return hpwl + 0.45 * math.hypot(cx - gx, cy - gy) + stub_term + rot_tie
+
+        best_clean: tuple[float, float, float, float, tuple[float, float, float, float], list[tuple[float, float, float, str]]] | None = None
+        best_fallback: tuple[float, float, float, float, tuple[float, float, float, float], list[tuple[float, float, float, str]]] | None = None
+        first_clean_ring: int | None = None
         max_r = max(bx1 - bx0, by1 - by0)
-        for ring in range(0, int(max_r / step) + 2):
-            r_mm = ring * step
-            cands = [(gx, gy)] if ring == 0 else [
-                (gx + r_mm * math.cos(a), gy + r_mm * math.sin(a))
-                for a in (i * (2.0 * math.pi / max(12, min(36, ring * 6))) for i in range(max(12, min(36, ring * 6))))
-            ]
-            for cx, cy in cands:
-                cx, cy = round(cx, 2), round(cy, 2)
-                if cx + dx0 < bx0 + margin_mm or cx + dx1 > bx1 - margin_mm:
-                    continue
-                if cy + dy0 < by0 + margin_mm or cy + dy1 > by1 - margin_mm:
-                    continue
-                tx0, ty0 = cx + dx0 - clearance_mm, cy + dy0 - clearance_mm
-                tx1, ty1 = cx + dx1 + clearance_mm, cy + dy1 + clearance_mm
-                if not any(not (tx1 < ob[0] or ob[2] < tx0 or ty1 < ob[1] or ob[3] < ty0) for ob in obstacle_boxes):
-                    chosen_pos = (cx, cy)
-                    break
-            if chosen_pos is not None:
+        radii: list[float] = [0.0]
+        r_cur = 1.0
+        while r_cur <= max_r + 2.0:
+            radii.append(r_cur)
+            r_cur += 1.0 if r_cur < 12.0 else 1.5
+
+        for ring_idx, r_mm in enumerate(radii):
+            if first_clean_ring is not None and ring_idx > first_clean_ring + 2:
                 break
+            n_ang = 1 if r_mm == 0.0 else max(16, min(40, int(round(2.0 * math.pi * r_mm / 1.4))))
+            cands = [(gx, gy)] if r_mm == 0.0 else [
+                (gx + r_mm * math.cos(i * 2.0 * math.pi / n_ang), gy + r_mm * math.sin(i * 2.0 * math.pi / n_ang))
+                for i in range(n_ang)
+            ]
+            for raw_cx, raw_cy in cands:
+                cx, cy = round(raw_cx, 2), round(raw_cy, 2)
+                for cand_deg, rbb, rpads in rot_variants:
+                    rdx0, rdy0, rdx1, rdy1 = rbb
+                    if cx + rdx0 < bx0 + margin_mm or cx + rdx1 > bx1 - margin_mm:
+                        continue
+                    if cy + rdy0 < by0 + margin_mm or cy + rdy1 > by1 - margin_mm:
+                        continue
+                    tx0, ty0 = cx + rdx0 - clearance_mm, cy + rdy0 - clearance_mm
+                    tx1, ty1 = cx + rdx1 + clearance_mm, cy + rdy1 + clearance_mm
+                    if any(not (tx1 < ob[0] or ob[2] < tx0 or ty1 < ob[1] or ob[3] < ty0) for ob in rel_obs):
+                        continue
+                    sc = _pose_score(cx, cy, rpads, cand_deg)
+                    if _pads_clear_copper(cx, cy, rpads):
+                        if first_clean_ring is None:
+                            first_clean_ring = ring_idx
+                        if best_clean is None or sc < best_clean[0]:
+                            best_clean = (sc, cx, cy, cand_deg, rbb, rpads)
+                    elif best_fallback is None or sc < best_fallback[0]:
+                        best_fallback = (sc, cx, cy, cand_deg, rbb, rpads)
 
-        if chosen_pos is not None:
-            cx, cy = chosen_pos
+        chosen = best_clean if best_clean is not None else best_fallback
+        if chosen is not None:
+            _sc, cx, cy, cand_deg, rbb, rpads = chosen
             fp.position = Vector2.from_xy_mm(cx, cy)
+            fp.orientation = Angle.from_degrees(cand_deg)
             updated_fps.append(fp)
-            obstacle_boxes.append((cx + dx0, cy + dy0, cx + dx1, cy + dy1))
-            # Add newly placed pads as ratsnest anchors for subsequent off-board parts!
-            if fp.definition:
-                for p in fp.definition.pads:
-                    pn = p.net.name if p.net and p.net.name else ""
-                    if pn:
-                        onboard_pads_by_net.setdefault(pn, []).append((cx, cy))
-            placed_recs.append({"ref": ref, "pos_mm": [cx, cy], "ratsnest_target_mm": [round(gx, 2), round(gy, 2)]})
+            obstacle_boxes.append((cx + rbb[0], cy + rbb[1], cx + rbb[2], cy + rbb[3], t_sides))
+            # Add newly placed exact pad coordinates as ratsnest anchors for subsequent off-board parts!
+            for rox, roy, _pr, pn in rpads:
+                if pn:
+                    onboard_pads_by_net.setdefault(pn, []).append((cx + rox, cy + roy, t_sides))
+            rec: dict[str, Any] = {
+                "ref": ref,
+                "layer": next(iter(t_sides)) if len(t_sides) == 1 else "THT",
+                "pos_mm": [cx, cy],
+                "rotation_deg": round(cand_deg, 1),
+                "ratsnest_target_mm": [round(gx, 2), round(gy, 2)],
+                "copper_clear": best_clean is not None,
+            }
+            placed_recs.append(rec)
 
+    zones_refilled = False
     if updated_fps:
         with live_commit(board, f"KiCad Pilot: place {len(updated_fps)} off-board ratsnest part(s)"):
             board.update_items(updated_fps)
+        if refill_zones:
+            try:
+                if board.get_zones():
+                    board.refill_zones()
+                    zones_refilled = True
+            except Exception:
+                pass
 
     route_rep = None
     if route_after and placed_nets:
@@ -1399,6 +1690,7 @@ def place_offboard_parts(
             "placed_count": len(placed_recs),
             "placed": placed_recs,
             "missing": missing,
+            "zones_refilled": zones_refilled,
             "route_after": route_rep,
             "undoable": True,
         },

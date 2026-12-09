@@ -100,15 +100,22 @@ def _run_with_live_server() -> None:
         st, _, _, _ = _req(port, "POST", "/chat", {"Host": host_hdr, "Content-Type": "application/json"}, payload)
         assert st == 401, f"Expected 401 without token, got {st}"
 
-        # 8. Cookie-only POST /chat (no custom X-KiCad-Pilot-Token header) -> 401
+        # 8. Cookie-only POST /chat and GET /agents -> 401 (no cookies accepted on 127.0.0.1)
         st, _, _, _ = _req(
             port,
             "POST",
             "/chat",
-            {"Host": host_hdr, "Content-Type": "application/json", "Cookie": f"{server.SESSION_COOKIE}={tok}"},
+            {"Host": host_hdr, "Content-Type": "application/json", "Cookie": f"kicad_pilot_session={tok}"},
             payload,
         )
         assert st == 401, f"Expected 401 on cookie-only POST, got {st}"
+        st, _, _, _ = _req(
+            port,
+            "GET",
+            "/agents",
+            {"Host": host_hdr, "Cookie": f"kicad_pilot_session={tok}"},
+        )
+        assert st == 401, f"Expected 401 on cookie-only GET /agents, got {st}"
 
         # 9. Non-JSON Content-Type (text/plain simple CSRF) -> 415
         st, _, _, _ = _req(
@@ -129,17 +136,41 @@ def _run_with_live_server() -> None:
         st, _, _, raw = _req(port, "GET", "/health", {"Host": host_hdr})
         assert st == 200 and json.loads(raw) == {"ok": True, "ready": True}
 
-        # 12. Authenticated GET /ui?token=<tok> -> 200, injects meta token, sets HttpOnly SameSite=Strict cookie
+        # 12. Authenticated GET /ui?token=<tok> -> 200, injects meta token, sets ZERO cookies (127.0.0.1 port-sharing safety)
         st, hdrs, cookies, raw = _req(port, "GET", f"/ui?token={tok}", {"Host": host_hdr})
         assert st == 200
         assert f'name="kicad-pilot-token" content="{tok}"' in raw
-        cookie_str = "; ".join(cookies).lower()
-        assert "httponly" in cookie_str and "samesite=strict" in cookie_str
+        assert not cookies, f"Expected zero Set-Cookie headers on 127.0.0.1, got {cookies}"
         assert hdrs.get("x-frame-options") == "DENY"
         assert hdrs.get("x-content-type-options") == "nosniff"
         assert hdrs.get("cache-control") == "no-store"
 
-        # 13. Authenticated GET /agents and POST /chat/cancel -> 200
+        # 13. Oversized /attachments/upload -> 413 Payload Too Large
+        big_b64 = "A" * (int(server.MAX_UPLOAD_BYTES * 1.45) + 256)
+        st, _, _, _ = _req(
+            port,
+            "POST",
+            "/attachments/upload",
+            valid_json,
+            json.dumps({"name": "huge.png", "data_url": f"data:image/png;base64,{big_b64}"}),
+        )
+        assert st == 413, f"Expected 413 on oversized upload, got {st}"
+
+        # 14. Attachment path confinement: arbitrary host path rejected, real .attachments file allowed
+        assert server._safe_attachment_path("/etc/passwd") is None
+        assert server._safe_attachment_path(str(server.BASE_DIR / "server.py")) is None
+        tmp_att = server.ATTACHMENTS_DIR / "_sec_test.png"
+        tmp_att.write_bytes(b"\x89PNG\r\n\x1a\n")
+        try:
+            assert server._safe_attachment_path(str(tmp_att)) == tmp_att.resolve()
+            st, _, _, _ = _req(port, "GET", "/attachments/_sec_test.png", {"Host": host_hdr})
+            assert st == 401, f"Expected 401 on unauthenticated attachment GET, got {st}"
+            st, _, _, _ = _req(port, "GET", f"/attachments/_sec_test.png?token={tok}", {"Host": host_hdr})
+            assert st == 200, f"Expected 200 on token-authenticated attachment GET, got {st}"
+        finally:
+            tmp_att.unlink(missing_ok=True)
+
+        # 15. Authenticated GET /agents and POST /chat/cancel -> 200
         st, _, _, raw = _req(port, "GET", "/agents", {"Host": host_hdr, server.TOKEN_HEADER: tok})
         assert st == 200 and "agents" in json.loads(raw)
 

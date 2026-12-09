@@ -74,25 +74,61 @@ ATTACHMENTS_DIR = BASE_DIR / ".attachments"
 ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
 
 TOKEN_HEADER = "X-KiCad-Pilot-Token"
-SESSION_COOKIE = "kicad_pilot_session"
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB cap on screenshot uploads
 TOKEN_FILE = Path(os.environ.get("KICAD_PILOT_TOKEN_FILE", str(Path.home() / ".kicad-pilot" / ".session_token"))).expanduser()
-SESSION_TOKEN = os.environ.get("KICAD_PILOT_TOKEN", "").strip() or secrets.token_urlsafe(32)
 
 
-def _write_session_token_file() -> None:
-    """Persist the per-launch session token with strict 0600 owner-only permissions."""
+def _create_or_load_session_token() -> str:
+    """Race-safe per-launch 256-bit token persisted with strict 0600 permissions.
+
+    Uses atomic O_CREAT|O_EXCL so PCB and Schematic panels racing to boot server.py
+    simultaneously settle on the exact same secret instead of overwriting each other.
+    """
+    env_tok = os.environ.get("KICAD_PILOT_TOKEN", "").strip()
+    if env_tok:
+        tok = env_tok
+    else:
+        tok = secrets.token_urlsafe(32)
+        try:
+            TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(TOKEN_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(tok)
+            try:
+                os.chmod(str(TOKEN_FILE), 0o600)
+            except Exception:
+                pass
+        except FileExistsError:
+            try:
+                existing = TOKEN_FILE.read_text(encoding="utf-8").strip()
+                if len(existing) >= 32:
+                    tok = existing
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    # Mirror to both TOKEN_FILE (if env override) and BASE_DIR/.session_token (0600)
     for target in (TOKEN_FILE, BASE_DIR / ".session_token"):
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            if target.exists() and target.read_text(encoding="utf-8").strip() == tok:
+                continue
+            tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(SESSION_TOKEN)
+                fh.write(tok)
+            os.replace(str(tmp), str(target))
             try:
                 os.chmod(str(target), 0o600)
             except Exception:
                 pass
         except Exception:
             pass
+    return tok
+
+
+SESSION_TOKEN = _create_or_load_session_token()
 
 
 def _cleanup_session_token_file() -> None:
@@ -104,7 +140,6 @@ def _cleanup_session_token_file() -> None:
             pass
 
 
-_write_session_token_file()
 atexit.register(_cleanup_session_token_file)
 
 
@@ -177,30 +212,25 @@ class LocalSecurityMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
         hdr_tok = request.headers.get(TOKEN_HEADER)
-        cookie_tok = request.cookies.get(SESSION_COOKIE)
         query_tok = request.query_params.get("token")
 
-        # 4. Token authentication
+        # 4. Token authentication (no cookies on 127.0.0.1: browsers share cookies across all localhost ports!)
         if path == "/health" and request.method == "GET":
             pass  # minimal liveness check only (no sensitive metadata returned)
         elif request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            # All state-changing routes MUST present the custom token header (immune to cookie-CSRF).
+            # All state-changing routes MUST present the custom token header.
             if not _token_matches(hdr_tok):
                 return JSONResponse({"ok": False, "error": "Unauthorized: missing or invalid session token."}, status_code=401)
-            # Block simple-request non-JSON Content-Type CSRF attempts on JSON endpoints
-            if path != "/attachments/upload":
-                ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
-                clen = int(request.headers.get("content-length") or "0") if (request.headers.get("content-length") or "").isdigit() else 0
-                if (ctype and ctype != "application/json") or (clen > 0 and ctype != "application/json"):
-                    return JSONResponse({"ok": False, "error": "Unsupported Media Type: expected application/json."}, status_code=415)
-        elif path == "/ui":
-            if not (_token_matches(query_tok) or _token_matches(cookie_tok) or _token_matches(hdr_tok)):
+            # Block simple-request non-JSON Content-Type CSRF attempts on all JSON POST endpoints
+            ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+            clen = int(request.headers.get("content-length") or "0") if (request.headers.get("content-length") or "").isdigit() else 0
+            if (ctype and ctype != "application/json") or (clen > 0 and ctype != "application/json"):
+                return JSONResponse({"ok": False, "error": "Unsupported Media Type: expected application/json."}, status_code=415)
+        elif path in ("/ui", "/events") or path.startswith("/attachments/"):
+            if not (_token_matches(hdr_tok) or _token_matches(query_tok)):
                 return JSONResponse({"ok": False, "error": "Unauthorized: open AI Chat from KiCad or provide session token."}, status_code=401)
-        elif path == "/events" or path.startswith("/attachments/"):
-            if not (_token_matches(hdr_tok) or _token_matches(cookie_tok) or _token_matches(query_tok)):
-                return JSONResponse({"ok": False, "error": "Unauthorized: missing or invalid session token."}, status_code=401)
         else:
-            if not (_token_matches(hdr_tok) or _token_matches(cookie_tok)):
+            if not _token_matches(hdr_tok):
                 return JSONResponse({"ok": False, "error": "Unauthorized: missing or invalid session token."}, status_code=401)
 
         response = await call_next(request)
@@ -749,15 +779,8 @@ async def serve_ui(_request: Request) -> HTMLResponse:
         html_text = html_text.replace("</head>", f"  {meta_tag}\n</head>", 1)
     else:
         html_text = meta_tag + html_text
-    resp = HTMLResponse(html_text)
-    resp.set_cookie(
-        key=SESSION_COOKIE,
-        value=SESSION_TOKEN,
-        httponly=True,
-        samesite="strict",
-        path="/",
-    )
-    return resp
+    # No cookies on 127.0.0.1: browsers share cookies across all localhost ports.
+    return HTMLResponse(html_text)
 
 
 async def health(_request: Request) -> JSONResponse:
@@ -1624,18 +1647,41 @@ async def update_selection(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+def _safe_attachment_path(raw_path: Any) -> Path | None:
+    """Ensure attachment paths passed to /chat stay strictly inside ATTACHMENTS_DIR."""
+    if not raw_path:
+        return None
+    try:
+        base = ATTACHMENTS_DIR.resolve()
+        cand = Path(str(raw_path)).resolve()
+        cand.relative_to(base)
+        if cand.is_file():
+            return cand
+    except Exception:
+        pass
+    return None
+
+
 async def upload_attachment(request: Request) -> JSONResponse:
     """Accept pasted/dropped/selected screenshot as base64 data URL and persist to .attachments/."""
     body = await request.json()
     data_url = str(body.get("data_url") or "")
     orig_name = str(body.get("name") or "screenshot.png")
+    # Guard before base64 decoding (base64 expands bytes by ~4/3)
+    if len(data_url) > int(MAX_UPLOAD_BYTES * 1.4) + 128:
+        return JSONResponse({"ok": False, "error": f"Attachment exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit."}, status_code=413)
     m = re.match(r"^data:image/([a-zA-Z0-9+.\-]+);base64,(.+)$", data_url, re.DOTALL)
     if not m:
         return JSONResponse({"ok": False, "error": "Invalid image data URL"}, status_code=400)
     ext = m.group(1).lower().replace("jpeg", "jpg")
     if ext not in ("png", "jpg", "webp", "gif"):
         ext = "png"
-    raw = base64.b64decode(m.group(2))
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid base64 image payload"}, status_code=400)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        return JSONResponse({"ok": False, "error": f"Attachment exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit."}, status_code=413)
     att_id = uuid.uuid4().hex[:10]
     fname = f"shot_{att_id}.{ext}"
     fpath = ATTACHMENTS_DIR / fname
@@ -1760,7 +1806,12 @@ async def chat(request: Request) -> StreamingResponse:
     message = (body.get("message") or "").strip()
     selected_refs = [str(r) for r in (body.get("selected_refs") or []) if r]
     selected_copper = [c for c in (body.get("selected_copper") or []) if isinstance(c, dict) and c.get("net")]
-    attachments = [a for a in (body.get("attachments") or []) if isinstance(a, dict) and a.get("path")]
+    attachments = []
+    for a in body.get("attachments") or []:
+        if isinstance(a, dict) and a.get("path"):
+            safe_p = _safe_attachment_path(a.get("path"))
+            if safe_p is not None:
+                attachments.append({**a, "path": str(safe_p), "url": f"/attachments/{safe_p.name}"})
     editor = (body.get("editor") or "pcb").strip().lower()
     client_id = str(body.get("client_id") or "")
     profile_id = (body.get("agent") or body.get("model") or DEFAULT_PROFILE_ID).strip()

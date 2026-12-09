@@ -1327,14 +1327,32 @@ if (params.has('token')) {
 }
 const _origFetch = window.fetch.bind(window);
 window.fetch = (input, init = {}) => {
-  const urlStr = typeof input === 'string' ? input : (input && input.url) || '';
-  if (urlStr.startsWith('/') && KP_TOKEN) {
-    const hdrs = new Headers(init.headers || {});
+  const rawUrl = typeof input === 'string' ? input : (input instanceof URL ? input.href : (input && input.url) || '');
+  let sameOrigin = false;
+  try {
+    sameOrigin = !!rawUrl && new URL(rawUrl, window.location.origin).origin === window.location.origin;
+  } catch (_) {}
+  if (sameOrigin && KP_TOKEN) {
+    const hdrs = new Headers((input instanceof Request ? input.headers : undefined) || {});
+    if (init && init.headers) {
+      new Headers(init.headers).forEach((v, k) => hdrs.set(k, v));
+    }
     if (!hdrs.has('X-KiCad-Pilot-Token')) hdrs.set('X-KiCad-Pilot-Token', KP_TOKEN);
     init = { ...init, headers: hdrs };
   }
   return _origFetch(input, init);
 };
+function authAssetUrl(url) {
+  if (!url || !KP_TOKEN) return url || '';
+  try {
+    const u = new URL(url, window.location.origin);
+    if (u.origin !== window.location.origin) return url;
+    u.searchParams.set('token', KP_TOKEN);
+    return u.pathname + u.search;
+  } catch (_) {
+    return url;
+  }
+}
 const activeEditor = (params.get('editor') || 'pcb').toLowerCase();
 const editorPillEl = document.getElementById('editorPill');
 if (activeEditor === 'schematic') {
@@ -2023,7 +2041,7 @@ function renderMessages(forceScroll = false) {
       if ((m.copper || []).length > 3) chipEls.push(`<span class="overflow-pill">+${m.copper.length - 3} nets</span>`);
       const chips = chipEls.length ? `<div class="bubble-chips">${chipEls.join('')}</div>` : '';
       const imgs = (m.attachments && m.attachments.length)
-        ? `<div class="bubble-imgs">${m.attachments.map(a => `<img class="bubble-img" src="${esc(a.url)}" alt="${esc(a.name || 'Screenshot')}" title="Click to enlarge" />`).join('')}</div>`
+        ? `<div class="bubble-imgs">${m.attachments.map(a => `<img class="bubble-img" src="${esc(authAssetUrl(a.url))}" alt="${esc(a.name || 'Screenshot')}" title="Click to enlarge" />`).join('')}</div>`
         : '';
       htmlParts.push(`<div class="msg-user-wrap"><div class="msg-user">${chips}${imgs}${mdToHtml(m.text)}</div></div>`);
     } else if (m.role === 'assistant') {
@@ -2509,7 +2527,7 @@ function renderAttachmentTray() {
   tray.classList.add('visible');
   tray.innerHTML = state.attachments.map(a =>
     `<div class="att-thumb" title="${esc(a.name || 'Screenshot')}">
-      <img src="${esc(a.url)}" alt="${esc(a.name || 'Screenshot')}" />
+      <img src="${esc(authAssetUrl(a.url))}" alt="${esc(a.name || 'Screenshot')}" />
       <button class="att-rm" data-id="${esc(a.id)}" title="Remove">×</button>
     </div>`
   ).join('');

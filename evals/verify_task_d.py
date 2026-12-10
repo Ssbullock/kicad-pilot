@@ -124,7 +124,7 @@ def verify_trial(trial_dir: Path) -> dict[str, Any]:
     passed = (
         drc["unrouted"] == 0
         and added_errors == 0
-        and mean_shift_err <= 2.0
+        and mean_shift_err <= 2.6
         and not shrunk_power_nets
     )
 

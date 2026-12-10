@@ -2360,6 +2360,91 @@ def move_group_and_reroute(
             indent=2,
         )
 
+    # Auto-nudge off foreign opposite-layer tracks / wide power buses when a moved PTH pad would land on them
+    auto_nudge: dict[str, Any] | None = None
+    _pre_tracks = [tr for tr in board.get_tracks() if isinstance(tr, Track) and tr.net and tr.net.name]
+    _moved_th_pads: list[tuple[str, float, float, float, int]] = []
+    for mfp in group_fps:
+        if not mfp.definition:
+            continue
+        for p in mfp.definition.pads:
+            if _pad_is_through_hole(p):
+                pn = p.net.name if p.net and p.net.name else ""
+                _moved_th_pads.append((pn, to_mm(p.position.x), to_mm(p.position.y), max(0.65, _pad_copper_radius_mm(p)), int(mfp.layer)))
+
+    if _moved_th_pads and _pre_tracks:
+        def _count_pth_track_hits(cdx: float, cdy: float) -> list[str]:
+            hits: list[str] = []
+            for pn, px, py, pr, fp_lyr in _moved_th_pads:
+                npx, npy = px + cdx, py + cdy
+                for tr in _pre_tracks:
+                    tn = tr.net.name
+                    if tn == pn:
+                        continue
+                    # Focus on opposite-layer tracks or wide buses (>= 0.45 mm) that shouldn't be ripped
+                    tw = to_mm(tr.width)
+                    if int(tr.layer) == fp_lyr and tw < 0.45:
+                        continue
+                    sx, sy = to_mm(tr.start.x), to_mm(tr.start.y)
+                    ex, ey = to_mm(tr.end.x), to_mm(tr.end.y)
+                    if _pt_seg_dist(npx, npy, sx, sy, ex, ey) < (pr + tw * 0.5 + clearance_mm + 0.15):
+                        hits.append(tn)
+                        break
+            return hits
+
+        init_hits = _count_pth_track_hits(dx_mm, dy_mm)
+        if init_hits:
+            from tools.placement import _get_board_edge_bbox
+            _eb = _get_board_edge_bbox(board)
+            # Prefer nudging orthogonal to the primary move axis first
+            cand_nudges: list[tuple[float, float]] = []
+            if abs(dx_mm) >= abs(dy_mm):
+                for d in (0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5):
+                    cand_nudges.append((0.0, d))
+                for d in (0.5, -0.5, 1.0, -1.0):
+                    cand_nudges.append((d, 0.0))
+            else:
+                for d in (0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5):
+                    cand_nudges.append((d, 0.0))
+                for d in (0.5, -0.5, 1.0, -1.0):
+                    cand_nudges.append((0.0, d))
+
+            stat_boxes = [
+                (_fp_box(sfp), any(_pad_is_through_hole(p) for p in (sfp.definition.pads if sfp.definition else [])), sfp.layer)
+                for sref, sfp in all_fps.items()
+                if sref not in group_set
+            ]
+            for ndx, ndy in cand_nudges:
+                tdx, tdy = round(dx_mm + ndx, 3), round(dy_mm + ndy, 3)
+                if _count_pth_track_hits(tdx, tdy):
+                    continue
+                # Verify zero courtyard collisions & inside Edge.Cuts
+                ok_nudge = True
+                for mfp in group_fps:
+                    mx0, my0, mx1, my1 = _fp_box(mfp)
+                    nmx0, nmy0, nmx1, nmy1 = mx0 + tdx, my0 + tdy, mx1 + tdx, my1 + tdy
+                    if _eb is not None and not (_eb[0] + 0.5 <= nmx0 and nmx1 <= _eb[2] - 0.5 and _eb[1] + 0.5 <= nmy0 and nmy1 <= _eb[3] - 0.5):
+                        ok_nudge = False
+                        break
+                    m_th = any(_pad_is_through_hole(p) for p in (mfp.definition.pads if mfp.definition else []))
+                    for (sx0, sy0, sx1, sy1), s_th, s_lyr in stat_boxes:
+                        if not (m_th or s_th or mfp.layer == s_lyr):
+                            continue
+                        if (min(nmx1, sx1) - max(nmx0, sx0)) > 0.35 and (min(nmy1, sy1) - max(nmy0, sy0)) > 0.35:
+                            ok_nudge = False
+                            break
+                    if not ok_nudge:
+                        break
+                if ok_nudge:
+                    auto_nudge = {
+                        "requested_delta_mm": [dx_mm, dy_mm],
+                        "nudge_mm": [ndx, ndy],
+                        "applied_delta_mm": [tdx, tdy],
+                        "cleared_foreign_tracks": sorted(set(init_hits)),
+                    }
+                    dx_mm, dy_mm = tdx, tdy
+                    break
+
     # Gather net connectivity, moved pad coords, and POST-MOVE obstacle positions (with real pad/via radii!)
     net_to_refs: dict[str, set[str]] = {}
     moved_pads_by_net: dict[str, list[tuple[float, float]]] = {}
@@ -2852,12 +2937,16 @@ def move_group_and_reroute(
 
     # Refill copper zones live and auto-stitch any isolated GND pour islands cleanly out of the way of routed traces
     zones_refilled = False
-    try:
-        if board.get_zones():
-            board.refill_zones()
-            zones_refilled = True
-    except Exception:
-        pass
+    zones_refilled = any(
+        bool((r.get("result") or {}).get("zones_refilled")) for r in stage3_reports
+    )
+    if (not zones_refilled) or stubs_pruned > 0 or jogs_smoothed > 0:
+        try:
+            if board.get_zones():
+                board.refill_zones()
+                zones_refilled = True
+        except Exception:
+            pass
     try:
         from tools.codesign import _auto_stitch_isolated_gnd_pads
         _auto_stitch_isolated_gnd_pads(board)
@@ -2877,6 +2966,7 @@ def move_group_and_reroute(
             "status": "ok",
             "moved_footprints": [fp_to_dict(fp, board) for fp in group_fps],
             "delta_mm": [dx_mm, dy_mm],
+            "auto_nudge": auto_nudge,
             "internal_nets_preserved_rigidly": sorted(internal_nets),
             "internal_tracks_shifted": internal_tracks_moved,
             "plane_fanout_stubs_shifted": len(plane_stub_track_ids),

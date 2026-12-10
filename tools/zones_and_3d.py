@@ -760,8 +760,8 @@ def fix_gnd_islands_and_thermals(
     from kipy.board_types import Track
     from kipy.proto.board.board_types_pb2 import ViaType
     from tools.autoroute import _pt_seg_dist, _seg_seg_clearance_ok
-    from tools.design_rules import load_project_rules_dict
-    from tools.ipc_client import KICAD_CLI, normalize_net_name, resolve_layer, resolve_net
+    from tools.design_rules import load_project_rules_dict, run_drc_cached
+    from tools.ipc_client import normalize_net_name, resolve_layer, resolve_net
     from tools.placement import _get_board_edge_bbox
     from tools.routing_and_rules import pt_to_obb_dist, seg_to_obb_dist
 
@@ -797,18 +797,7 @@ def fix_gnd_islands_and_thermals(
 
     def _run_drc_json() -> dict[str, Any]:
         with temp_board_snapshot(board) as snap:
-            with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
-                out_json = Path(tf.name)
-            try:
-                subprocess.run(
-                    [KICAD_CLI, "pcb", "drc", "--format", "json", "--severity-all", "--output", str(out_json), str(snap)],
-                    capture_output=True,
-                    text=True,
-                    timeout=45,
-                )
-                return json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
-            finally:
-                out_json.unlink(missing_ok=True)
+            return run_drc_cached(snap, timeout=45)
 
     drc_before = _run_drc_json()
     unconn_before = drc_before.get("unconnected_items") or []

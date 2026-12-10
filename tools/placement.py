@@ -7,12 +7,12 @@ import json
 import math
 from typing import Any
 
-from kipy.board_types import FootprintInstance, LockedState, Track
+from kipy.board_types import ArcTrack, FootprintInstance, LockedState, Track
 from kipy.geometry import Angle, Vector2
 from kipy.proto.board.board_types_pb2 import PadType as _PbPadType
 from kipy.util.units import from_mm, to_mm
 
-from tools.ipc_client import connect, fp_by_ref, fp_to_dict, get_board_bounds_mm, live_commit
+from tools.ipc_client import connect, fp_by_ref, fp_to_dict, get_board_bounds_mm, live_commit, normalize_net_name
 
 
 def _rotate_offset_kicad(dx: float, dy: float, delta_deg: float) -> tuple[float, float]:
@@ -423,6 +423,172 @@ def select_footprints(references: list[str], clear_existing: bool = True) -> str
         {"status": "ok", "selected": [fp.reference_field.text.value for fp in found], "missing": missing},
         indent=2,
     )
+
+
+def select_tracks(
+    net_query: str = "",
+    near_mm: list[float] | None = None,
+    radius_mm: float = 1.0,
+    box_mm: list[float] | None = None,
+    layer: str = "",
+    max_width_mm: float = 0.0,
+    min_width_mm: float = 0.0,
+    include_vias: bool = False,
+    clear_existing: bool = True,
+) -> str:
+    """Highlight/select track segments (and optionally vias) live in the KiCad PCB Editor viewport.
+
+    Use this whenever pointing the user at specific copper (a narrow power segment, stub, wrong-layer track,
+    or trace to reroute) instead of only describing coordinates.
+
+    Args:
+        net_query: Case-insensitive substring of the net name (normalizes KiCad `{slash}` -> `/`). Empty = any net.
+        near_mm: Optional [x, y] in mm; only segments passing within `radius_mm` of this point are selected.
+        radius_mm: Search radius around `near_mm` in mm (default 1.0 mm).
+        box_mm: Optional [x0, y0, x1, y1] bounding box in mm; selects copper intersecting the box.
+        layer: Optional copper layer name filter (case-insensitive, e.g. 'F.Cu', 'B.Cu').
+        max_width_mm: If > 0, only segments not wider than this in mm (e.g. 0.5 to spot narrow power segments).
+        min_width_mm: If > 0, only segments at least this wide in mm.
+        include_vias: If True, also highlight matching vias on the same net/spatial filter (default False).
+        clear_existing: Whether to clear the current selection first (default True).
+    """
+    q_norm = normalize_net_name(net_query) if net_query and net_query.strip() else ""
+    lyr_q = layer.strip().lower() if layer and layer.strip() else ""
+    has_filter = bool(
+        q_norm
+        or near_mm is not None
+        or box_mm is not None
+        or lyr_q
+        or float(max_width_mm) > 0.0
+        or float(min_width_mm) > 0.0
+    )
+    if not has_filter:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": (
+                    "Provide at least one filter (net_query, near_mm, box_mm, layer, max_width_mm, or min_width_mm) "
+                    "so select_tracks does not accidentally select every track on the board."
+                ),
+            },
+            indent=2,
+        )
+
+    if near_mm is not None:
+        if len(near_mm) != 2:
+            return json.dumps({"status": "error", "error": "near_mm must be a 2-element [x_mm, y_mm] list."})
+        if float(radius_mm) <= 0.0:
+            return json.dumps({"status": "error", "error": "radius_mm must be > 0."})
+        px, py = float(near_mm[0]), float(near_mm[1])
+        rad = float(radius_mm)
+    else:
+        px = py = rad = 0.0
+
+    rect_mm: tuple[float, float, float, float] | None = None
+    if box_mm is not None:
+        if len(box_mm) != 4:
+            return json.dumps({"status": "error", "error": "box_mm must be a 4-element [x0, y0, x1, y1] list."})
+        rect_mm = (
+            min(float(box_mm[0]), float(box_mm[2])),
+            min(float(box_mm[1]), float(box_mm[3])),
+            max(float(box_mm[0]), float(box_mm[2])),
+            max(float(box_mm[1]), float(box_mm[3])),
+        )
+
+    _, board = connect()
+    picked: list[Any] = []
+    seg_info: list[dict[str, Any]] = []
+    via_info: list[dict[str, Any]] = []
+
+    for t in board.get_tracks():
+        tnet_raw = t.net.name if t.net and t.net.name else ""
+        if q_norm and q_norm not in normalize_net_name(tnet_raw):
+            continue
+        try:
+            lname = board.get_layer_name(int(t.layer))
+        except Exception:
+            lname = str(t.layer)
+        if lyr_q and lname.lower() != lyr_q:
+            continue
+        w = to_mm(t.width)
+        if float(max_width_mm) > 0.0 and w > float(max_width_mm) + 1e-6:
+            continue
+        if float(min_width_mm) > 0.0 and w < float(min_width_mm) - 1e-6:
+            continue
+
+        sx, sy, ex, ey = to_mm(t.start.x), to_mm(t.start.y), to_mm(t.end.x), to_mm(t.end.y)
+        is_arc = isinstance(t, ArcTrack) or (hasattr(t, "mid") and getattr(t, "mid", None) is not None)
+        mx = my = 0.0
+        if is_arc:
+            mid = t.mid
+            mx, my = to_mm(mid.x), to_mm(mid.y)
+
+        if near_mm is not None:
+            if is_arc:
+                d_near = min(
+                    _pt_seg_dist_mm(px, py, sx, sy, mx, my),
+                    _pt_seg_dist_mm(px, py, mx, my, ex, ey),
+                )
+            else:
+                d_near = _pt_seg_dist_mm(px, py, sx, sy, ex, ey)
+            if d_near > rad:
+                continue
+
+        if rect_mm is not None:
+            x0, y0, x1, y1 = rect_mm
+            xs = (sx, mx, ex) if is_arc else (sx, ex)
+            ys = (sy, my, ey) if is_arc else (sy, ey)
+            if max(xs) < x0 or min(xs) > x1 or max(ys) < y0 or min(ys) > y1:
+                continue
+
+        picked.append(t)
+        entry: dict[str, Any] = {
+            "net": tnet_raw,
+            "layer": lname,
+            "width_mm": round(w, 3),
+            "start_mm": [round(sx, 3), round(sy, 3)],
+            "end_mm": [round(ex, 3), round(ey, 3)],
+        }
+        if is_arc:
+            entry["kind"] = "arc"
+            entry["mid_mm"] = [round(mx, 3), round(my, 3)]
+        seg_info.append(entry)
+
+    if include_vias:
+        for v in board.get_vias():
+            vnet_raw = v.net.name if v.net and v.net.name else ""
+            if q_norm and q_norm not in normalize_net_name(vnet_raw):
+                continue
+            vx, vy = to_mm(v.position.x), to_mm(v.position.y)
+            if near_mm is not None and math.hypot(vx - px, vy - py) > rad:
+                continue
+            if rect_mm is not None and not (rect_mm[0] <= vx <= rect_mm[2] and rect_mm[1] <= vy <= rect_mm[3]):
+                continue
+            picked.append(v)
+            via_info.append(
+                {
+                    "net": vnet_raw,
+                    "pos_mm": [round(vx, 3), round(vy, 3)],
+                    "diameter_mm": round(to_mm(v.diameter), 3),
+                    "drill_mm": round(to_mm(v.drill_diameter), 3),
+                }
+            )
+
+    if clear_existing:
+        board.clear_selection()
+    if picked:
+        board.add_to_selection(picked)
+
+    resp: dict[str, Any] = {
+        "status": "ok",
+        "selected_count": len(picked),
+        "selected_tracks_count": len(seg_info),
+        "segments": seg_info[:50],
+    }
+    if include_vias:
+        resp["selected_vias_count"] = len(via_info)
+        resp["vias"] = via_info[:50]
+    return json.dumps(resp, indent=2)
 
 
 def lock_footprints(references: list[str], locked: bool = True) -> str:
@@ -895,7 +1061,7 @@ def replicate_channel(
     from kipy.util.units import from_mm
     from tools.autoroute import _diagnose_unrouted_endpoints, autoroute_diff_pairs, autoroute_nets, get_unrouted_nets
     from tools.codesign import _auto_stitch_isolated_gnd_pads, _prune_dangling_track_stubs
-    from tools.design_rules import compute_drc_delta, load_project_rules_dict, snapshot_drc_signatures
+    from tools.design_rules import auto_drc_enabled, compute_drc_delta, load_project_rules_dict, snapshot_drc_signatures
     from tools.ipc_client import resolve_layer, resolve_net
 
     _POWER_NET_RE = re.compile(
@@ -979,7 +1145,7 @@ def replicate_channel(
     min_vs = max(0.6, float(proj_rules["rules"]["min_via_diameter_mm"]))
     min_vd = max(0.3, float(proj_rules["rules"]["min_via_drill_mm"]))
 
-    before_drc = snapshot_drc_signatures(board) if reroute else None
+    before_drc = snapshot_drc_signatures(board) if (reroute and auto_drc_enabled()) else None
 
     src_anchor = by_ref[source_refs[0]]
     dst_anchor = by_ref[target_refs[0]]
@@ -3084,6 +3250,7 @@ PLACEMENT_TOOLS = [
     get_net_connections,
     inspect_subcircuit_context,
     select_footprints,
+    select_tracks,
     lock_footprints,
     move_footprints,
     move_with_connected_tracks,

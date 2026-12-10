@@ -37,6 +37,7 @@ from kipy.geometry import Vector2
 from kipy.util.units import from_mm, to_mm
 
 from tools.design_rules import (
+    auto_drc_enabled,
     compute_drc_delta,
     load_project_rules_dict,
     resolve_net_rule,
@@ -2260,7 +2261,7 @@ def move_group_and_reroute(
     clearance_mm: float = 0.2,
     via_size_mm: float = 0.6,
     via_drill_mm: float = 0.3,
-    verify_drc: bool = True,
+    verify_drc: bool | None = None,
     abort_on_collision: bool = False,
 ) -> str:
     """3-Stage Smart Group Move & Re-Route (DRC-rule-aware, high-current-safe, through-hole-collision-aware).
@@ -2281,7 +2282,8 @@ def move_group_and_reroute(
     clearance_mm = max(clearance_mm, float(proj_rules["rules"]["min_clearance_mm"]))
     via_size_mm = max(via_size_mm, float(proj_rules["rules"]["min_via_diameter_mm"]))
     via_drill_mm = max(via_drill_mm, float(proj_rules["rules"]["min_via_drill_mm"]))
-    before_drc = snapshot_drc_signatures(board) if verify_drc else None
+    run_verify_drc = auto_drc_enabled() if verify_drc is None else bool(verify_drc)
+    before_drc = snapshot_drc_signatures(board) if run_verify_drc else None
 
     by_ref = fp_by_ref(board)
     group_fps = [by_ref[r] for r in references if r in by_ref]
@@ -2864,7 +2866,7 @@ def move_group_and_reroute(
         pass
 
     drc_delta = None
-    if verify_drc and before_drc is not None:
+    if run_verify_drc and before_drc is not None:
         try:
             after_drc = snapshot_drc_signatures(board)
             drc_delta = compute_drc_delta(before_drc, after_drc)

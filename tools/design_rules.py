@@ -27,6 +27,21 @@ _DRC_MEM_CACHE: dict[str, dict[str, Any]] = {}
 _DRC_CACHE_DIR = Path(tempfile.gettempdir()) / "kicad_pilot_drc_cache"
 
 
+def auto_drc_mode() -> str:
+    """Return configured automatic DRC mode from KICAD_PILOT_AUTO_DRC: 'off', 'always', or 'auto' (default)."""
+    raw = os.environ.get("KICAD_PILOT_AUTO_DRC", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off", "disable", "disabled"):
+        return "off"
+    if raw in ("1", "true", "yes", "on", "always"):
+        return "always"
+    return "auto"
+
+
+def auto_drc_enabled() -> bool:
+    """Return False when the user opted out of automatic post-edit DRC via KICAD_PILOT_AUTO_DRC=0."""
+    return auto_drc_mode() != "off"
+
+
 def run_drc_cached(pcb_path: Path, timeout: int = 60) -> dict[str, Any]:
     """Run `kicad-cli pcb drc --format json --severity-all` with a deterministic SHA-256 content cache.
 
@@ -387,7 +402,7 @@ def compute_drc_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str
                 }
             else:
                 grouped[gk]["count"] += 1
-        return [grouped[k] for k in order[:15]]
+        return [grouped[k] for k in order[:8]]
 
     added_errors = [v for v in added_v if str(v.get("severity", "")).lower() == "error"]
     added_warnings = [v for v in added_v if str(v.get("severity", "")).lower() == "warning"]

@@ -28,7 +28,7 @@ from scipy.optimize import linear_sum_assignment
 from tools.autoroute import autoroute_nets, get_unrouted_nets
 from tools.datasheets import get_mcu_pin_constraints
 from tools.sch_guard import write_schematic
-from tools.design_rules import compute_drc_delta, load_project_rules_dict, snapshot_drc_signatures
+from tools.design_rules import auto_drc_enabled, compute_drc_delta, load_project_rules_dict, snapshot_drc_signatures
 from tools.ipc_client import (
     KICAD_CLI,
     connect,
@@ -1124,8 +1124,9 @@ def apply_pin_swaps(
         except Exception:
             pass
 
-    before_drc = snapshot_drc_signatures(board)
-    before_unrouted = json.loads(get_unrouted_nets()).get("unconnected_pairs", 0)
+    run_drc = auto_drc_enabled()
+    before_drc = snapshot_drc_signatures(board) if run_drc else None
+    before_unrouted = before_drc.get("unconnected_count", 0) if before_drc is not None else None
     pads_by_num = {str(p.number): p for p in fp.definition.pads}
 
     affected_nets: set[str] = set()
@@ -1287,9 +1288,12 @@ def apply_pin_swaps(
     except Exception:
         pass
 
-    after_drc = snapshot_drc_signatures(board)
-    drc_delta = compute_drc_delta(before_drc, after_drc)
-    after_unrouted = json.loads(get_unrouted_nets()).get("unconnected_pairs", 0)
+    drc_delta = None
+    after_unrouted = None
+    if run_drc and before_drc is not None:
+        after_drc = snapshot_drc_signatures(board)
+        drc_delta = compute_drc_delta(before_drc, after_drc)
+        after_unrouted = after_drc.get("unconnected_count", 0)
 
     after_net_segs = 0
     after_net_vias = 0

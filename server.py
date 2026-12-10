@@ -244,14 +244,14 @@ class LocalSecurityMiddleware(BaseHTTPMiddleware):
 
 def _ensure_runtime_mcp_config() -> Path:
     """Write a portable runtime MCP config pointing to this exact Python venv and mcp_server.py."""
-    cfg = {
-        "mcpServers": {
-            "kicad-pilot": {
-                "command": sys.executable,
-                "args": [str(BASE_DIR / "mcp_server.py")],
-            }
-        }
+    srv: dict[str, Any] = {
+        "command": sys.executable,
+        "args": [str(BASE_DIR / "mcp_server.py")],
     }
+    auto_drc_env = os.environ.get("KICAD_PILOT_AUTO_DRC", "").strip()
+    if auto_drc_env:
+        srv["env"] = {"KICAD_PILOT_AUTO_DRC": auto_drc_env}
+    cfg = {"mcpServers": {"kicad-pilot": srv}}
     try:
         MCP_CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     except Exception:
@@ -434,6 +434,7 @@ def _tool_verb_label(fn: str, args: dict[str, Any]) -> str:
         "find_footprints": f"Finding {args.get('query', 'footprints')}",
         "get_net_connections": f"Tracing net {args.get('net_query', '')}",
         "select_footprints": f"Highlighting {', '.join((args.get('references') or [])[:4])}",
+        "select_tracks": f"Highlighting tracks {args.get('net_query', '') or args.get('layer', '')}".strip(),
         "move_footprints": "Moving footprints",
         "move_with_connected_tracks": f"Moving {args.get('reference', 'part')} with tracks",
         "place_near_pin": f"Placing {args.get('target_ref', '')} near {args.get('anchor_ref', '')}",
@@ -1284,8 +1285,9 @@ KICAD_SYSTEM_PREAMBLE = (
     "(1) Whenever moving multiple components / a circuit segment and re-routing, ALWAYS use `move_group_and_reroute` "
     "(DRC-rule-aware 3-stage move + local max width preservation + high-current planar-first routing + foreign-track collision reroute + live DRC delta). "
     "ALWAYS report any `courtyard_collisions` or `drc_delta` errors returned by `move_group_and_reroute` — if a destination collides with another part, warn the user or nudge clear! "
-    "(2) Respect project DRC & ERC rules: call `get_project_design_rules` or `verify_drc_and_erc` when adding/moving "
-    "traces, vias, or footprints, and immediately fix or report any new DRC/ERC violations in `drc_delta`. "
+    "(2) Respect project DRC & ERC rules: do NOT run full `verify_drc_and_erc` or `run_live_drc` after every small single edit "
+    "(rely on the cheap built-in local collision checks in `route_net_segments` / `add_vias`); run DRC once at the end of a "
+    "multi-step placement/routing task or when the user asks (pass `include_erc=False` for pure PCB edits, and `focus_refs`/`focus_nets` on large boards). "
     "(3) Prefer `autoroute_nets` / `autoroute_diff_pairs` over manual straight-line segments. "
     "CLOSED-LOOP ROUTING: If ANY airwire remains after routing/moving/replicating, NEVER stop — read `unrouted_diagnostics` "
     "(or call `diagnose_unrouted_net`), then either (a) draw a short escape stub to an `open_via_escape_sites` coord "
@@ -1312,8 +1314,8 @@ KICAD_SYSTEM_PREAMBLE = (
     "(omit `anchor_offset_mm` so it auto-stacks each target channel cleanly inside `Edge.Cuts` adjacent to the source). "
     "Never pass board-wide power rails (`+12V`, `+5V`, `+3.3V`, `GND`) to `autoroute_nets` — local power taps handle them. "
     "(7) If the user attached screenshot image paths, inspect them with `read_file` before answering. "
-    "(8) MANDATORY VISUAL SELF-CHECK & LAYOUT QUALITY GATE: After placing or routing any circuit section, "
-    "ALWAYS call `render_board_view(mode='routed', box_mm=[...], include_drc_hotspots=True)` tightly cropped to the modified region "
+    "(8) VISUAL SELF-CHECK & LAYOUT QUALITY GATE: After completing a multi-step placement or routing task, "
+    "call `render_board_view(mode='routed', box_mm=[...], include_drc_hotspots=True)` tightly cropped to the modified region "
     "and visually inspect the rendered PNG before declaring done. Check that: "
     "(a) matched pairs (e.g. USB series resistors, CC pull-downs, ESD diodes) are tightly aligned in logical signal order "
     "(Connector -> ESD -> Series R -> MCU), never scattered apart; "
@@ -1321,8 +1323,69 @@ KICAD_SYSTEM_PREAMBLE = (
     "rather than mismatched single-ended detours across layers; and "
     "(c) no traces or vias encroach on connector NPTH mounting holes or starve GND pad thermals (`hole_clearance` / `starved_thermal` hotspots). "
     "If the render looks messy or shows DRC hotspots in your region, fix placement/routing before finishing. "
+    "(9) HIGHLIGHTING: whenever you point the user at specific copper or parts (a narrow/problem track, a stub, a part to move), "
+    "highlight it live in KiCad: `select_tracks` (`net_query` / `near_mm`+`radius_mm` / `box_mm` / `layer` / `max_width_mm` / `min_width_mm` / `include_vias`) "
+    "for tracks/vias, `select_footprints` for parts — do not only describe coordinates. "
     "Be fast, concise, and execute directly."
 )
+
+_MAX_CUSTOM_RULES_CHARS = 4096
+
+
+def _load_custom_instructions(work_cwd: str | None = None) -> str:
+    """Load optional persistent user/project rules that survive updates without editing server.py.
+
+    Checks `~/.kicad-pilot/instructions.md` (global) and `<project>/KICAD_PILOT.md` or
+    `<project>/.kicad-pilot-rules.md` (project-local), capping each file at 4 KiB.
+    """
+    candidates: list[tuple[str, Path]] = [("user", Path.home() / ".kicad-pilot" / "instructions.md")]
+    if work_cwd:
+        proj_dir = Path(work_cwd)
+        for fname in ("KICAD_PILOT.md", ".kicad-pilot-rules.md"):
+            cand = proj_dir / fname
+            if cand.is_file():
+                candidates.append(("project", cand))
+                break
+
+    parts: list[str] = []
+    for scope, path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            txt = path.read_text(encoding="utf-8", errors="replace").strip()
+            if not txt:
+                continue
+            if len(txt) > _MAX_CUSTOM_RULES_CHARS:
+                txt = txt[:_MAX_CUSTOM_RULES_CHARS] + "\n...[truncated]"
+            parts.append(f"[{scope} rules: {path.name}]\n{txt}")
+        except OSError:
+            continue
+    return "\n\n".join(parts)
+
+
+def _build_system_preamble(work_cwd: str | None = None) -> str:
+    """Assemble the system preamble respecting KICAD_PILOT_AUTO_DRC (auto|1|0) and standing user/project rules."""
+    from tools.design_rules import auto_drc_mode
+
+    preamble = KICAD_SYSTEM_PREAMBLE
+    mode = auto_drc_mode()
+    if mode == "off":
+        preamble += (
+            "\n\n[AUTO-DRC DISABLED — KICAD_PILOT_AUTO_DRC=0]: "
+            "Do NOT call `run_live_drc`, `verify_drc_and_erc`, `run_schematic_erc`, or `render_board_view(..., include_drc_hotspots=True)` "
+            "unless the user explicitly asks you to run DRC/ERC in their message. Use `include_drc_hotspots=False` when rendering views "
+            "and rely on cheap local collision checks during edits."
+        )
+    elif mode == "always":
+        preamble += (
+            "\n\n[AUTO-DRC STRICT — KICAD_PILOT_AUTO_DRC=1]: "
+            "Always verify edits with `verify_drc_and_erc` (or `run_live_drc`) after placement/routing changes and report any new violations."
+        )
+
+    custom = _load_custom_instructions(work_cwd)
+    if custom:
+        preamble += f"\n\n[User / Project Standing Rules]\n{custom}"
+    return preamble
 
 
 async def _stream_agy(
@@ -1359,13 +1422,13 @@ async def _stream_agy(
             }
         })
         cmd.extend(["--sandbox", "--settings", agy_settings])
+    work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     if agy_cid:
         cmd.extend(["--conversation", agy_cid, "-p", prompt_text])
     else:
-        cmd.extend(["-p", f"{KICAD_SYSTEM_PREAMBLE}\n\nUser: {prompt_text}"])
+        cmd.extend(["-p", f"{_build_system_preamble(work_cwd)}\n\nUser: {prompt_text}"])
 
     global _active_proc
-    work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=work_cwd,
@@ -1375,6 +1438,8 @@ async def _stream_agy(
     )
     _active_proc = proc
     streamed_any = False
+    result_error = ""
+    emitted_error = False
     step_slots: dict[int, int] = {}
     before_snaps: dict[int, dict[str, Any] | None] = {}
     turn_start_ts = time.time()
@@ -1463,21 +1528,24 @@ async def _stream_agy(
             res = ev.get("result") or {}
             if res.get("conversation_id"):
                 convo["agy_conversation_id"] = res["conversation_id"]
-            if not streamed_any and res.get("response"):
+            if res.get("is_error") or res.get("error"):
+                # Usage-limit and API errors arrive in the result event (even mid-turn), not on stderr.
+                result_error = str(res.get("error") or res.get("response") or res.get("message") or "").strip() or "agy error"
+            elif not streamed_any and res.get("response"):
                 assistant_msg["text"] = res["response"]
                 yield f"data: {json.dumps({'type': 'token', 'text': res['response']})}\n\n"
-            elif not streamed_any and res.get("error"):
-                yield f"data: {json.dumps({'type': 'error', 'text': str(res['error'])})}\n\n"
         elif ev_type == "error":
-            err_msg = ev.get("error") or ev.get("message") or str(ev)
-            yield f"data: {json.dumps({'type': 'error', 'text': str(err_msg)})}\n\n"
+            err_msg = str(ev.get("error") or ev.get("message") or ev).strip()
+            result_error = result_error or err_msg
+            emitted_error = True
+            yield f"data: {json.dumps({'type': 'error', 'text': err_msg})}\n\n"
 
     await proc.wait()
     if _active_proc is proc:
         _active_proc = None
-    if proc.returncode != 0 and not _cancel_requested:
+    if (proc.returncode != 0 or result_error) and not _cancel_requested and not emitted_error:
         err = (await proc.stderr.read()).decode("utf-8", errors="replace").strip() if proc.stderr else ""
-        yield f"data: {json.dumps({'type': 'error', 'text': err or f'agy exited ({proc.returncode})'})}\n\n"
+        yield f"data: {json.dumps({'type': 'error', 'text': result_error or err or f'agy exited ({proc.returncode})'})}\n\n"
 
 
 async def _stream_claude(
@@ -1514,14 +1582,14 @@ async def _stream_claude(
             "--allowedTools", "mcp__kicad-pilot__*", "Read",
             "--disallowedTools", "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch",
         ])
+    work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     sess_id = convo.get("claude_session_id")
     if sess_id:
         cmd.extend(["--resume", sess_id, "--", prompt_text])
     else:
-        cmd.extend(["--append-system-prompt", KICAD_SYSTEM_PREAMBLE, "--", prompt_text])
+        cmd.extend(["--append-system-prompt", _build_system_preamble(work_cwd), "--", prompt_text])
 
     global _active_proc
-    work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=work_cwd,
@@ -1531,6 +1599,7 @@ async def _stream_claude(
     )
     _active_proc = proc
     streamed_any = False
+    result_error = ""
     turn_start_ts = time.time()
     pending_tools: dict[str, tuple[str, dict[str, Any], dict[str, Any] | None]] = {}
     assert proc.stdout is not None
@@ -1596,16 +1665,24 @@ async def _stream_claude(
         elif etype == "result":
             if ev.get("session_id"):
                 convo["claude_session_id"] = ev["session_id"]
-            if not streamed_any and ev.get("result"):
+            if ev.get("is_error"):
+                # Usage-limit and API errors arrive in the result event, not on stderr.
+                err_list = [str(x).strip() for x in (ev.get("errors") or []) if x]
+                result_error = (
+                    str(ev.get("result") or "").strip()
+                    or "; ".join(err_list)
+                    or str(ev.get("subtype") or "claude error")
+                )
+            elif not streamed_any and ev.get("result"):
                 assistant_msg["text"] = ev["result"]
                 yield f"data: {json.dumps({'type': 'token', 'text': ev['result']})}\n\n"
 
     await proc.wait()
     if _active_proc is proc:
         _active_proc = None
-    if proc.returncode != 0 and not _cancel_requested:
+    if (proc.returncode != 0 or result_error) and not _cancel_requested:
         err = (await proc.stderr.read()).decode("utf-8", errors="replace").strip() if proc.stderr else ""
-        yield f"data: {json.dumps({'type': 'error', 'text': err or f'claude exited ({proc.returncode})'})}\n\n"
+        yield f"data: {json.dumps({'type': 'error', 'text': result_error or err or f'claude exited ({proc.returncode})'})}\n\n"
 
 
 async def _stream_codex(
@@ -1616,12 +1693,12 @@ async def _stream_codex(
     if not CODEX_BIN:
         yield f"data: {json.dumps({'type': 'error', 'text': 'Codex CLI not installed on this machine (npm i -g @openai/codex).'})}\n\n"
         return
+    work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     cmd = [CODEX_BIN, "exec"]
     if not ALLOW_UNSAFE_PERMISSIONS:
         cmd.extend(["--sandbox", "read-only"])
-    cmd.extend(["--json", "--", f"{KICAD_SYSTEM_PREAMBLE}\n\nUser: {prompt_text}"])
+    cmd.extend(["--json", "--", f"{_build_system_preamble(work_cwd)}\n\nUser: {prompt_text}"])
     global _active_proc
-    work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=work_cwd,
@@ -1630,6 +1707,7 @@ async def _stream_codex(
         limit=SUBPROCESS_STREAM_LIMIT,
     )
     _active_proc = proc
+    result_error = ""
     assert proc.stdout is not None
     async for raw_line in proc.stdout:
         line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1639,6 +1717,13 @@ async def _stream_codex(
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
+        ev_t = ev.get("type")
+        if ev_t in ("error", "turn.failed"):
+            err_obj = ev.get("error")
+            msg = err_obj.get("message") if isinstance(err_obj, dict) else (ev.get("message") or err_obj)
+            if msg:
+                result_error = str(msg).strip()
+            continue
         item = ev.get("item") or {}
         if item.get("type") == "agent_message" and item.get("text"):
             assistant_msg["text"] += item["text"]
@@ -1646,6 +1731,9 @@ async def _stream_codex(
     await proc.wait()
     if _active_proc is proc:
         _active_proc = None
+    if (proc.returncode != 0 or result_error) and not _cancel_requested:
+        err = (await proc.stderr.read()).decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        yield f"data: {json.dumps({'type': 'error', 'text': result_error or err or f'codex exited ({proc.returncode})'})}\n\n"
 
 
 async def events_stream(request: Request) -> StreamingResponse:

@@ -264,7 +264,7 @@ def audit_power_rails() -> str:
         med_w = round(statistics.median(widths), 3) if widths else None
         has_zone = net in zone_nets
         flags = []
-        if _is_power_net(net) and min_w is not None and min_w < 0.3 and not has_zone:
+        if _is_power_net(net) and min_w is not None and (min_w < 0.25 or (min_w < 0.30 and not has_zone)):
             flags.append(f"Narrow power trace ({min_w} mm < 0.30 mm recommended for power rails)")
             warnings += 1
         if _is_power_net(net) and not caps_by_rail.get(net) and pads_by_net[net] >= 3:

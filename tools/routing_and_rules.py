@@ -232,6 +232,7 @@ def resize_net_tracks_and_vias(
     via_drill_mm: float | None = None,
     box_mm: list[float] | None = None,
     layer: str = "",
+    refill_zones: bool = True,
 ) -> str:
     """Bulk-resize track widths and/or via sizes on a specific net, local box_mm region, or selection in one Cmd+Z commit.
 
@@ -243,6 +244,7 @@ def resize_net_tracks_and_vias(
         via_drill_mm: New via drill diameter in mm.
         box_mm: Optional [x0, y0, x1, y1] mm region to resize only local tracks/vias on that net.
         layer: Optional layer filter for tracks (e.g. 'F.Cu').
+        refill_zones: Refill copper pours after resizing so zones clear widened tracks/vias (default True).
     """
     _, board = connect()
     lyr_filter = resolve_layer(board, layer) if layer.strip() else None
@@ -298,11 +300,21 @@ def resize_net_tracks_and_vias(
     with live_commit(board, f"KiCad Pilot: resize {len(updated)} tracks/vias on {net_name or 'selection'}"):
         board.update_items(updated)
 
+    zones_refilled = False
+    if refill_zones:
+        try:
+            if board.get_zones():
+                board.refill_zones()
+                zones_refilled = True
+        except Exception:
+            pass
+
     return json.dumps(
         {
             "status": "ok",
             "tracks_updated": len(tracks) if track_width_mm is not None else 0,
             "vias_updated": len(vias) if (via_diameter_mm is not None or via_drill_mm is not None) else 0,
+            "zones_refilled": zones_refilled,
             "undoable": True,
         },
         indent=2,

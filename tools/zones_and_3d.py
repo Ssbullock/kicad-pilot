@@ -15,6 +15,7 @@ from kipy.board_types import (
     BoardRectangle,
     BoardSegment,
     Footprint3DModel,
+    Track,
     Via,
     ViaType,
     Zone,
@@ -320,70 +321,306 @@ def delete_zones(name_query: str = "", net_name: str = "", keepouts_only: bool =
 def stitch_gnd_vias(
     net_name: str = "GND",
     grid_pitch_mm: float = 5.0,
-    clearance_mm: float = 1.2,
+    clearance_mm: float = 0.35,
     via_diameter_mm: float = 0.6,
     via_drill_mm: float = 0.3,
     box_uv: list[float] | None = None,
     max_vias: int = 80,
+    refill_zones: bool = True,
 ) -> str:
-    """Drop a clearance-checked grid of stitching vias (e.g. GND stitching) in a single Cmd+Z commit.
+    """Drop a multi-layer collision-checked, keepout-aware grid of stitching vias in a single Cmd+Z commit.
 
-    Automatically avoids existing pads, footprints' inner pads, and existing vias by clearance_mm.
+    Automatically:
+    - Clamps via diameter/drill to the project's declared DRC minimums (including annular width).
+    - Avoids ALL foreign tracks across ALL copper layers (F.Cu, In*.Cu, B.Cu), ALL rotated pads & drills,
+      ALL existing vias, ALL board & footprint keepout rule areas, and board edges.
+    - Subsamples evenly across the full board if more than `max_vias` clear grid points exist.
 
     Args:
         net_name: Net to stitch (default 'GND').
         grid_pitch_mm: Grid spacing between stitching vias in mm (default 5.0 mm).
-        clearance_mm: Minimum distance from existing pads and vias in mm (default 1.2 mm).
-        via_diameter_mm: Via outer diameter in mm (default 0.6 mm).
-        via_drill_mm: Via drill diameter in mm (default 0.3 mm).
+        clearance_mm: Minimum edge-to-edge copper clearance from foreign tracks/pads/vias in mm (default 0.35 mm).
+        via_diameter_mm: Via outer diameter in mm (auto-clamped to board DRC floor, default 0.6 mm).
+        via_drill_mm: Via drill diameter in mm (auto-clamped to board DRC floor, default 0.3 mm).
         box_uv: Optional [u0, v0, u1, v1] sub-region; omit to stitch across the full board.
         max_vias: Safety cap on maximum vias added in one call (default 80).
+        refill_zones: Refill copper pours after placing stitching vias (default True).
     """
+    from tools.autoroute import _pt_seg_dist
+    from tools.codesign import _point_in_poly
+    from tools.design_rules import load_project_rules_dict
+    from tools.ipc_client import normalize_net_name, temp_board_snapshot
+    from tools.routing_and_rules import pt_to_obb_dist
+
     _, board = connect()
     net = resolve_net(board, net_name)
     if net is None:
         return json.dumps({"status": "error", "error": f"Net '{net_name}' not found."})
 
+    # Enforce project DRC floor on via size, drill, annular ring, copper clearance, and edge clearance
+    proj_rules = load_project_rules_dict(board)
+    rules = proj_rules.get("rules") or {}
+    eff_drill = max(float(via_drill_mm), float(rules.get("min_via_drill_mm", 0.3)))
+    min_ann = float(rules.get("min_via_annular_width_mm", 0.13))
+    eff_diam = max(
+        float(via_diameter_mm),
+        float(rules.get("min_via_diameter_mm", 0.6)),
+        round(eff_drill + 2.0 * min_ann + 0.01, 3),
+    )
+    eff_clr = max(float(clearance_mm), float(rules.get("min_clearance_mm", 0.2)) + 0.08)
+    edge_clr = max(0.8, float(rules.get("min_copper_edge_clearance_mm", 0.5)) + eff_diam * 0.5 + 0.15)
+    v_rad = eff_diam * 0.5
+
+    bx0, by0, bx1, by1 = get_board_bounds_mm(board)
     if box_uv and len(box_uv) == 4:
-        x0, y0 = uv_to_mm(board, float(box_uv[0]), float(box_uv[1]))
-        x1, y1 = uv_to_mm(board, float(box_uv[2]), float(box_uv[3]))
+        ux0, uy0 = uv_to_mm(board, float(box_uv[0]), float(box_uv[1]))
+        ux1, uy1 = uv_to_mm(board, float(box_uv[2]), float(box_uv[3]))
+        x0, y0 = max(bx0 + edge_clr, min(ux0, ux1)), max(by0 + edge_clr, min(uy0, uy1))
+        x1, y1 = min(bx1 - edge_clr, max(ux0, ux1)), min(by1 - edge_clr, max(uy0, uy1))
     else:
-        bx0, by0, bx1, by1 = get_board_bounds_mm(board)
-        x0, y0, x1, y1 = bx0 + 2.0, by0 + 2.0, bx1 - 2.0, by1 - 2.0
+        x0, y0, x1, y1 = bx0 + edge_clr, by0 + edge_clr, bx1 - edge_clr, by1 - edge_clr
 
-    obstacles: list[tuple[float, float]] = []
+    target_norm = normalize_net_name(net.name)
+
+    # 1. Collect ALL tracks across ALL copper layers (through-hole via must clear every foreign track)
+    foreign_tracks: list[tuple[float, float, float, float, float]] = []
+    for tr in board.get_tracks():
+        if not isinstance(tr, Track):
+            continue
+        tn = normalize_net_name(tr.net.name) if tr.net and tr.net.name else ""
+        if tn == target_norm:
+            continue
+        w = to_mm(tr.width) if tr.width else 0.2
+        foreign_tracks.append((to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y), w * 0.5))
+
+    # 2. Collect ALL pads (rotated OBBs) across ALL footprints (avoid landing on ANY pad or drill hole)
+    all_pads: list[tuple[float, float, float, float, float, float]] = []
     for fp in board.get_footprints():
-        if fp.definition:
-            for p in fp.definition.pads:
-                obstacles.append((to_mm(p.position.x), to_mm(p.position.y)))
-    for v in board.get_vias():
-        obstacles.append((to_mm(v.position.x), to_mm(v.position.y)))
+        if not fp.definition:
+            continue
+        fp_deg = float(fp.orientation.degrees) if getattr(fp, "orientation", None) else 0.0
+        for p in fp.definition.pads:
+            cx, cy = to_mm(p.position.x), to_mm(p.position.y)
+            pw = ph = 0.8
+            try:
+                if hasattr(p, "size") and p.size:
+                    pw, ph = to_mm(p.size.x), to_mm(p.size.y)
+                elif getattr(p, "padstack", None) and getattr(p.padstack, "copper_layers", None):
+                    sz = p.padstack.copper_layers[0].size
+                    pw, ph = to_mm(sz.x), to_mm(sz.y)
+            except Exception:
+                pass
+            drill_r = 0.0
+            try:
+                if getattr(p, "padstack", None) and getattr(p.padstack, "drill", None):
+                    drill_r = max(to_mm(p.padstack.drill.diameter.x), to_mm(p.padstack.drill.diameter.y)) * 0.5
+            except Exception:
+                pass
+            p_deg = fp_deg
+            try:
+                if getattr(p, "orientation", None):
+                    p_deg = float(p.orientation.degrees)
+            except Exception:
+                pass
+            is_npth = "NPTH" in str(getattr(p, "pad_type", "")).upper()
+            all_pads.append((cx, cy, max(pw, 0.3) * 0.5, max(ph, 0.3) * 0.5, p_deg, max(drill_r, max(pw, ph) * 0.5 if is_npth else 0.0)))
 
-    vias: list[Via] = []
+    # 3. Collect ALL existing vias
+    existing_vias: list[tuple[float, float, float]] = []
+    for v in board.get_vias():
+        vr = (to_mm(v.diameter) if hasattr(v, "diameter") and v.diameter else 0.6) * 0.5
+        existing_vias.append((to_mm(v.position.x), to_mm(v.position.y), vr))
+
+    # 4. Collect ALL keepout / rule-area polygons (board-level AND footprint-embedded) + foreign zone polygons
+    keepout_polys: list[tuple[tuple[float, float, float, float], list[tuple[float, float]]]] = []
+    target_pour_polys: list[tuple[tuple[float, float, float, float], list[tuple[float, float]]]] = []
+    try:
+        with temp_board_snapshot(board) as snap_pcb:
+            pcb_txt = snap_pcb.read_text(encoding="utf-8", errors="replace")
+        # Extract keepout zones (both top-level and footprint-embedded) using balanced S-expr scan
+        xy_re = re.compile(r"\(xy\s+([-\d.]+)\s+([-\d.]+)\)")
+        idx = 0
+        while True:
+            pos = pcb_txt.find("(zone", idx)
+            if pos < 0:
+                break
+            depth = 0
+            end = pos
+            for k in range(pos, len(pcb_txt)):
+                ch = pcb_txt[k]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end = k + 1
+                        break
+            block = pcb_txt[pos:end]
+            idx = end
+            if "(keepout" in block and ("(vias not_allowed)" in block or "(copperpour not_allowed)" in block):
+                p_start = block.find("(polygon")
+                if p_start >= 0:
+                    pts = [(float(mx), float(my)) for mx, my in xy_re.findall(block[p_start:])]
+                    if len(pts) >= 3:
+                        xs_p = [q[0] for q in pts]
+                        ys_p = [q[1] for q in pts]
+                        keepout_polys.append(((min(xs_p), min(ys_p), max(xs_p), max(ys_p)), pts))
+        # Also extract filled polygons of target net keyed by layer so stitching vias land where >=2 layers have target pour
+        target_pour_by_layer: dict[str, list[tuple[tuple[float, float, float, float], list[tuple[float, float]]]]] = {}
+        net_name_re = re.compile(r'\(net_name\s+"([^"]*)"\)')
+        net_str_re = re.compile(r'\(net\s+"([^"]*)"\)')
+        lyr_re = re.compile(r'\(layer\s+"([^"]+)"\)')
+        for zm in re.finditer(r"\(zone\b", pcb_txt):
+            depth = 0
+            zend = zm.start()
+            for k in range(zm.start(), len(pcb_txt)):
+                ch = pcb_txt[k]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        zend = k + 1
+                        break
+            zblk = pcb_txt[zm.start():zend]
+            head = zblk[:450]
+            if "(keepout" in head:
+                continue
+            nm = net_name_re.search(head) or net_str_re.search(head)
+            znet = nm.group(1).strip() if nm else ""
+            if not znet or normalize_net_name(znet) != target_norm:
+                continue
+            for fpm in re.finditer(r"\(filled_polygon\b", zblk):
+                d2 = 0
+                fend = fpm.start()
+                for k in range(fpm.start(), len(zblk)):
+                    ch = zblk[k]
+                    if ch == "(":
+                        d2 += 1
+                    elif ch == ")":
+                        d2 -= 1
+                        if d2 == 0:
+                            fend = k + 1
+                            break
+                fpblk = zblk[fpm.start():fend]
+                lm = lyr_re.search(fpblk[:160])
+                if not lm:
+                    continue
+                pts = [(float(mx), float(my)) for mx, my in xy_re.findall(fpblk)]
+                if len(pts) < 3:
+                    continue
+                xs_f = [q[0] for q in pts]
+                ys_f = [q[1] for q in pts]
+                target_pour_by_layer.setdefault(lm.group(1), []).append(
+                    ((min(xs_f), min(ys_f), max(xs_f), max(ys_f)), pts)
+                )
+    except Exception:
+        target_pour_by_layer = {}
+
+    def _is_clear(x: float, y: float) -> bool:
+        # Keepout polygons (inflated by v_rad + 0.25mm)
+        for (kx0, ky0, kx1, ky1), kpts in keepout_polys:
+            if (kx0 - v_rad - 0.3) <= x <= (kx1 + v_rad + 0.3) and (ky0 - v_rad - 0.3) <= y <= (ky1 + v_rad + 0.3):
+                if _point_in_poly(x, y, kpts):
+                    return False
+                # Also reject points just outside keepout edges within via radius + clearance
+                for a, b in zip(kpts, kpts[1:] + kpts[:1]):
+                    if _pt_seg_dist(x, y, a[0], a[1], b[0], b[1]) < v_rad + 0.25:
+                        return False
+        # Existing vias
+        for vx, vy, vr in existing_vias:
+            if math.hypot(x - vx, y - vy) < max(v_rad + vr + eff_clr, min(grid_pitch_mm * 0.45, 1.2)):
+                return False
+        # Foreign tracks on ALL layers
+        for sx, sy, ex, ey, hw in foreign_tracks:
+            if min(sx, ex) - v_rad - hw - eff_clr > x or max(sx, ex) + v_rad + hw + eff_clr < x:
+                continue
+            if min(sy, ey) - v_rad - hw - eff_clr > y or max(sy, ey) + v_rad + hw + eff_clr < y:
+                continue
+            if _pt_seg_dist(x, y, sx, sy, ex, ey) < v_rad + hw + eff_clr:
+                return False
+        # All pads & drills (give large mounting holes / NPTH drills >= 1.0mm radius a generous 2.0mm clearance)
+        for cx, cy, hx, hy, deg, dr in all_pads:
+            pad_margin = max(eff_clr, 0.35)
+            drill_clr = 2.0 if dr >= 1.0 else 0.4
+            reach = max(hx + hy + pad_margin, dr + drill_clr) + v_rad + 0.5
+            if abs(x - cx) > reach or abs(y - cy) > reach:
+                continue
+            if pt_to_obb_dist(x, y, cx, cy, hx, hy, deg) < v_rad + pad_margin:
+                return False
+            if dr > 0.0 and math.hypot(x - cx, y - cy) < dr + v_rad + drill_clr:
+                return False
+        # If target net has filled copper pours on >= 2 layers, require via to connect >= 2 target-pour layers
+        # (prevents dangling/unconnected vias in isolated domains like GND_ISO_PH or single-layer pockets)
+        if target_pour_by_layer:
+            need_layers = 2 if len(target_pour_by_layer) >= 2 else 1
+            hit_layers = 0
+            for lyr_polys in target_pour_by_layer.values():
+                for (px0, py0, px1, py1), ppts in lyr_polys:
+                    if px0 <= x <= px1 and py0 <= y <= py1 and _point_in_poly(x, y, ppts):
+                        hit_layers += 1
+                        break
+                if hit_layers >= need_layers:
+                    break
+            if hit_layers < need_layers:
+                return False
+        return True
+
+    # Scan full grid first, then subsample evenly if len(valid_pts) > max_vias (no top-heavy bias!)
+    valid_pts: list[tuple[float, float]] = []
     y = y0
-    while y <= y1 and len(vias) < max_vias:
+    while y <= y1 + 1e-6:
         x = x0
-        while x <= x1 and len(vias) < max_vias:
-            if all(math.hypot(x - ox, y - oy) >= clearance_mm for ox, oy in obstacles):
-                v = Via()
-                v.type = ViaType.VT_THROUGH
-                v.net = net
-                v.position = Vector2.from_xy_mm(x, y)
-                v.diameter = from_mm(float(via_diameter_mm))
-                v.drill_diameter = from_mm(float(via_drill_mm))
-                vias.append(v)
-                obstacles.append((x, y))
+        while x <= x1 + 1e-6:
+            if _is_clear(x, y):
+                valid_pts.append((round(x, 3), round(y, 3)))
             x += grid_pitch_mm
         y += grid_pitch_mm
 
-    if not vias:
-        return json.dumps({"status": "no_op", "note": "No clear grid points met clearance_mm."})
+    if not valid_pts:
+        return json.dumps({"status": "no_op", "note": "No collision-free grid points met clearance_mm."})
+
+    if len(valid_pts) > max_vias:
+        step = len(valid_pts) / float(max_vias)
+        chosen_pts = [valid_pts[int(i * step)] for i in range(max_vias)]
+    else:
+        chosen_pts = valid_pts
+
+    vias: list[Via] = []
+    for px, py in chosen_pts:
+        v = Via()
+        v.type = ViaType.VT_THROUGH
+        v.net = net
+        v.position = Vector2.from_xy_mm(px, py)
+        v.diameter = from_mm(eff_diam)
+        v.drill_diameter = from_mm(eff_drill)
+        vias.append(v)
 
     with live_commit(board, f"KiCad Pilot: stitch {len(vias)} {net.name} vias"):
         board.create_items(vias)
 
+    zones_refilled = False
+    if refill_zones:
+        try:
+            if board.get_zones():
+                board.refill_zones()
+                zones_refilled = True
+        except Exception:
+            pass
+
     return json.dumps(
-        {"status": "ok", "net": net.name, "vias_added": len(vias), "grid_pitch_mm": grid_pitch_mm, "undoable": True},
+        {
+            "status": "ok",
+            "net": net.name,
+            "vias_added": len(vias),
+            "candidates_found": len(valid_pts),
+            "via_diameter_mm": round(eff_diam, 3),
+            "via_drill_mm": round(eff_drill, 3),
+            "clearance_mm": round(eff_clr, 3),
+            "grid_pitch_mm": grid_pitch_mm,
+            "zones_refilled": zones_refilled,
+            "undoable": True,
+        },
         indent=2,
     )
 

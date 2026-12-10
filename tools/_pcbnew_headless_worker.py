@@ -283,6 +283,36 @@ def main() -> None:
                         if ni is not None:
                             v.SetNet(ni)
                         created_ids.append(str(v.m_Uuid.AsString()))
+                    elif kind == "zone":
+                        z = pcbnew.ZONE(board)
+                        z.SetZoneName(str(it.get("name") or ""))
+                        lset = pcbnew.LSET()
+                        for ln in (it.get("layers") or ["F.Cu"]):
+                            lset.AddLayer(_layer_id(board, ln))
+                        z.SetLayerSet(lset)
+                        pts = it.get("pts") or []
+                        if len(pts) >= 3:
+                            ol = z.Outline()
+                            ol.NewOutline()
+                            for px, py in pts:
+                                ol.Append(int(px), int(py))
+                        if it.get("is_rule_area"):
+                            z.SetIsRuleArea(True)
+                            z.SetDoNotAllowZoneFills(bool(it.get("keepout_copper", True)))
+                            z.SetDoNotAllowVias(bool(it.get("keepout_vias", True)))
+                            z.SetDoNotAllowTracks(bool(it.get("keepout_tracks", True)))
+                            z.SetDoNotAllowFootprints(bool(it.get("keepout_footprints", False)))
+                        else:
+                            ni = _find_net(board, it.get("net") or "")
+                            if ni is not None:
+                                z.SetNet(ni)
+                            z.SetAssignedPriority(int(it.get("priority", 0)))
+                            clr = int(it.get("clearance", 0))
+                            if clr > 0:
+                                z.SetLocalClearance(clr)
+                            z.SetPadConnection(pcbnew.ZONE_CONNECTION_THERMAL)
+                        board.Add(z)
+                        created_ids.append(str(z.m_Uuid.AsString()))
                 pcbnew.SaveBoard(pcb_path, board)
                 resp = {"ok": True, "created_ids": created_ids}
             elif op == "remove_items":

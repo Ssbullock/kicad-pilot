@@ -27,6 +27,7 @@ from kipy.board_types import (
     Track,
     Via,
     Zone,
+    ZoneType,
 )
 from kipy.geometry import Angle, Box2, Vector2
 from kipy.proto.board import board_types_pb2
@@ -377,6 +378,34 @@ class HeadlessBoard:
                     "drill": int(it.drill_diameter),
                     "net": it.net.name if it.net else "",
                 })
+            elif isinstance(it, Zone):
+                pts: list[list[int]] = []
+                try:
+                    ol = it.outline
+                    if ol and hasattr(ol, "outline") and ol.outline:
+                        for node in ol.outline.nodes:
+                            pts.append([int(node.point.x), int(node.point.y)])
+                except Exception:
+                    pass
+                lyrs = [self.get_layer_name(int(l)) for l in (it.layers or [])]
+                is_rule = getattr(it, "type", None) == ZoneType.ZT_RULE_AREA
+                zrec: dict[str, Any] = {
+                    "kind": "zone",
+                    "name": str(getattr(it, "name", "") or ""),
+                    "is_rule_area": is_rule,
+                    "net": it.net.name if (not is_rule and it.net) else "",
+                    "layers": lyrs or ["F.Cu"],
+                    "pts": pts,
+                    "priority": int(getattr(it, "priority", 0) or 0),
+                    "clearance": int(getattr(it, "clearance", 0) or 0),
+                }
+                if is_rule:
+                    ras = getattr(it, "rule_area_settings", None)
+                    zrec["keepout_copper"] = bool(getattr(ras, "keepout_copper", True))
+                    zrec["keepout_vias"] = bool(getattr(ras, "keepout_vias", True))
+                    zrec["keepout_tracks"] = bool(getattr(ras, "keepout_tracks", True))
+                    zrec["keepout_footprints"] = bool(getattr(ras, "keepout_footprints", False))
+                payload.append(zrec)
         if payload:
             self._call({"op": "create_items", "items": payload})
             self._invalidate()

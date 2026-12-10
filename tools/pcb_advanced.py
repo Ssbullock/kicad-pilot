@@ -335,19 +335,36 @@ def tune_trace_length(
     target_length_mm: float | None = None,
     amplitude_mm: float = 0.8,
     pitch_mm: float = 0.8,
+    clearance_mm: float | None = None,
+    refill_zones: bool = True,
 ) -> str:
-    """Insert a deterministic serpentine meander on the longest clear straight segment of a net in one Cmd+Z commit.
+    """Insert an obstacle- and diff-pair-aware serpentine meander on a clear straight segment of a net in one Cmd+Z commit.
+
+    Automatically tests both single-sided normal directions (+normal and -normal, preferred for differential pairs so
+    the meander bulges away from the paired trace) as well as alternating lobes, checking exact clearance against all
+    foreign tracks, vias, rotated pads, and board edges before committing.
 
     Args:
         net_name: Exact net name to lengthen (e.g. 'USB_D+', 'SPI_MOSI').
         add_length_mm: Exact extra copper length to add in mm (overrides target_length_mm).
         target_length_mm: Desired total net copper length in mm (computes needed delta automatically).
         amplitude_mm: Peak height of each meander lobe perpendicular to the trace (default 0.8 mm).
-        pitch_mm: Step pitch along the trace per half-cycle (default 0.8 mm).
+        pitch_mm: Step pitch along the trace per lobe (default 0.8 mm).
+        clearance_mm: Optional minimum clearance to foreign copper in mm (defaults to project DRC floor).
+        refill_zones: Refill copper zones after committing if the board has zones (default True).
     """
+    from tools.autoroute import _pt_seg_dist, _seg_seg_clearance_ok
+    from tools.design_rules import load_project_rules_dict, resolve_net_rule
+    from tools.ipc_client import normalize_net_name, resolve_net_name
+    from tools.placement import _get_board_edge_bbox
+    from tools.routing_and_rules import seg_to_obb_dist
+
     _, board = connect()
-    tl = net_name.strip().lower()
-    ntracks = [t for t in board.get_tracks() if isinstance(t, Track) and t.net and t.net.name.lower() == tl]
+    all_tracks = [t for t in board.get_tracks() if isinstance(t, Track)]
+    all_net_names = [t.net.name for t in all_tracks if t.net and t.net.name]
+    canon_net = resolve_net_name(all_net_names, net_name) if all_net_names else net_name
+    tl = normalize_net_name(canon_net)
+    ntracks = [t for t in all_tracks if t.net and normalize_net_name(t.net.name) == tl]
     if not ntracks:
         return json.dumps({"status": "error", "error": f"No tracks found on net '{net_name}'."})
 
@@ -355,40 +372,292 @@ def tune_trace_length(
     delta = float(add_length_mm) if add_length_mm is not None else (
         (float(target_length_mm) - cur_len) if target_length_mm is not None else 0.0
     )
-    if delta <= 0.1:
+    if delta <= 0.05:
         return json.dumps(
             {"status": "no_op", "current_length_mm": round(cur_len, 3), "note": "Net already meets or exceeds target length."}
         )
 
-    # Pick longest straight segment to host the meander
-    best_seg = max(ntracks, key=lambda t: math.hypot(to_mm(t.end.x) - to_mm(t.start.x), to_mm(t.end.y) - to_mm(t.start.y)))
-    sx, sy = to_mm(best_seg.start.x), to_mm(best_seg.start.y)
-    ex, ey = to_mm(best_seg.end.x), to_mm(best_seg.end.y)
-    seg_len = math.hypot(ex - sx, ey - sy)
-    if seg_len < pitch_mm * 3.0:
-        return json.dumps({"status": "error", "error": f"Longest segment ({seg_len:.2f} mm) is too short for pitch {pitch_mm} mm."})
+    proj_rules = load_project_rules_dict(board)
+    net_rule = resolve_net_rule(proj_rules, canon_net)
+    eff_clr = max(float(clearance_mm or 0.0), float(net_rule.get("clearance_mm", 0.2)))
+    safe_clr = eff_clr + 0.02  # small guardband against 45° / KiCad rounding
 
-    ux, uy = (ex - sx) / seg_len, (ey - sy) / seg_len
-    nx, ny = -uy, ux  # perpendicular normal
+    # Collect board edge bbox and foreign copper once
+    edge_bb = _get_board_edge_bbox(board)
+    all_vias = list(board.get_vias())
+    foreign_vias: list[tuple[float, float, float, str]] = []
+    for v in all_vias:
+        vn = v.net.name if v.net and v.net.name else ""
+        if normalize_net_name(vn) == tl:
+            continue
+        vd = to_mm(v.diameter) if hasattr(v, "diameter") and v.diameter else 0.6
+        foreign_vias.append((to_mm(v.position.x), to_mm(v.position.y), vd * 0.5, vn or "via"))
 
-    # Each rectangular meander lobe adds 2 * amplitude_mm of extra path length
-    max_lobes = max(1, int((seg_len - 1.0) / pitch_mm))
-    lobes_needed = max(1, min(max_lobes, math.ceil(delta / max(2.0 * amplitude_mm, 0.2))))
-    eff_amp = min(amplitude_mm, delta / (2.0 * lobes_needed))
-    span = lobes_needed * pitch_mm
-    start_s = (seg_len - span) / 2.0
+    # Pre-index foreign pads as OBBs: (cx, cy, hx, hy, deg, layer_set_or_none_for_pth, label)
+    foreign_pads: list[tuple[float, float, float, float, float, set[int] | None, str]] = []
+    for fp in board.get_footprints():
+        if not fp.definition:
+            continue
+        fref = fp.reference_field.text.value if fp.reference_field else ""
+        fp_deg = float(fp.orientation.degrees) if getattr(fp, "orientation", None) else 0.0
+        for p in fp.definition.pads:
+            pn = p.net.name if p.net and p.net.name else ""
+            if pn and normalize_net_name(pn) == tl:
+                continue
+            cx, cy = to_mm(p.position.x), to_mm(p.position.y)
+            sz = p.padstack.copper_layer(BoardLayer.BL_F_Cu).size if hasattr(p, "padstack") else None
+            # Robustly extract pad size + layers
+            pw = ph = 0.6
+            try:
+                if hasattr(p, "size") and p.size:
+                    pw, ph = to_mm(p.size.x), to_mm(p.size.y)
+                elif sz:
+                    pw, ph = to_mm(sz.x), to_mm(sz.y)
+            except Exception:
+                pass
+            if pw <= 0.01 or ph <= 0.01:
+                continue
+            is_pth = "PTH" in str(getattr(p, "pad_type", "")) or "NPTH" in str(getattr(p, "pad_type", ""))
+            lyr_set: set[int] | None = None
+            if not is_pth:
+                try:
+                    lyr_set = {int(l) for l in (p.padstack.layers or [])} if hasattr(p, "padstack") else None
+                except Exception:
+                    lyr_set = None
+            p_deg = fp_deg
+            try:
+                if getattr(p, "orientation", None):
+                    p_deg = float(p.orientation.degrees)
+            except Exception:
+                pass
+            foreign_pads.append((cx, cy, pw * 0.5, ph * 0.5, p_deg, lyr_set, f"{fref}.{p.number}[{pn}]"))
 
-    pts: list[tuple[float, float]] = [(sx, sy)]
-    cur_s = start_s
-    pts.append((sx + ux * cur_s, sy + uy * cur_s))
-    for i in range(lobes_needed):
-        side = 1.0 if (i % 2 == 0) else -1.0
-        p1 = (sx + ux * cur_s + nx * (side * eff_amp), sy + uy * cur_s + ny * (side * eff_amp))
-        cur_s += pitch_mm
-        p2 = (sx + ux * cur_s + nx * (side * eff_amp), sy + uy * cur_s + ny * (side * eff_amp))
-        p3 = (sx + ux * cur_s, sy + uy * cur_s)
-        pts.extend([p1, p2, p3])
-    pts.append((ex, ey))
+    def _build_meander_pts(
+        sx: float, sy: float, ux: float, uy: float, nx: float, ny: float,
+        seg_len: float, ex: float, ey: float,
+        lobes: int, eff_amp: float, step_pitch: float, gap_between: float,
+        start_s: float, mode: str,
+    ) -> list[tuple[float, float]]:
+        pts: list[tuple[float, float]] = [(sx, sy)]
+        cur_s = start_s
+        pts.append((sx + ux * cur_s, sy + uy * cur_s))
+        for i in range(lobes):
+            if mode == "+normal":
+                side = 1.0
+            elif mode == "-normal":
+                side = -1.0
+            else:
+                side = 1.0 if (i % 2 == 0) else -1.0
+            p1 = (sx + ux * cur_s + nx * (side * eff_amp), sy + uy * cur_s + ny * (side * eff_amp))
+            cur_s += step_pitch
+            p2 = (sx + ux * cur_s + nx * (side * eff_amp), sy + uy * cur_s + ny * (side * eff_amp))
+            p3 = (sx + ux * cur_s, sy + uy * cur_s)
+            pts.extend([p1, p2, p3])
+            if i + 1 < lobes and gap_between > 0.02:
+                cur_s += gap_between
+                pts.append((sx + ux * cur_s, sy + uy * cur_s))
+        pts.append((ex, ey))
+        return pts
+
+    def _eval_meander_clearance(
+        pts: list[tuple[float, float]],
+        layer_id: int,
+        width_mm: float,
+        host_seg: Track,
+        foreign_layer_tracks: list[tuple[float, float, float, float, float, str]],
+    ) -> tuple[bool, float, str]:
+        """Return (is_clear, min_clearance_mm, closest_blocker)."""
+        half_w = width_mm * 0.5
+        min_clr = 999.0
+        blocker = ""
+        segs = [(a, b) for a, b in zip(pts[:-1], pts[1:]) if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.02]
+        if not segs:
+            return False, 0.0, "degenerate"
+
+        # 1. Board edge check (keep at least 0.35 mm inside Edge.Cuts)
+        if edge_bb:
+            bx0, by0, bx1, by1 = edge_bb
+            margin = half_w + 0.35
+            for a, b in segs:
+                for px, py in (a, b):
+                    if px < bx0 + margin or px > bx1 - margin or py < by0 + margin or py > by1 - margin:
+                        return False, 0.0, "Edge.Cuts"
+
+        # 2. Self-clearance between non-adjacent meander segments
+        for i in range(len(segs)):
+            a0, a1 = segs[i]
+            for j in range(i + 2, len(segs)):
+                b0, b1 = segs[j]
+                if not _seg_seg_clearance_ok(a0, a1, b0, b1, width_mm + safe_clr):
+                    return False, 0.0, "self_meander"
+
+        # 3. Foreign tracks on same layer
+        for a, b in segs:
+            minx = min(a[0], b[0]) - half_w - safe_clr - 2.0
+            maxx = max(a[0], b[0]) + half_w + safe_clr + 2.0
+            miny = min(a[1], b[1]) - half_w - safe_clr - 2.0
+            maxy = max(a[1], b[1]) + half_w + safe_clr + 2.0
+            for fx0, fy0, fx1, fy1, fw, fn in foreign_layer_tracks:
+                if max(fx0, fx1) < minx or min(fx0, fx1) > maxx or max(fy0, fy1) < miny or min(fy0, fy1) > maxy:
+                    continue
+                req_cc = half_w + fw * 0.5 + safe_clr
+                if not _seg_seg_clearance_ok(a, b, (fx0, fy0), (fx1, fy1), req_cc):
+                    return False, 0.0, f"track:{fn}"
+                # Track approximate clearance margin for tie-breaking
+                d_cc = min(
+                    _pt_seg_dist(a[0], a[1], fx0, fy0, fx1, fy1),
+                    _pt_seg_dist(b[0], b[1], fx0, fy0, fx1, fy1),
+                    _pt_seg_dist(fx0, fy0, a[0], a[1], b[0], b[1]),
+                    _pt_seg_dist(fx1, fy1, a[0], a[1], b[0], b[1]),
+                )
+                edge_gap = d_cc - half_w - fw * 0.5
+                if edge_gap < min_clr:
+                    min_clr = edge_gap
+                    blocker = f"track:{fn}"
+
+        # 4. Foreign vias (through-hole)
+        for a, b in segs:
+            for vx, vy, vr, vn in foreign_vias:
+                d_edge = _pt_seg_dist(vx, vy, a[0], a[1], b[0], b[1]) - half_w - vr
+                if d_edge < safe_clr:
+                    return False, d_edge, f"via:{vn}"
+                if d_edge < min_clr:
+                    min_clr = d_edge
+                    blocker = f"via:{vn}"
+
+        # 5. Foreign pads on same layer or PTH/NPTH
+        for a, b in segs:
+            for cx, cy, hx, hy, deg, lyr_set, plbl in foreign_pads:
+                if lyr_set is not None and layer_id not in lyr_set:
+                    continue
+                if abs(cx - 0.5 * (a[0] + b[0])) > abs(a[0] - b[0]) * 0.5 + hx + hy + half_w + safe_clr + 1.0:
+                    continue
+                if abs(cy - 0.5 * (a[1] + b[1])) > abs(a[1] - b[1]) * 0.5 + hx + hy + half_w + safe_clr + 1.0:
+                    continue
+                d_edge = seg_to_obb_dist(a[0], a[1], b[0], b[1], cx, cy, hx, hy, deg) - half_w
+                if d_edge < safe_clr:
+                    return False, d_edge, f"pad:{plbl}"
+                if d_edge < min_clr:
+                    min_clr = d_edge
+                    blocker = f"pad:{plbl}"
+
+        return True, min_clr, blocker
+
+    # Sort candidate host segments longest-first
+    cand_segs = sorted(
+        ntracks,
+        key=lambda t: math.hypot(to_mm(t.end.x) - to_mm(t.start.x), to_mm(t.end.y) - to_mm(t.start.y)),
+        reverse=True,
+    )
+
+    best_choice: dict[str, Any] | None = None
+    last_blocker = "segment_too_short"
+    layer_tracks_cache: dict[int, list[tuple[float, float, float, float, float, str]]] = {}
+
+    for seg in cand_segs[:8]:
+        sx, sy = to_mm(seg.start.x), to_mm(seg.start.y)
+        ex, ey = to_mm(seg.end.x), to_mm(seg.end.y)
+        seg_len = math.hypot(ex - sx, ey - sy)
+        seg_w = to_mm(seg.width) if seg.width else 0.2
+        min_step = max(float(pitch_mm), seg_w + safe_clr + 0.05)
+        if seg_len < min_step + 0.5:
+            continue
+
+        lid = int(seg.layer)
+        if lid not in layer_tracks_cache:
+            layer_tracks_cache[lid] = [
+                (
+                    to_mm(t.start.x), to_mm(t.start.y),
+                    to_mm(t.end.x), to_mm(t.end.y),
+                    to_mm(t.width) if t.width else 0.2,
+                    t.net.name if t.net and t.net.name else "",
+                )
+                for t in all_tracks
+                if int(t.layer) == lid and (not t.net or normalize_net_name(t.net.name) != tl)
+            ]
+        foreign_layer_tracks = layer_tracks_cache[lid]
+
+        ux, uy = (ex - sx) / seg_len, (ey - sy) / seg_len
+        nx, ny = -uy, ux
+
+        # Try amplitudes from requested down to smaller heights if tight; prefer single-sided (+normal / -normal)
+        amp_candidates = []
+        for frac in (1.0, 0.75, 0.55, 0.4):
+            a_val = round(max(0.25, float(amplitude_mm) * frac), 3)
+            if a_val not in amp_candidates:
+                amp_candidates.append(a_val)
+
+        for mode in ("+normal", "-normal", "alternating"):
+            # Single-sided meanders need a small gap between adjacent lobes so they don't self-short
+            gap_between = (seg_w + safe_clr + 0.05) if mode != "alternating" else 0.0
+            for amp_cap in amp_candidates:
+                step_pitch = max(min_step, float(pitch_mm))
+                stride = step_pitch + gap_between
+                max_lobes = int((seg_len - 0.6 + gap_between) / max(stride, 0.2))
+                if max_lobes < 1:
+                    continue
+                lobes_needed = max(1, math.ceil(delta / max(2.0 * amp_cap, 0.1)))
+                if lobes_needed > max_lobes:
+                    # Only accept partial if we have no full match, skip for now
+                    continue
+                eff_amp = delta / (2.0 * lobes_needed)
+                span = lobes_needed * step_pitch + max(0, lobes_needed - 1) * gap_between
+                avail = seg_len - span
+                if avail < 0.4:
+                    continue
+                # Try centered, then shifted earlier/later along the segment
+                offsets = [avail * 0.5]
+                if avail > 1.2:
+                    offsets.extend([0.3, avail - 0.3, avail * 0.25, avail * 0.75])
+
+                for start_s in offsets:
+                    pts = _build_meander_pts(
+                        sx, sy, ux, uy, nx, ny, seg_len, ex, ey,
+                        lobes_needed, eff_amp, step_pitch, gap_between, start_s, mode,
+                    )
+                    ok, min_clr, blk = _eval_meander_clearance(pts, lid, seg_w, seg, foreign_layer_tracks)
+                    if not ok:
+                        last_blocker = blk
+                        continue
+                    # Score: prefer single-sided over alternating, higher clearance margin, fewer lobes
+                    mode_bonus = 2.0 if mode != "alternating" else 0.0
+                    score = mode_bonus + min(min_clr, 3.0) - 0.05 * lobes_needed
+                    if best_choice is None or score > best_choice["score"]:
+                        best_choice = {
+                            "score": score,
+                            "seg": seg,
+                            "pts": pts,
+                            "lobes": lobes_needed,
+                            "eff_amp": eff_amp,
+                            "mode": mode,
+                            "min_clr": min_clr,
+                        }
+                # If we found a clean single-sided placement on this segment at full amplitude, no need to shrink amp
+                if best_choice and best_choice["seg"] is seg and best_choice["mode"] != "alternating" and best_choice["min_clr"] >= 0.4:
+                    break
+        if best_choice and best_choice["mode"] != "alternating" and best_choice["min_clr"] >= 0.4:
+            break
+
+    if best_choice is None:
+        return json.dumps(
+            {
+                "status": "error",
+                "net": canon_net,
+                "error": (
+                    f"Could not place a collision-free +{delta:.3f} mm meander on '{canon_net}' "
+                    f"(closest blocker: {last_blocker}). Live board was NOT modified; try smaller amplitude_mm/pitch_mm "
+                    f"or route a manual meander via route_segments_batch."
+                ),
+                "current_length_mm": round(cur_len, 3),
+                "requested_delta_mm": round(delta, 3),
+            },
+            indent=2,
+        )
+
+    best_seg = best_choice["seg"]
+    pts = best_choice["pts"]
+    lobes_needed = best_choice["lobes"]
+    eff_amp = best_choice["eff_amp"]
 
     new_tracks = []
     for a, b in zip(pts[:-1], pts[1:]):
@@ -403,19 +672,31 @@ def tune_trace_length(
         new_tracks.append(tr)
 
     added_actual = round(2.0 * lobes_needed * eff_amp, 3)
-    with live_commit(board, f"KiCad Pilot: tune {net_name} (+{added_actual} mm)"):
+    with live_commit(board, f"KiCad Pilot: tune {canon_net} (+{added_actual} mm)"):
         board.remove_items([best_seg])
         board.create_items(new_tracks)
+
+    zones_refilled = False
+    if refill_zones:
+        try:
+            if board.get_zones():
+                board.refill_zones()
+                zones_refilled = True
+        except Exception:
+            pass
 
     return json.dumps(
         {
             "status": "ok",
-            "net": net_name,
+            "net": canon_net,
             "previous_length_mm": round(cur_len, 3),
             "added_length_mm": added_actual,
             "new_length_mm": round(cur_len + added_actual, 3),
             "lobes": lobes_needed,
             "amplitude_mm": round(eff_amp, 3),
+            "side_chosen": best_choice["mode"],
+            "min_foreign_clearance_mm": round(best_choice["min_clr"], 3),
+            "zones_refilled": zones_refilled,
             "undoable": True,
         },
         indent=2,

@@ -394,6 +394,17 @@ def get_unrouted_nets() -> str:
     with temp_board_snapshot(board) as pcb_path:
         rep = run_drc_cached(pcb_path)
 
+    # Pre-index pads by net so Teardrop endpoints reported by KiCad DRC resolve to actual pad coords
+    pads_by_net: dict[str, list[tuple[str, str, float, float]]] = {}
+    for fp in board.get_footprints():
+        if not fp.definition:
+            continue
+        fref = fp.reference_field.text.value if fp.reference_field else ""
+        for p in fp.definition.pads:
+            pn = p.net.name if p.net and p.net.name else ""
+            if pn:
+                pads_by_net.setdefault(pn, []).append((fref, str(p.number), to_mm(p.position.x), to_mm(p.position.y)))
+
     unconnected = rep.get("unconnected_items") or []
     by_net: dict[str, list[dict[str, Any]]] = {}
     for item in unconnected:
@@ -403,11 +414,26 @@ def get_unrouted_nets() -> str:
         for sub in item.get("items") or []:
             sd = sub.get("description", "")
             pos = sub.get("pos") or {}
-            pts.append({"item": sd, "x_mm": round(float(pos.get("x", 0.0)), 3), "y_mm": round(float(pos.get("y", 0.0)), 3)})
+            px = round(float(pos.get("x", 0.0)), 3)
+            py = round(float(pos.get("y", 0.0)), 3)
+            ep_entry: dict[str, Any] = {"item": sd, "x_mm": px, "y_mm": py}
             if "[" in sd and "]" in sd:
                 net_label = sd.split("[")[-1].split("]")[0].strip()
             elif " on " in sd:
                 net_label = sd.split(" on ")[-1].strip().strip("'\"")
+            # If KiCad reported a Teardrop zone polygon instead of the host pad, attach exact nearest pad coords
+            if sd.startswith("Teardrop ") and net_label in pads_by_net:
+                best_pad = min(
+                    pads_by_net[net_label],
+                    key=lambda p: math.hypot(p[2] - px, p[3] - py),
+                )
+                if math.hypot(best_pad[2] - px, best_pad[3] - py) <= 4.0:
+                    ep_entry["pad_ref"] = best_pad[0]
+                    ep_entry["pad_number"] = best_pad[1]
+                    ep_entry["x_mm"] = round(best_pad[2], 3)
+                    ep_entry["y_mm"] = round(best_pad[3], 3)
+                    ep_entry["teardrop_pos_mm"] = [px, py]
+            pts.append(ep_entry)
         by_net.setdefault(net_label, []).append({"description": desc, "endpoints": pts})
 
     # When GND has disconnected copper pour islands (KiCad reports zone origin x0,y0 for both endpoints),
@@ -1598,12 +1624,10 @@ def autoroute_diff_pairs(
     eff_gap = max(eff_clearance, *(float(r["diff_pair_gap_mm"]) for r in net_rules))
     eff_via_size, eff_via_drill, _ = _resolve_routing_via_floor(proj_rules, via_size_mm, via_drill_mm)
 
-    # Refill stale zones before snapshotting and auto-select inner signal layers on >=4L boards
+    # Check whether board has copper zones (refill only AFTER copper is actually added)
     has_zones = False
     try:
         has_zones = bool(board.get_zones())
-        if has_zones:
-            board.refill_zones()
     except Exception:
         pass
     eff_layers = list(layers) if layers else _auto_signal_layers(board)
@@ -1630,7 +1654,6 @@ def autoroute_diff_pairs(
     with temp_board_snapshot(board) as in_pcb:
         out_pcb = in_pcb.parent / f"diff_{in_pcb.name}"
         before_segs, before_vias = _parse_pcb_segments_and_vias(in_pcb)
-        in_shorts, in_crossings, _ = _count_short_cross_drc(in_pcb)
 
         cmd = [
             sys.executable,
@@ -1678,12 +1701,16 @@ def autoroute_diff_pairs(
             retry_env["KICAD_IMPROVEMENT_GATE"] = "0"
             proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=retry_env, capture_output=True, text=True, timeout=120)
         # If fine-pitch/rotated pads choked on the +0.015 mm smoothing guardband, retry once at exact eff_clearance
-        if out_pcb.exists() and route_clearance > eff_clearance and '"failed": 0' not in (proc.stdout or ""):
-            if '"failed_single": [' in (proc.stdout or "") and '"failed_single": []' not in (proc.stdout or ""):
-                exact_cmd = list(cmd)
-                c_idx = exact_cmd.index("--clearance") + 1
-                exact_cmd[c_idx] = str(round(eff_clearance, 4))
-                proc = subprocess.run(exact_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+        stdout_s = proc.stdout or ""
+        has_any_failure = any(
+            (f'"{k}": [' in stdout_s and f'"{k}": []' not in stdout_s)
+            for k in ("failed_single", "failed_diff_pairs", "member_incomplete_pairs")
+        )
+        if out_pcb.exists() and route_clearance > eff_clearance and has_any_failure:
+            exact_cmd = list(cmd)
+            c_idx = exact_cmd.index("--clearance") + 1
+            exact_cmd[c_idx] = str(round(eff_clearance, 4))
+            proc = subprocess.run(exact_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
         if not out_pcb.exists():
             return json.dumps(
                 {
@@ -1695,37 +1722,45 @@ def autoroute_diff_pairs(
                 indent=2,
             )
 
-        out_shorts, out_crossings, bad_samples = _count_short_cross_drc(out_pcb)
-        if out_shorts > in_shorts or out_crossings > in_crossings:
-            return json.dumps(
-                {
-                    "status": "error",
-                    "error": (
-                        f"Refused to inject diff-pair copper: router output introduced net-new copper shorts/crossings "
-                        f"(shorting_items {in_shorts}->{out_shorts}, tracks_crossing {in_crossings}->{out_crossings}). "
-                        f"Live board was NOT modified."
-                    ),
-                    "net_patterns": net_patterns,
-                    "drc_samples": bad_samples,
-                },
-                indent=2,
-            )
-
         after_segs, after_vias = _parse_pcb_segments_and_vias(out_pcb)
-        rip_set = set(matched_diff_nets) if rip_existing else set()
-        segs_added, vias_added, _, _bystander_ignored = _inject_routed_diff_into_live_board(
-            board,
-            before_segs,
-            before_vias,
-            after_segs,
-            after_vias,
-            rip_set,
-            f"KiCad Pilot Dubins Diff-Pair: {', '.join(net_patterns[:2])}",
-            allowed_nets=matched_diff_nets,
-        )
+        copper_changed = (after_segs != before_segs) or (after_vias != before_vias)
+        if copper_changed:
+            in_shorts, in_crossings, _ = _count_short_cross_drc(in_pcb)
+            out_shorts, out_crossings, bad_samples = _count_short_cross_drc(out_pcb)
+            if out_shorts > in_shorts or out_crossings > in_crossings:
+                return json.dumps(
+                    {
+                        "status": "error",
+                        "error": (
+                            f"Refused to inject diff-pair copper: router output introduced net-new copper shorts/crossings "
+                            f"(shorting_items {in_shorts}->{out_shorts}, tracks_crossing {in_crossings}->{out_crossings}). "
+                            f"Live board was NOT modified."
+                        ),
+                        "net_patterns": net_patterns,
+                        "drc_samples": bad_samples,
+                    },
+                    indent=2,
+                )
+
+            rip_set = set(matched_diff_nets) if rip_existing else set()
+            segs_added, vias_added, _, _bystander_ignored = _inject_routed_diff_into_live_board(
+                board,
+                before_segs,
+                before_vias,
+                after_segs,
+                after_vias,
+                rip_set,
+                f"KiCad Pilot Dubins Diff-Pair: {', '.join(net_patterns[:2])}",
+                allowed_nets=matched_diff_nets,
+            )
+        else:
+            segs_added, vias_added = 0, 0
+
+        zones_refilled = False
         if has_zones and (segs_added or vias_added):
             try:
                 board.refill_zones()
+                zones_refilled = True
             except Exception:
                 pass
 
@@ -1749,7 +1784,7 @@ def autoroute_diff_pairs(
                 "via_size_mm": round(eff_via_size, 4),
                 "via_drill_mm": round(eff_via_drill, 4),
             },
-            "zones_refilled": has_zones,
+            "zones_refilled": zones_refilled,
             "segments_added": segs_added,
             "vias_added": vias_added,
             "failed_pairs": diff_summary.get("failed_diff_pairs", []),

@@ -32,6 +32,7 @@ MUTATING_KICAD_TOOLS = {
     "set_net_class",
     "resize_net_tracks_and_vias",
     "route_net_segments",
+    "route_segments_batch",
     "add_vias",
     "push_tracks_and_vias",
     "delete_tracks_and_vias",
@@ -64,6 +65,7 @@ MUTATING_KICAD_TOOLS = {
     "delete_schematic_items",
     "add_schematic_symbol",
     "add_schematic_wire_and_label",
+    "add_schematic_wires_batch",
     "rename_schematic_net_labels",
     "update_schematic_symbol_property",
 }
@@ -74,6 +76,7 @@ MUTATING_SCHEMATIC_TOOLS = {
     "delete_schematic_items",
     "add_schematic_symbol",
     "add_schematic_wire_and_label",
+    "add_schematic_wires_batch",
     "rename_schematic_net_labels",
     "update_schematic_symbol_property",
     "apply_pin_swaps",

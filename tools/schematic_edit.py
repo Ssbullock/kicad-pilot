@@ -596,7 +596,6 @@ def duplicate_schematic_circuit(
         {
             "status": "ok",
             "schematic": str(sch_path),
-            "sheet_resized": sheet_resized,
             "backup": str(backup),
             "offset_mm": [dx, dy],
             "duplicated_symbols": ref_mapping,
@@ -651,7 +650,6 @@ def move_schematic_circuit(
         {
             "status": "ok",
             "schematic": str(sch_path),
-            "sheet_resized": sheet_resized,
             "backup": str(backup),
             "offset_mm": [dx, dy],
             "blocks_moved": len(chosen),
@@ -699,7 +697,6 @@ def delete_schematic_items(
         {
             "status": "ok",
             "schematic": str(sch_path),
-            "sheet_resized": sheet_resized,
             "backup": str(backup),
             "blocks_deleted": len(chosen),
             "erc_after": _run_erc_count(sch_path),
@@ -767,7 +764,6 @@ def add_schematic_symbol(
         {
             "status": "ok",
             "schematic": str(sch_path),
-            "sheet_resized": sheet_resized,
             "backup": str(backup),
             "added_reference": new_ref,
             "at_mm": [_snap_grid(org[0] + dx), _snap_grid(org[1] + dy)],
@@ -828,7 +824,6 @@ def add_schematic_wire_and_label(
         {
             "status": "ok",
             "schematic": str(sch_path),
-            "sheet_resized": sheet_resized,
             "backup": str(backup),
             "wire_segments_added": len(segs),
             "label_added": label_name,
@@ -893,11 +888,82 @@ def rename_schematic_net_labels(
     )
 
 
+def add_schematic_wires_batch(
+    wires: list[dict[str, Any]],
+    sheet_name: str | None = None,
+) -> str:
+    """Add multiple orthogonal wires and optional net labels in ONE guarded schematic write + ONE ERC check.
+
+    Replaces N individual `add_schematic_wire_and_label` calls with a single fast atomic write.
+
+    Args:
+        wires: List of dicts, each with `x1_mm`, `y1_mm`, `x2_mm`, `y2_mm`, and optional
+            `label_name` (str) and `label_kind` ('label' | 'global_label' | 'hierarchical_label').
+        sheet_name: Optional target sheet filename substring (defaults to root schematic).
+    """
+    if not wires:
+        return json.dumps({"status": "error", "error": "Provide at least one wire entry in `wires`."})
+
+    root, sheets = _find_project_schematics()
+    sch_path = next((s for s in sheets if sheet_name and sheet_name.lower() in s.name.lower()), root)
+    if sch_path is None:
+        return json.dumps({"status": "error", "error": "No .kicad_sch file found."})
+
+    snippets: list[str] = []
+    seg_count = 0
+    labels_added: list[str] = []
+    for w in wires:
+        x1, y1 = _snap_grid(float(w["x1_mm"])), _snap_grid(float(w["y1_mm"]))
+        x2, y2 = _snap_grid(float(w["x2_mm"])), _snap_grid(float(w["y2_mm"]))
+        segs = [(x1, y1, x2, y2)] if (abs(x1 - x2) < 0.01 or abs(y1 - y2) < 0.01) else [(x1, y1, x2, y1), (x2, y1, x2, y2)]
+        for ax, ay, bx, by in segs:
+            snippets.append(
+                f'\t(wire\n\t\t(pts (xy {ax:g} {ay:g}) (xy {bx:g} {by:g}))\n'
+                f'\t\t(stroke (width 0) (type default))\n'
+                f'\t\t(uuid "{uuid.uuid4()}")\n\t)'
+            )
+            seg_count += 1
+        label_name = w.get("label_name")
+        if label_name:
+            lk = w.get("label_kind") if w.get("label_kind") in ("label", "global_label", "hierarchical_label") else "label"
+            shape_line = "\t\t(shape bidirectional)\n" if lk != "label" else ""
+            snippets.append(
+                f'\t({lk} "{label_name}"\n{shape_line}'
+                f'\t\t(at {x2:g} {y2:g} 0)\n'
+                f'\t\t(effects (font (size 1.27 1.27)) (justify left bottom))\n'
+                f'\t\t(uuid "{uuid.uuid4()}")\n\t)'
+            )
+            labels_added.append(str(label_name))
+
+    raw = sch_path.read_text(encoding="utf-8")
+    insert_pos = raw.rfind("(sheet_instances")
+    if insert_pos < 0:
+        insert_pos = raw.rfind(")")
+    else:
+        nl = raw.rfind("\n", 0, insert_pos)
+        insert_pos = nl + 1 if nl >= 0 else insert_pos
+
+    backup = _backup_schematic(sch_path)
+    write_schematic(sch_path, raw[:insert_pos] + "\n".join(snippets) + "\n" + raw[insert_pos:])
+    return json.dumps(
+        {
+            "status": "ok",
+            "schematic": str(sch_path),
+            "backup": str(backup),
+            "wire_segments_added": seg_count,
+            "labels_added": labels_added,
+            "erc_after": _run_erc_count(sch_path),
+        },
+        indent=2,
+    )
+
+
 SCHEMATIC_EDIT_TOOLS = [
     duplicate_schematic_circuit,
     move_schematic_circuit,
     delete_schematic_items,
     add_schematic_symbol,
     add_schematic_wire_and_label,
+    add_schematic_wires_batch,
     rename_schematic_net_labels,
 ]

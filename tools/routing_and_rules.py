@@ -1241,12 +1241,233 @@ def delete_tracks_and_vias(
     )
 
 
+def route_segments_batch(
+    routes: list[dict[str, Any]],
+    vias: list[dict[str, Any]] | None = None,
+    check_collisions: bool = True,
+    clearance_mm: float | None = None,
+    abort_on_collision: bool = True,
+    refill_zones: bool = False,
+) -> str:
+    """Atomically route multiple traces (across nets/layers) and optional vias in ONE single KiCad IPC commit.
+
+    Replaces 5-20 separate `route_net_segments` + `add_vias` + `refill_zones` calls with 1 fast atomic commit
+    (1 board snapshot instead of N).
+
+    Args:
+        routes: List of route dicts, each with:
+            - `net_name` (str): Target net name (supports `/` or `{slash}`).
+            - `waypoints_mm` (list[[x, y]]): Ordered polyline points (>= 2 points).
+            - `layer` (str, optional): Copper layer (default `'F.Cu'`).
+            - `width_mm` (float, optional): Track width in mm (default `0.25`).
+        vias: Optional list of via dicts, each with:
+            - `net_name` (str): Target net name.
+            - `positions_mm` (list[[x, y]]): Via coordinates.
+            - `diameter_mm` (float, optional): Outer diameter in mm (default `0.6`).
+            - `drill_mm` (float, optional): Drill diameter in mm (default `0.3`).
+        check_collisions: Verify every segment & via against foreign copper on live board (default True).
+        clearance_mm: Optional clearance override in mm (default: project DRC floor).
+        abort_on_collision: If True (default), refuse the entire batch if any collision is found.
+        refill_zones: If True, refill copper pours after committing.
+    """
+    from tools.autoroute import _pt_seg_dist, _seg_seg_clearance_ok
+    from tools.design_rules import load_project_rules_dict
+    from tools.ipc_client import normalize_net_name
+
+    if not routes and not vias:
+        return json.dumps({"status": "error", "error": "Provide at least one route in `routes` or via in `vias`."})
+
+    _, board = connect()
+    proj_rules = load_project_rules_dict(board).get("rules", {})
+    eff_clr = float(clearance_mm) if clearance_mm is not None else max(float(proj_rules.get("min_clearance_mm", 0.2)), 0.15)
+    eff_hole_clr = max(float(proj_rules.get("min_hole_clearance_mm", 0.25)), eff_clr)
+
+    # Pre-resolve all nets & build track/via items
+    created_tracks: list[tuple[Track, str, int, float, float, float, float, float]] = []
+    created_vias: list[tuple[Via, str, float, float, float, float]] = []
+    errors: list[str] = []
+
+    for idx, r in enumerate(routes or []):
+        net_name = str(r.get("net_name", "")).strip()
+        wpts = r.get("waypoints_mm") or []
+        layer = str(r.get("layer") or "F.Cu")
+        width_mm = float(r.get("width_mm") or 0.25)
+        if len(wpts) < 2:
+            errors.append(f"route[{idx}]: needs >= 2 waypoints")
+            continue
+        net = resolve_net(board, net_name)
+        if net is None:
+            errors.append(f"route[{idx}]: Net '{net_name}' not found on board.")
+            continue
+        layer_id = resolve_layer(board, layer)
+        w = from_mm(width_mm)
+        hw = width_mm * 0.5
+        nk = normalize_net_name(net.name)
+        for p0, p1 in zip(wpts[:-1], wpts[1:]):
+            sx, sy, ex, ey = float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])
+            tr = Track()
+            tr.net = net
+            tr.layer = layer_id
+            tr.width = w
+            tr.start = Vector2.from_xy_mm(sx, sy)
+            tr.end = Vector2.from_xy_mm(ex, ey)
+            created_tracks.append((tr, nk, int(layer_id), sx, sy, ex, ey, hw))
+
+    for idx, vb in enumerate(vias or []):
+        net_name = str(vb.get("net_name", "")).strip()
+        pts = vb.get("positions_mm") or []
+        dia = float(vb.get("diameter_mm") or 0.6)
+        drill = float(vb.get("drill_mm") or 0.3)
+        net = resolve_net(board, net_name)
+        if net is None:
+            errors.append(f"vias[{idx}]: Net '{net_name}' not found on board.")
+            continue
+        nk = normalize_net_name(net.name)
+        for pt in pts:
+            vx, vy = float(pt[0]), float(pt[1])
+            v = Via()
+            v.type = ViaType.VT_THROUGH
+            v.position = Vector2.from_xy_mm(vx, vy)
+            v.diameter = from_mm(dia)
+            v.drill_diameter = from_mm(drill)
+            v.net = net
+            created_vias.append((v, nk, vx, vy, dia * 0.5, drill * 0.5))
+
+    if errors:
+        return json.dumps({"status": "error", "errors": errors}, indent=2)
+
+    collisions: list[dict[str, Any]] = []
+    if check_collisions:
+        # Gather existing board copper once for the entire batch
+        ex_tracks = [
+            (
+                normalize_net_name(t.net.name) if t.net and t.net.name else "",
+                int(t.layer),
+                to_mm(t.start.x),
+                to_mm(t.start.y),
+                to_mm(t.end.x),
+                to_mm(t.end.y),
+                to_mm(t.width) * 0.5,
+            )
+            for t in board.get_tracks()
+            if isinstance(t, Track)
+        ]
+        ex_vias = [
+            (
+                normalize_net_name(v.net.name) if v.net and v.net.name else "",
+                to_mm(v.position.x),
+                to_mm(v.position.y),
+                to_mm(v.diameter) * 0.5,
+            )
+            for v in board.get_vias()
+        ]
+        ex_pads: list[tuple[str, str, str, int | None, float, float, float, float, bool]] = []
+        for fp in board.get_footprints():
+            if not fp.definition:
+                continue
+            fref = fp.reference_field.text.value if fp.reference_field else ""
+            fp_lyr = int(fp.layer)
+            for p in fp.definition.pads:
+                pn = normalize_net_name(p.net.name) if p.net and p.net.name else ""
+                ptype = getattr(getattr(p, "_proto", None), "type", None)
+                is_pth = ptype in (_PbPadType.PT_PTH, _PbPadType.PT_NPTH)
+                is_npth = ptype == _PbPadType.PT_NPTH
+                px, py = to_mm(p.position.x), to_mm(p.position.y)
+                try:
+                    sz = p.padstack.copper_layers[0].size
+                    pr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+                except Exception:
+                    pr = 0.4
+                dr = 0.0
+                try:
+                    dsz = p.padstack.drill.diameter
+                    dr = max(to_mm(dsz.x), to_mm(dsz.y)) * 0.5
+                except Exception:
+                    pass
+                ex_pads.append((pn, fref, str(p.number), None if is_pth else fp_lyr, px, py, max(pr, dr), dr, is_npth))
+
+        for t_idx, (_tr, nk, lid, sx, sy, ex, ey, hw) in enumerate(created_tracks):
+            for tn, tlid, tsx, tsy, tex, tey, thw in ex_tracks:
+                if tlid == lid and tn != nk:
+                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (tsx, tsy), (tex, tey), hw + thw + eff_clr):
+                        collisions.append({"kind": "track_vs_track", "route_seg": t_idx, "net": nk, "blocker_net": tn})
+                        break
+            for vn, ovx, ovy, ovr in ex_vias:
+                if vn != nk and _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) < (hw + ovr + eff_clr):
+                    collisions.append({"kind": "track_vs_via", "route_seg": t_idx, "net": nk, "blocker_net": vn})
+                    break
+            for pn, fref, pnum, plid, px, py, pr, dr, is_npth in ex_pads:
+                if plid is not None and plid != lid:
+                    continue
+                if is_npth:
+                    if _pt_seg_dist(px, py, sx, sy, ex, ey) < (hw + dr + eff_hole_clr):
+                        collisions.append({"kind": "track_vs_npth", "route_seg": t_idx, "net": nk, "blocker": f"{fref}.{pnum}"})
+                        break
+                elif pn != nk and _pt_seg_dist(px, py, sx, sy, ex, ey) < (hw + pr + eff_clr * 0.8):
+                    collisions.append({"kind": "track_vs_pad", "route_seg": t_idx, "net": nk, "blocker": f"{fref}.{pnum}[{pn}]"})
+                    break
+
+        for v_idx, (_v, nk, vx, vy, vr, vdr) in enumerate(created_vias):
+            for tn, _tlid, tsx, tsy, tex, tey, thw in ex_tracks:
+                if tn != nk and _pt_seg_dist(vx, vy, tsx, tsy, tex, tey) < (vr + thw + eff_clr):
+                    collisions.append({"kind": "via_vs_track", "via": v_idx, "net": nk, "blocker_net": tn})
+                    break
+            for vn, ovx, ovy, ovr in ex_vias:
+                if vn != nk and math.hypot(vx - ovx, vy - ovy) < (vr + ovr + eff_clr):
+                    collisions.append({"kind": "via_vs_via", "via": v_idx, "net": nk, "blocker_net": vn})
+                    break
+            for pn, fref, pnum, _plid, px, py, pr, dr, is_npth in ex_pads:
+                d = math.hypot(vx - px, vy - py)
+                if is_npth and d < (vr + dr + eff_hole_clr):
+                    collisions.append({"kind": "via_vs_npth", "via": v_idx, "net": nk, "blocker": f"{fref}.{pnum}"})
+                    break
+                if (not is_npth) and pn != nk and d < (vr + pr + eff_clr):
+                    collisions.append({"kind": "via_vs_pad", "via": v_idx, "net": nk, "blocker": f"{fref}.{pnum}[{pn}]"})
+                    break
+
+    if collisions and abort_on_collision:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": f"Aborted batch: {len(collisions)} copper collision(s) detected. Live board was NOT modified.",
+                "collisions": collisions[:15],
+            },
+            indent=2,
+        )
+
+    items = [t[0] for t in created_tracks] + [v[0] for v in created_vias]
+    with live_commit(board, f"KiCad Pilot: batch route {len(created_tracks)} seg(s) + {len(created_vias)} via(s)"):
+        board.create_items(items)
+
+    zones_refilled = False
+    if refill_zones:
+        try:
+            if board.get_zones():
+                board.refill_zones()
+                zones_refilled = True
+        except Exception:
+            pass
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "segments_created": len(created_tracks),
+            "vias_created": len(created_vias),
+            "zones_refilled": zones_refilled,
+            "collisions_ignored": len(collisions),
+            "undoable": True,
+        },
+        indent=2,
+    )
+
+
 ROUTING_AND_RULES_TOOLS = [
     get_net_classes,
     set_net_class,
     get_tracks_and_vias,
     resize_net_tracks_and_vias,
     route_net_segments,
+    route_segments_batch,
     add_vias,
     push_tracks_and_vias,
     delete_tracks_and_vias,

@@ -1336,7 +1336,18 @@ async def _stream_agy(
     if ALLOW_UNSAFE_PERMISSIONS:
         cmd.append("--dangerously-skip-permissions")
     else:
-        cmd.append("--sandbox")
+        # Keep terminal sandbox enabled while allowing KiCad Pilot MCP tools in non-interactive print mode.
+        agy_settings = json.dumps({
+            "permissions": {
+                "allow": [
+                    "mcp(kicad-pilot/*)",
+                    "mcp(kicad-ipc/*)",
+                    "mcp(kicad-pilot)",
+                    "mcp(kicad-ipc)",
+                ]
+            }
+        })
+        cmd.extend(["--sandbox", "--settings", agy_settings])
     if agy_cid:
         cmd.extend(["--conversation", agy_cid, "-p", prompt_text])
     else:
@@ -1444,6 +1455,11 @@ async def _stream_agy(
             if not streamed_any and res.get("response"):
                 assistant_msg["text"] = res["response"]
                 yield f"data: {json.dumps({'type': 'token', 'text': res['response']})}\n\n"
+            elif not streamed_any and res.get("error"):
+                yield f"data: {json.dumps({'type': 'error', 'text': str(res['error'])})}\n\n"
+        elif ev_type == "error":
+            err_msg = ev.get("error") or ev.get("message") or str(ev)
+            yield f"data: {json.dumps({'type': 'error', 'text': str(err_msg)})}\n\n"
 
     await proc.wait()
     if _active_proc is proc:

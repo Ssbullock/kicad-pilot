@@ -1010,16 +1010,24 @@ def autoroute_nets(
     if eff_width > float(track_width_mm) + 1e-6:
         clamped_rules["track_width_mm"] = {"requested": round(float(track_width_mm), 4), "clamped_to": eff_width}
 
-    # Resolve exact + glob-matched target nets so diff injection is strictly scoped to allowed_nets
+    # Resolve exact + glob-matched target nets (including {slash} <-> / normalization)
+    from tools.ipc_client import normalize_net_name, resolve_net_name
     all_board_net_names = [n.name for n in board.get_nets() if n and n.name]
     allowed_nets: set[str] = set()
+    resolved_cli_nets: list[str] = []
     for pat in net_names:
         if any(ch in pat for ch in "*?["):
+            matched_any = False
+            pat_norm = normalize_net_name(pat)
             for bn in all_board_net_names:
-                if fnmatch.fnmatchcase(bn.lower(), pat.lower()):
+                if fnmatch.fnmatchcase(bn.lower(), pat.lower()) or fnmatch.fnmatchcase(normalize_net_name(bn), pat_norm):
                     allowed_nets.add(bn)
+                    matched_any = True
+            resolved_cli_nets.append(pat if not matched_any else pat)
         else:
-            allowed_nets.add(pat)
+            canon = resolve_net_name(all_board_net_names, pat)
+            allowed_nets.add(canon)
+            resolved_cli_nets.append(canon)
 
     # Refill stale copper zones BEFORE snapshotting so moved footprints don't sit on stale fills
     # (prevents false-positive in_shorts AND prevents stale F.Cu pours from forcing unnecessary vias).
@@ -1079,7 +1087,7 @@ def autoroute_nets(
             "--output",
             str(out_pcb),
             "--nets",
-            *net_names,
+            *resolved_cli_nets,
             "--track-width",
             str(round(eff_width, 4)),
             "--clearance",
@@ -1596,19 +1604,22 @@ def autoroute_diff_pairs(
     is_two_layer = int(board.get_copper_layer_count()) <= 2
     route_clearance = round(eff_clearance + 0.015, 4)
 
-    # Expand patterns against live board nets so diff injection never touches bystander nets
+    # Expand patterns against live board nets (including {slash} <-> / normalization)
+    from tools.ipc_client import normalize_net_name, resolve_net_name
     all_board_net_names = [n.name for n in board.get_nets() if n and n.name]
     matched_diff_nets: set[str] = set()
     for pat in net_patterns:
+        pat_norm = normalize_net_name(pat)
         if any(ch in pat for ch in "*?["):
             for bn in all_board_net_names:
-                if fnmatch.fnmatchcase(bn.lower(), pat.lower()):
+                if fnmatch.fnmatchcase(bn.lower(), pat.lower()) or fnmatch.fnmatchcase(normalize_net_name(bn), pat_norm):
                     matched_diff_nets.add(bn)
         else:
+            canon = resolve_net_name(all_board_net_names, pat)
             for bn in all_board_net_names:
-                if bn.lower() == pat.lower() or pat.lower() in bn.lower():
+                if bn.lower() == canon.lower() or pat_norm in normalize_net_name(bn):
                     matched_diff_nets.add(bn)
-            matched_diff_nets.add(pat)
+            matched_diff_nets.add(canon)
 
     with temp_board_snapshot(board) as in_pcb:
         out_pcb = in_pcb.parent / f"diff_{in_pcb.name}"

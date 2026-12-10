@@ -1310,6 +1310,15 @@ KICAD_SYSTEM_PREAMBLE = (
     "(omit `anchor_offset_mm` so it auto-stacks each target channel cleanly inside `Edge.Cuts` adjacent to the source). "
     "Never pass board-wide power rails (`+12V`, `+5V`, `+3.3V`, `GND`) to `autoroute_nets` — local power taps handle them. "
     "(7) If the user attached screenshot image paths, inspect them with `read_file` before answering. "
+    "(8) MANDATORY VISUAL SELF-CHECK & LAYOUT QUALITY GATE: After placing or routing any circuit section, "
+    "ALWAYS call `render_board_view(mode='routed', box_mm=[...], include_drc_hotspots=True)` tightly cropped to the modified region "
+    "and visually inspect the rendered PNG before declaring done. Check that: "
+    "(a) matched pairs (e.g. USB series resistors, CC pull-downs, ESD diodes) are tightly aligned in logical signal order "
+    "(Connector -> ESD -> Series R -> MCU), never scattered apart; "
+    "(b) differential pairs (`USBD+`/`USBD-`, `/USB+`/`/USB-`, `CAN`, etc.) are routed tightly coupled with `autoroute_diff_pairs` "
+    "rather than mismatched single-ended detours across layers; and "
+    "(c) no traces or vias encroach on connector NPTH mounting holes or starve GND pad thermals (`hole_clearance` / `starved_thermal` hotspots). "
+    "If the render looks messy or shows DRC hotspots in your region, fix placement/routing before finishing. "
     "Be fast, concise, and execute directly."
 )
 

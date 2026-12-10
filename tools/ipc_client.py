@@ -173,10 +173,34 @@ def resolve_layer(board, layer_name: str) -> int:
         return BoardLayer.BL_F_Cu
 
 
+def normalize_net_name(name: str) -> str:
+    """Normalize KiCad escaped net names ({slash}, {backslash}) for case-insensitive matching."""
+    return name.strip().replace("{slash}", "/").replace("{backslash}", "\\").lower()
+
+
+def resolve_net_name(all_net_names: list[str], target: str) -> str:
+    """Resolve a caller-supplied net name (e.g. 'Net-(D4-I/O1-Pad6)') to the board's canonical name
+    (e.g. 'Net-(D4-I{slash}O1-Pad6)'). Falls back to `target` if no match exists."""
+    t_exact = target.strip().lower()
+    for n in all_net_names:
+        if n.lower() == t_exact:
+            return n
+    t_norm = normalize_net_name(target)
+    for n in all_net_names:
+        if normalize_net_name(n) == t_norm:
+            return n
+    return target
+
+
 def resolve_net(board, net_name: str) -> Net | None:
     target = net_name.strip().lower()
-    for n in board.get_nets():
+    nets = list(board.get_nets())
+    for n in nets:
         if n.name.lower() == target:
+            return n
+    target_norm = normalize_net_name(net_name)
+    for n in nets:
+        if normalize_net_name(n.name) == target_norm:
             return n
     return None
 

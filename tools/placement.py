@@ -321,22 +321,31 @@ def get_selected_footprints(include_pads: bool = True) -> str:
     )
 
 
-def find_footprints(query: str, include_pads: bool = False) -> str:
-    """Search footprints on the open KiCad board by reference prefix or value substring.
+def find_footprints(
+    query: str = "",
+    include_pads: bool = False,
+    references: list[str] | None = None,
+) -> str:
+    """Search footprints on the open KiCad board by reference prefix, value substring, or exact reference list.
 
     Args:
         query: Case-insensitive match against reference (e.g. 'U3', 'C', 'R') or value (e.g. '100nF', 'ESP32').
         include_pads: If True, include pad numbers, nets, and coordinates.
+        references: Optional explicit list of exact reference designators (e.g. ['J2', 'D4', 'R3']).
     """
     _, board = connect()
     q = query.strip().lower()
+    ref_set = {r.strip().lower() for r in (references or []) if r and r.strip()}
     matches = []
     for fp in board.get_footprints():
         ref = (fp.reference_field.text.value if fp.reference_field else "").lower()
         val = (fp.value_field.text.value if fp.value_field else "").lower()
-        if q in ref or q in val:
+        if ref_set:
+            if ref in ref_set:
+                matches.append(fp_to_dict(fp, board, include_pads=include_pads))
+        elif not q or q in ref or q in val:
             matches.append(fp_to_dict(fp, board, include_pads=include_pads))
-    return json.dumps({"query": query, "count": len(matches), "matches": matches[:50]}, indent=2)
+    return json.dumps({"query": query, "references": references, "count": len(matches), "matches": matches[:50]}, indent=2)
 
 
 def get_net_connections(net_query: str) -> str:
@@ -2507,19 +2516,30 @@ def place_offboard_parts(
     bx0, by0, bx1, by1 = board_bbox
     by_ref = fp_by_ref(board)
 
-    # Identify off-board targets
+    # Identify off-board targets (origin OR footprint body center outside Edge.Cuts)
     if references:
         targets = [by_ref[r] for r in references if r in by_ref]
         missing = [r for r in references if r not in by_ref]
     else:
         missing = []
-        targets = [
-            fp for fp in by_ref.values()
-            if not (bx0 <= to_mm(fp.position.x) <= bx1 and by0 <= to_mm(fp.position.y) <= by1)
-        ]
+        targets = []
+        for fp in by_ref.values():
+            px, py = to_mm(fp.position.x), to_mm(fp.position.y)
+            bb = _fp_bbox_mm(board, fp)
+            cx, cy = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+            pos_in = bx0 <= px <= bx1 and by0 <= py <= by1
+            ctr_in = bx0 <= cx <= bx1 and by0 <= cy <= by1
+            if not (pos_in and ctr_in):
+                targets.append(fp)
 
     if not targets:
-        return json.dumps({"status": "ok", "placed": [], "note": "No off-board footprints found.", "missing": missing})
+        return json.dumps({
+            "status": "ok",
+            "placed": [],
+            "note": "No off-board footprints found.",
+            "missing": missing,
+            "board_edge_bbox_mm": [round(bx0, 3), round(by0, 3), round(bx1, 3), round(by1, 3)],
+        })
 
     target_refs_set = {fp.reference_field.text.value for fp in targets if fp.reference_field}
     _pwr_re = re.compile(

@@ -954,7 +954,7 @@ def autoroute_nets(
         layers: Optional copper layers (e.g. ['F.Cu', 'B.Cu']; auto-detects inner signal layers on >=4L boards).
         rip_existing: If True, rips up existing tracks on net_names and cleanly reroutes them.
         bus: If True, enables laminar parallel bus routing.
-        via_cost: Via penalty cost in 0.1 mm grid steps (default 250 = 25 mm path equivalent).
+        via_cost: Via penalty cost in 0.1 mm grid steps (default 80 = 8 mm path equivalent).
         power_nets: Optional list of wider net names to preserve custom trace widths.
         power_widths_mm: Optional matching widths in mm for power_nets.
         allow_blocker_shove: If True, allows co-routing/shoving nearby blocking signal nets if a net fails (default False).
@@ -1057,8 +1057,8 @@ def autoroute_nets(
     same_net_pad_clr = 0.15 if grid_step_mm <= 0.05 else 0.25
 
     is_two_layer = int(board.get_copper_layer_count()) <= 2
-    # Add 0.015 mm smoothing grid-quantization clearance guardband (reduced to 0.005 mm on 0.05 mm fine-pitch grids)
-    guardband_mm = 0.005 if grid_step_mm <= 0.05 else 0.015
+    # Add 0.015 mm smoothing/45°-diagonal grid-quantization clearance guardband so 0.05 mm grids never fall 4 µm short of DRC
+    guardband_mm = 0.015
     route_clearance = round(eff_clearance + guardband_mm, 4)
 
     # Snapshot pre-route live copper on allowed_nets so post-merge DRC regressions roll back atomically!

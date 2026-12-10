@@ -38,7 +38,7 @@ def get_net_classes() -> str:
     else:
         from tools.design_rules import load_project_rules_dict
         bundle = load_project_rules_dict(board)
-        for nc_name, nc_data in (bundle.get("net_classes") or {}).items():
+        for nc_name, nc_data in (bundle.get("netclasses") or {}).items():
             out.append({"name": nc_name, **nc_data})
     return json.dumps({"net_classes": out}, indent=2)
 

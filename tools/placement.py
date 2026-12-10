@@ -2896,11 +2896,193 @@ def place_offboard_parts(
     )
 
 
+def inspect_subcircuit_context(
+    references: list[str],
+    search_box_mm: list[float] | None = None,
+    margin_mm: float = 12.0,
+) -> str:
+    """Single-call subcircuit spatial + netlist + DRC context bundle (replaces 10-15 discovery calls).
+
+    Returns Edge.Cuts bounds, project DRC floors, exact pad/body/F.Fab bounding boxes for every
+    target footprint (immediately revealing connector mating-edge orientation), all connected signal
+    nets with their on-board anchor pad coordinates, and nearby on-board obstacles, zones, and vias.
+
+    Args:
+        references: Target footprint references to inspect (e.g. ['J2', 'D4', 'R3', 'R4', 'R5', 'R6']).
+        search_box_mm: Optional [x0, y0, x1, y1] region in mm to list nearby on-board obstacles/vias.
+            If omitted, automatically centers on the on-board ratsnest anchor centroid ± `margin_mm`.
+        margin_mm: Padding around the ratsnest anchor centroid when `search_box_mm` is omitted (default 12 mm).
+    """
+    import re
+    from tools.design_rules import load_project_rules_dict
+
+    _, board = connect()
+    edge_bb = _get_board_edge_bbox(board)
+    bx0, by0, bx1, by1 = edge_bb if edge_bb else (0.0, 0.0, 0.0, 0.0)
+    by_ref = fp_by_ref(board)
+    req_set = {r.strip().lower() for r in references if r and r.strip()}
+
+    proj_rules = load_project_rules_dict(board).get("rules", {})
+    compact_rules = {
+        k: proj_rules.get(k)
+        for k in (
+            "min_track_width_mm",
+            "min_clearance_mm",
+            "min_via_diameter_mm",
+            "min_via_drill_mm",
+            "min_hole_clearance_mm",
+            "min_copper_edge_clearance_mm",
+        )
+        if k in proj_rules
+    }
+
+    targets_out: list[dict[str, Any]] = []
+    missing: list[str] = []
+    target_nets: set[str] = set()
+    _pwr_re = re.compile(r"^(gnd.*|agnd|dgnd|pgnd|vss|unconnected-.*)$", re.IGNORECASE)
+
+    for req in references:
+        fp = by_ref.get(req) or next((f for k, f in by_ref.items() if k.lower() == req.lower()), None)
+        if fp is None:
+            missing.append(req)
+            continue
+        ref = fp.reference_field.text.value if fp.reference_field else req
+        val = fp.value_field.text.value if fp.value_field else ""
+        px, py = round(to_mm(fp.position.x), 3), round(to_mm(fp.position.y), 3)
+        rot = round(float(fp.orientation.degrees if hasattr(fp.orientation, "degrees") else fp.orientation) % 360.0, 2)
+        bb = _fp_bbox_mm(board, fp)
+        offboard = bool(edge_bb and not (bx0 <= px <= bx1 and by0 <= py <= by1))
+
+        pads_compact = []
+        p_xs, p_ys = [], []
+        if fp.definition:
+            for p in fp.definition.pads:
+                ppx, ppy = round(to_mm(p.position.x), 3), round(to_mm(p.position.y), 3)
+                pn = p.net.name if p.net and p.net.name else ""
+                ptype = str(getattr(p, "pad_type", "")).split(".")[-1]
+                pads_compact.append([str(p.number), pn, ppx, ppy, ptype])
+                p_xs.append(ppx)
+                p_ys.append(ppy)
+                if pn and not _pwr_re.match(pn):
+                    target_nets.add(pn)
+
+        pad_bb = (
+            [round(min(p_xs), 3), round(min(p_ys), 3), round(max(p_xs), 3), round(max(p_ys), 3)]
+            if p_xs
+            else [round(v, 3) for v in bb]
+        )
+        # Compute relative offset from origin to pad centroid & body bbox so connector mating face is obvious
+        targets_out.append(
+            {
+                "ref": ref,
+                "value": val,
+                "layer": board.get_layer_name(fp.layer) if hasattr(fp, "layer") else "F.Cu",
+                "pos_mm": [px, py],
+                "rotation_deg": rot,
+                "offboard": offboard,
+                "bbox_mm": [round(v, 3) for v in bb],
+                "pad_bbox_mm": pad_bb,
+                "size_mm": [round(bb[2] - bb[0], 3), round(bb[3] - bb[1], 3)],
+                "pads": pads_compact,
+            }
+        )
+
+    # Collect all connected pads on target_nets (including on-board anchors)
+    signal_nets: dict[str, list[dict[str, Any]]] = {}
+    anchor_pts: list[tuple[float, float]] = []
+    for ref, fp in by_ref.items():
+        if not fp.definition:
+            continue
+        is_target = ref.lower() in req_set
+        for p in fp.definition.pads:
+            pn = p.net.name if p.net and p.net.name else ""
+            if pn in target_nets:
+                ppx, ppy = round(to_mm(p.position.x), 3), round(to_mm(p.position.y), 3)
+                signal_nets.setdefault(pn, []).append(
+                    {"ref": ref, "pad": str(p.number), "x_mm": ppx, "y_mm": ppy, "on_target": is_target}
+                )
+                if not is_target and (not edge_bb or (bx0 <= ppx <= bx1 and by0 <= ppy <= by1)):
+                    anchor_pts.append((ppx, ppy))
+
+    # Determine search box for nearby obstacles/zones/vias
+    if search_box_mm and len(search_box_mm) == 4:
+        sx0, sy0, sx1, sy1 = [float(v) for v in search_box_mm]
+    elif anchor_pts:
+        ax = sum(x for x, _ in anchor_pts) / len(anchor_pts)
+        ay = sum(y for _, y in anchor_pts) / len(anchor_pts)
+        sx0, sy0, sx1, sy1 = ax - margin_mm, ay - margin_mm, ax + margin_mm, ay + margin_mm
+    elif edge_bb:
+        sx0, sy0, sx1, sy1 = bx0, by0, bx1, by1
+    else:
+        sx0, sy0, sx1, sy1 = -50.0, -50.0, 50.0, 50.0
+
+    nearby_fps: list[dict[str, Any]] = []
+    for ref, fp in by_ref.items():
+        if ref.lower() in req_set:
+            continue
+        bb = _fp_bbox_mm(board, fp)
+        if bb[2] < sx0 or bb[0] > sx1 or bb[3] < sy0 or bb[1] > sy1:
+            continue
+        nearby_fps.append(
+            {
+                "ref": ref,
+                "value": fp.value_field.text.value if fp.value_field else "",
+                "bbox_mm": [round(v, 2) for v in bb],
+            }
+        )
+
+    nearby_zones: list[dict[str, Any]] = []
+    for z in board.get_zones():
+        znet = z.net.name if getattr(z, "net", None) and z.net.name else None
+        bb = board.get_item_bounding_box(z)
+        zbb = None
+        if bb:
+            zx0, zy0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
+            zx1, zy1 = zx0 + to_mm(bb.size.x), zy0 + to_mm(bb.size.y)
+            if zx1 < sx0 or zx0 > sx1 or zy1 < sy0 or zy0 > sy1:
+                continue
+            zbb = [round(zx0, 2), round(zy0, 2), round(zx1, 2), round(zy1, 2)]
+        zlyrs = []
+        for lid in getattr(z, "layers", []) or []:
+            try:
+                zlyrs.append(board.get_layer_name(int(lid)))
+            except Exception:
+                zlyrs.append(str(lid))
+        nearby_zones.append({"net": znet, "is_keepout": not bool(znet), "layers": zlyrs, "bbox_mm": zbb})
+
+    nearby_vias: list[list[Any]] = []
+    for v in board.get_vias():
+        vx, vy = to_mm(v.position.x), to_mm(v.position.y)
+        if sx0 <= vx <= sx1 and sy0 <= vy <= sy1:
+            vn = v.net.name if v.net and v.net.name else ""
+            nearby_vias.append([vn, round(vx, 2), round(vy, 2)])
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "board_edge_bbox_mm": [round(v, 3) for v in edge_bb] if edge_bb else None,
+            "board_size_mm": [round(bx1 - bx0, 2), round(by1 - by0, 2)] if edge_bb else None,
+            "copper_layers": int(board.get_copper_layer_count()),
+            "design_rules": compact_rules,
+            "targets": targets_out,
+            "missing": missing,
+            "signal_nets": signal_nets,
+            "search_box_mm": [round(sx0, 2), round(sy0, 2), round(sx1, 2), round(sy1, 2)],
+            "nearby_footprints": nearby_fps[:40],
+            "nearby_zones": nearby_zones[:20],
+            "nearby_vias_count": len(nearby_vias),
+            "nearby_vias_sample": nearby_vias[:30],
+        },
+        indent=2,
+    )
+
+
 PLACEMENT_TOOLS = [
     get_board_summary,
     get_selected_footprints,
     find_footprints,
     get_net_connections,
+    inspect_subcircuit_context,
     select_footprints,
     lock_footprints,
     move_footprints,

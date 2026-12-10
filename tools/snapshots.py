@@ -53,6 +53,7 @@ MUTATING_KICAD_TOOLS = {
     "set_board_outline",
     "add_board_cutout",
     "stitch_gnd_vias",
+    "fix_gnd_islands_and_thermals",
     "set_3d_model",
     "apply_pin_swaps",
     "semantic_block_sync",

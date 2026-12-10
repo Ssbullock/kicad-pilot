@@ -725,6 +725,333 @@ def get_zones(
     return json.dumps({"zone_count": len(out), "zones": out}, indent=2)
 
 
+def fix_gnd_islands_and_thermals(
+    references: list[str] | None = None,
+    net_names: list[str] | None = None,
+    include_power_pours: bool = True,
+    via_diameter_mm: float | None = None,
+    via_drill_mm: float | None = None,
+) -> str:
+    """Single-call post-routing cleanup: auto-stitch isolated pour islands (GND & power pours) + tie starved thermals.
+
+    Replaces 10-20 manual `add_vias` + `route_net_segments` + `refill_zones` calls:
+    1. Refills zones and runs live DRC to find unconnected pour-backed airwires and `starved_thermal` pads.
+    2. For each disconnected pour endpoint (strictly inside Edge.Cuts), searches concentric rings for a
+       DRC-safe stitching via site (clearing all foreign pads, tracks, vias, and NPTH holes) and adds a
+       short F.Cu tie track + via.
+    3. For each `starved_thermal` pad (e.g. fine-pitch USB-C GND pads A1/B12), adds a short DRC-safe
+       F.Cu tie track to the nearest same-net pad (e.g. shield PTH) or same-net via within 3.5 mm.
+    4. Commits all ties & vias in 1 atomic undoable commit, refills zones, and reports before/after DRC.
+
+    Args:
+        references: Optional footprint references to scope `starved_thermal` fixes (e.g. ['J2', 'D4']).
+            If omitted, fixes starved thermals across the board.
+        net_names: Optional explicit pour net names to stitch (default: all poured nets if `include_power_pours`,
+            else ['GND']).
+        include_power_pours: When `net_names` is omitted, also stitch split non-GND poured nets (e.g. VBUS, +VSW).
+        via_diameter_mm: Optional override for stitching via outer diameter (default: project DRC floor >= 0.6 mm).
+        via_drill_mm: Optional override for stitching via drill diameter (default: project DRC floor >= 0.3 mm).
+    """
+    import math
+    import re
+    import subprocess
+    import tempfile
+
+    from kipy.board_types import Track
+    from kipy.proto.board.board_types_pb2 import ViaType
+    from tools.autoroute import _pt_seg_dist, _seg_seg_clearance_ok
+    from tools.design_rules import load_project_rules_dict
+    from tools.ipc_client import KICAD_CLI, normalize_net_name, resolve_layer, resolve_net
+    from tools.placement import _get_board_edge_bbox
+
+    _, board = connect()
+    try:
+        if board.get_zones():
+            board.refill_zones()
+    except Exception:
+        pass
+
+    edge_bb = _get_board_edge_bbox(board)
+    proj_rules = load_project_rules_dict(board).get("rules", {})
+    eff_clr = max(float(proj_rules.get("min_clearance_mm", 0.2)), 0.15)
+    eff_hole_clr = max(float(proj_rules.get("min_hole_clearance_mm", 0.25)), eff_clr)
+    eff_drill = max(float(via_drill_mm) if via_drill_mm else 0.3, float(proj_rules.get("min_via_drill_mm", 0.3)))
+    eff_dia = max(float(via_diameter_mm) if via_diameter_mm else 0.6, float(proj_rules.get("min_via_diameter_mm", 0.6)), eff_drill + 0.25)
+    v_rad = eff_dia * 0.5
+    v_drill_r = eff_drill * 0.5
+    tie_w = max(0.25, float(proj_rules.get("min_track_width_mm", 0.2)))
+    tie_hw = tie_w * 0.5
+
+    # Determine target pour nets
+    poured_nets: set[str] = set()
+    for z in board.get_zones():
+        zn = z.net.name if getattr(z, "net", None) and z.net.name else ""
+        if zn:
+            if include_power_pours or zn.upper() == "GND":
+                poured_nets.add(normalize_net_name(zn))
+    if net_names:
+        target_pour_nets = {normalize_net_name(n) for n in net_names if n and n.strip()}
+    else:
+        target_pour_nets = poured_nets or {"gnd"}
+
+    def _run_drc_json() -> dict[str, Any]:
+        with temp_board_snapshot(board) as snap:
+            with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+                out_json = Path(tf.name)
+            try:
+                subprocess.run(
+                    [KICAD_CLI, "pcb", "drc", "--format", "json", "--severity-all", "--output", str(out_json), str(snap)],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                return json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
+            finally:
+                out_json.unlink(missing_ok=True)
+
+    drc_before = _run_drc_json()
+    unconn_before = drc_before.get("unconnected_items") or []
+    starved_before = [v for v in (drc_before.get("violations") or []) if v.get("type") == "starved_thermal"]
+
+    # Snapshot all board copper obstacles for DRC-safe via & tie-track checks
+    all_pads: list[tuple[str, str, str, float, float, float, float, bool]] = []  # (net_norm, ref, pad_num, x, y, r, drill_r, is_npth)
+    for fp in board.get_footprints():
+        if not fp.definition:
+            continue
+        fref = fp.reference_field.text.value if fp.reference_field else ""
+        for p in fp.definition.pads:
+            pn = normalize_net_name(p.net.name) if p.net and p.net.name else ""
+            px, py = to_mm(p.position.x), to_mm(p.position.y)
+            try:
+                sz = p.padstack.copper_layers[0].size
+                pr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+            except Exception:
+                pr = 0.5
+            dr = 0.0
+            try:
+                dsz = p.padstack.drill.diameter
+                dr = max(to_mm(dsz.x), to_mm(dsz.y)) * 0.5
+            except Exception:
+                pass
+            is_npth = (not pn) and dr > 0.05
+            all_pads.append((pn, fref, str(p.number), px, py, max(pr, dr), dr, is_npth))
+
+    fcu_id = resolve_layer(board, "F.Cu")
+    all_tracks: list[tuple[str, int, float, float, float, float, float]] = []
+    for tr in board.get_tracks():
+        if not isinstance(tr, Track):
+            continue
+        tn = normalize_net_name(tr.net.name) if tr.net and tr.net.name else ""
+        all_tracks.append((
+            tn,
+            int(tr.layer),
+            to_mm(tr.start.x),
+            to_mm(tr.start.y),
+            to_mm(tr.end.x),
+            to_mm(tr.end.y),
+            to_mm(tr.width) * 0.5,
+        ))
+
+    all_vias: list[tuple[str, float, float, float]] = []
+    for v in board.get_vias():
+        vn = normalize_net_name(v.net.name) if v.net and v.net.name else ""
+        all_vias.append((vn, to_mm(v.position.x), to_mm(v.position.y), to_mm(v.diameter) * 0.5))
+
+    def _inside_board(x: float, y: float, margin: float = 0.65) -> bool:
+        if edge_bb is None:
+            return True
+        return (edge_bb[0] + margin <= x <= edge_bb[2] - margin) and (edge_bb[1] + margin <= y <= edge_bb[3] - margin)
+
+    def _via_ok(x: float, y: float, net_norm: str) -> bool:
+        if not _inside_board(x, y):
+            return False
+        for pn, _r, _pnum, opx, opy, opr, odr, is_npth in all_pads:
+            d = math.hypot(x - opx, y - opy)
+            if is_npth:
+                if d < (odr + v_rad + eff_hole_clr + 0.06):
+                    return False
+            elif pn != net_norm:
+                if d < (opr + v_rad + eff_clr + 0.06):
+                    return False
+                if odr > 0.05 and d < (odr + v_drill_r + eff_hole_clr + 0.05):
+                    return False
+        for vn, ovx, ovy, ovr in all_vias:
+            d = math.hypot(x - ovx, y - ovy)
+            if vn != net_norm and d < (ovr + v_rad + eff_clr + 0.06):
+                return False
+            if vn == net_norm and d < (eff_dia + 0.2):
+                return False
+        for tn, _lid, sx, sy, ex, ey, hw in all_tracks:
+            if tn != net_norm and _pt_seg_dist(x, y, sx, sy, ex, ey) < (hw + v_rad + eff_clr + 0.06):
+                return False
+        return True
+
+    def _tie_track_ok(p1: tuple[float, float], p2: tuple[float, float], net_norm: str, layer_id: int) -> bool:
+        for pn, _r, _pnum, opx, opy, opr, odr, is_npth in all_pads:
+            d = _pt_seg_dist(opx, opy, p1[0], p1[1], p2[0], p2[1])
+            if is_npth and d < (odr + tie_hw + eff_hole_clr + 0.04):
+                return False
+            if (not is_npth) and pn != net_norm and d < (opr + tie_hw + eff_clr + 0.04):
+                return False
+        for vn, ovx, ovy, ovr in all_vias:
+            if vn != net_norm and _pt_seg_dist(ovx, ovy, p1[0], p1[1], p2[0], p2[1]) < (ovr + tie_hw + eff_clr + 0.04):
+                return False
+        for tn, lid, sx, sy, ex, ey, hw in all_tracks:
+            if lid == layer_id and tn != net_norm:
+                if not _seg_seg_clearance_ok(p1, p2, (sx, sy), (ex, ey), hw + tie_hw + eff_clr + 0.04):
+                    return False
+        return True
+
+    new_items: list[Any] = []
+    vias_added_log: list[dict[str, Any]] = []
+    ties_added_log: list[dict[str, Any]] = []
+
+    def _mk_via(net_obj, x: float, y: float):
+        v = Via()
+        v.type = ViaType.VT_THROUGH
+        v.position = Vector2.from_xy_mm(x, y)
+        v.diameter = from_mm(eff_dia)
+        v.drill_diameter = from_mm(eff_drill)
+        v.net = net_obj
+        return v
+
+    def _mk_track(net_obj, p1: tuple[float, float], p2: tuple[float, float], layer_id: int):
+        tr = Track()
+        tr.start = Vector2.from_xy_mm(p1[0], p1[1])
+        tr.end = Vector2.from_xy_mm(p2[0], p2[1])
+        tr.width = from_mm(tie_w)
+        tr.layer = layer_id
+        tr.net = net_obj
+        return tr
+
+    # --- PART A: Stitch disconnected pour-backed airwires ---
+    stitched_pts: list[tuple[str, float, float]] = []
+    for u in unconn_before:
+        for it in u.get("items") or []:
+            desc = str(it.get("description", ""))
+            pos = it.get("pos") or {}
+            if "x" not in pos or "y" not in pos or "[" not in desc or "]" not in desc:
+                continue
+            net_str = desc.split("[")[-1].split("]")[0].strip()
+            nk = normalize_net_name(net_str)
+            if nk not in target_pour_nets:
+                continue
+            px, py = float(pos["x"]), float(pos["y"])
+            if any(sn == nk and math.hypot(px - sx, py - sy) < 1.2 for sn, sx, sy in stitched_pts):
+                continue
+            net_obj = resolve_net(board, net_str)
+            if net_obj is None:
+                continue
+
+            found_site = None
+            for rad in (0.0, 0.75, 1.05, 1.4, 1.8, 2.2):
+                n_ang = 1 if rad == 0.0 else 16
+                for k in range(n_ang):
+                    ang = k * (2.0 * math.pi / n_ang)
+                    vx = round(px + rad * math.cos(ang), 3)
+                    vy = round(py + rad * math.sin(ang), 3)
+                    if not _via_ok(vx, vy, nk):
+                        continue
+                    if rad > 0.05 and not _tie_track_ok((px, py), (vx, vy), nk, fcu_id):
+                        continue
+                    found_site = (vx, vy, rad)
+                    break
+                if found_site is not None:
+                    break
+
+            if found_site is not None:
+                vx, vy, rad = found_site
+                new_items.append(_mk_via(net_obj, vx, vy))
+                all_vias.append((nk, vx, vy, v_rad))
+                vias_added_log.append({"net": net_obj.name, "pos_mm": [vx, vy], "from_mm": [round(px, 2), round(py, 2)]})
+                if rad > 0.05:
+                    new_items.append(_mk_track(net_obj, (px, py), (vx, vy), fcu_id))
+                    all_tracks.append((nk, fcu_id, px, py, vx, vy, tie_hw))
+                    ties_added_log.append({"net": net_obj.name, "reason": "island_stitch_tie", "start_mm": [round(px, 2), round(py, 2)], "end_mm": [vx, vy]})
+                stitched_pts.append((nk, px, py))
+
+    # --- PART B: Tie starved_thermal pads to nearest same-net pad or via ---
+    ref_filter = {r.strip().lower() for r in (references or []) if r and r.strip()}
+    for sv in starved_before:
+        for it in sv.get("items") or []:
+            desc = str(it.get("description", ""))
+            # e.g. "Pad A1 [GND] of J2 on F.Cu"
+            m = re.search(r"Pad\s+(\S+)\s+\[([^\]]+)\]\s+of\s+(\S+)", desc)
+            if not m:
+                continue
+            pnum, net_str, fref = m.group(1), m.group(2).strip(), m.group(3).strip()
+            if ref_filter and fref.lower() not in ref_filter:
+                continue
+            nk = normalize_net_name(net_str)
+            net_obj = resolve_net(board, net_str)
+            if net_obj is None:
+                continue
+            src_pad = next((p for p in all_pads if p[1].lower() == fref.lower() and p[2] == pnum), None)
+            if src_pad is None:
+                continue
+            px, py = src_pad[3], src_pad[4]
+
+            # Find nearest same-net pad (different pad) or same-net via within 3.5 mm with clear F.Cu path
+            cands: list[tuple[float, float, float]] = []
+            for pn, orf, opnum, opx, opy, _opr, _odr, is_npth in all_pads:
+                if is_npth or pn != nk:
+                    continue
+                if orf.lower() == fref.lower() and opnum == pnum:
+                    continue
+                d = math.hypot(opx - px, opy - py)
+                if 0.35 <= d <= 3.5:
+                    cands.append((d, opx, opy))
+            for vn, ovx, ovy, _ovr in all_vias:
+                if vn != nk:
+                    continue
+                d = math.hypot(ovx - px, ovy - py)
+                if 0.35 <= d <= 3.5:
+                    cands.append((d, ovx, ovy))
+            cands.sort(key=lambda t: t[0])
+
+            for _d, tx, ty in cands:
+                if _tie_track_ok((px, py), (tx, ty), nk, fcu_id):
+                    new_items.append(_mk_track(net_obj, (px, py), (tx, ty), fcu_id))
+                    all_tracks.append((nk, fcu_id, px, py, tx, ty, tie_hw))
+                    ties_added_log.append({
+                        "net": net_obj.name,
+                        "reason": "starved_thermal_tie",
+                        "pad": f"{fref}.{pnum}",
+                        "start_mm": [round(px, 2), round(py, 2)],
+                        "end_mm": [round(tx, 2), round(ty, 2)],
+                    })
+                    break
+
+    if new_items:
+        with live_commit(board, f"KiCad Pilot: fix {len(vias_added_log)} pour island(s) & {len(ties_added_log)} thermal tie(s)"):
+            board.create_items(new_items)
+        try:
+            if board.get_zones():
+                board.refill_zones()
+        except Exception:
+            pass
+
+    drc_after = _run_drc_json()
+    unconn_after = drc_after.get("unconnected_items") or []
+    starved_after = [v for v in (drc_after.get("violations") or []) if v.get("type") == "starved_thermal"]
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "vias_added": len(vias_added_log),
+            "ties_added": len(ties_added_log),
+            "vias": vias_added_log[:20],
+            "ties": ties_added_log[:20],
+            "unconnected_before": len(unconn_before),
+            "unconnected_after": len(unconn_after),
+            "starved_thermal_before": len(starved_before),
+            "starved_thermal_after": len(starved_after),
+            "undoable": True,
+        },
+        indent=2,
+    )
+
+
 ZONES_AND_3D_TOOLS = [
     get_board_outline,
     get_zones,
@@ -733,6 +1060,7 @@ ZONES_AND_3D_TOOLS = [
     add_keepout_zone,
     add_copper_pour,
     refill_zones,
+    fix_gnd_islands_and_thermals,
     delete_zones,
     stitch_gnd_vias,
     inspect_3d_models,

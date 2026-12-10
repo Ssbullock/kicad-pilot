@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from tools import ALL_TOOLS  # noqa: E402
-from tools.routing_and_rules import route_segments_batch  # noqa: E402
+from tools.routing_and_rules import pt_to_obb_dist, route_segments_batch, seg_to_obb_dist  # noqa: E402
 from tools.schematic_edit import add_schematic_wires_batch  # noqa: E402
 from tools.snapshots import MUTATING_KICAD_TOOLS, MUTATING_SCHEMATIC_TOOLS  # noqa: E402
 
@@ -80,3 +80,23 @@ def test_add_schematic_wires_batch_writes_all_wires_and_labels(tmp_path: Path) -
     assert res["labels_added"] == ["NET_A", "NET_B"]
     txt = sch.read_text(encoding="utf-8")
     assert '"NET_A"' in txt and '"NET_B"' in txt
+
+
+def test_rotated_pad_obb_avoids_usbc_false_collision() -> None:
+    """1.15 x 0.30 mm USB-C pads at 0.50 mm pitch must not false-collide on straight pad exit."""
+    # Adjacent pad centered at (0.0, 0.50), size 1.15 (X) x 0.30 (Y) -> hx=0.575, hy=0.15, deg=0
+    # Valid 0.20 mm trace (hw=0.10) exiting our pad at y=0.0 -> (0,0) to (2,0):
+    gap_valid = seg_to_obb_dist(0.0, 0.0, 2.0, 0.0, 0.0, 0.50, 0.575, 0.15, 0.0) - 0.10
+    assert abs(gap_valid - 0.25) < 1e-6  # 0.25 mm clear (old circular approx gave -0.175 mm false collision!)
+
+    # Same geometry rotated 90 deg (pad long axis along Y: hx=0.15, hy=0.575 at deg=0, or hx=0.575, hy=0.15 at deg=90):
+    gap_rot90 = seg_to_obb_dist(0.0, 0.0, 0.0, 2.0, 0.50, 0.0, 0.575, 0.15, 90.0) - 0.10
+    assert abs(gap_rot90 - 0.25) < 1e-6
+
+    # Real collision: trace passing at y=0.30 (only 0.05 mm edge-to-edge from pad edge at y=0.35):
+    gap_bad = seg_to_obb_dist(0.0, 0.30, 2.0, 0.30, 0.0, 0.50, 0.575, 0.15, 0.0) - 0.10
+    assert gap_bad < 0.0  # Real collision caught!
+
+    # Point-to-OBB check for via next to elongated pad:
+    assert abs(pt_to_obb_dist(0.0, 0.0, 0.0, 0.50, 0.575, 0.15, 0.0) - 0.35) < 1e-6
+

@@ -763,6 +763,7 @@ def fix_gnd_islands_and_thermals(
     from tools.design_rules import load_project_rules_dict
     from tools.ipc_client import KICAD_CLI, normalize_net_name, resolve_layer, resolve_net
     from tools.placement import _get_board_edge_bbox
+    from tools.routing_and_rules import pt_to_obb_dist, seg_to_obb_dist
 
     _, board = connect()
     try:
@@ -813,28 +814,31 @@ def fix_gnd_islands_and_thermals(
     unconn_before = drc_before.get("unconnected_items") or []
     starved_before = [v for v in (drc_before.get("violations") or []) if v.get("type") == "starved_thermal"]
 
-    # Snapshot all board copper obstacles for DRC-safe via & tie-track checks
-    all_pads: list[tuple[str, str, str, float, float, float, float, bool]] = []  # (net_norm, ref, pad_num, x, y, r, drill_r, is_npth)
+    # Snapshot all board copper obstacles for DRC-safe via & tie-track checks (exact rotated pad OBBs)
+    all_pads: list[tuple[str, str, str, float, float, float, float, float, float, bool]] = []
     for fp in board.get_footprints():
         if not fp.definition:
             continue
         fref = fp.reference_field.text.value if fp.reference_field else ""
+        fp_deg = float(fp.orientation.degrees) if hasattr(fp.orientation, "degrees") else float(fp.orientation)
         for p in fp.definition.pads:
             pn = normalize_net_name(p.net.name) if p.net and p.net.name else ""
             px, py = to_mm(p.position.x), to_mm(p.position.y)
             try:
                 sz = p.padstack.copper_layers[0].size
-                pr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+                hx, hy = to_mm(sz.x) * 0.5, to_mm(sz.y) * 0.5
             except Exception:
-                pr = 0.5
+                hx, hy = 0.5, 0.5
             dr = 0.0
             try:
                 dsz = p.padstack.drill.diameter
                 dr = max(to_mm(dsz.x), to_mm(dsz.y)) * 0.5
             except Exception:
                 pass
+            p_ori = getattr(p, "orientation", None)
+            p_deg = float(p_ori.degrees) if (p_ori is not None and hasattr(p_ori, "degrees")) else fp_deg
             is_npth = (not pn) and dr > 0.05
-            all_pads.append((pn, fref, str(p.number), px, py, max(pr, dr), dr, is_npth))
+            all_pads.append((pn, fref, str(p.number), px, py, max(hx, dr), max(hy, dr), dr, p_deg, is_npth))
 
     fcu_id = resolve_layer(board, "F.Cu")
     all_tracks: list[tuple[str, int, float, float, float, float, float]] = []
@@ -865,15 +869,14 @@ def fix_gnd_islands_and_thermals(
     def _via_ok(x: float, y: float, net_norm: str) -> bool:
         if not _inside_board(x, y):
             return False
-        for pn, _r, _pnum, opx, opy, opr, odr, is_npth in all_pads:
-            d = math.hypot(x - opx, y - opy)
+        for pn, _r, _pnum, opx, opy, ohx, ohy, odr, odeg, is_npth in all_pads:
             if is_npth:
-                if d < (odr + v_rad + eff_hole_clr + 0.06):
+                if math.hypot(x - opx, y - opy) < (odr + v_rad + eff_hole_clr + 0.06):
                     return False
             elif pn != net_norm:
-                if d < (opr + v_rad + eff_clr + 0.06):
+                if (pt_to_obb_dist(x, y, opx, opy, ohx, ohy, odeg) - v_rad) < (eff_clr + 0.06):
                     return False
-                if odr > 0.05 and d < (odr + v_drill_r + eff_hole_clr + 0.05):
+                if odr > 0.05 and math.hypot(x - opx, y - opy) < (odr + v_drill_r + eff_hole_clr + 0.05):
                     return False
         for vn, ovx, ovy, ovr in all_vias:
             d = math.hypot(x - ovx, y - ovy)
@@ -887,12 +890,13 @@ def fix_gnd_islands_and_thermals(
         return True
 
     def _tie_track_ok(p1: tuple[float, float], p2: tuple[float, float], net_norm: str, layer_id: int) -> bool:
-        for pn, _r, _pnum, opx, opy, opr, odr, is_npth in all_pads:
-            d = _pt_seg_dist(opx, opy, p1[0], p1[1], p2[0], p2[1])
-            if is_npth and d < (odr + tie_hw + eff_hole_clr + 0.04):
-                return False
-            if (not is_npth) and pn != net_norm and d < (opr + tie_hw + eff_clr + 0.04):
-                return False
+        for pn, _r, _pnum, opx, opy, ohx, ohy, odr, odeg, is_npth in all_pads:
+            if is_npth:
+                if _pt_seg_dist(opx, opy, p1[0], p1[1], p2[0], p2[1]) < (odr + tie_hw + eff_hole_clr + 0.04):
+                    return False
+            elif pn != net_norm:
+                if (seg_to_obb_dist(p1[0], p1[1], p2[0], p2[1], opx, opy, ohx, ohy, odeg) - tie_hw) < (eff_clr + 0.02):
+                    return False
         for vn, ovx, ovy, ovr in all_vias:
             if vn != net_norm and _pt_seg_dist(ovx, ovy, p1[0], p1[1], p2[0], p2[1]) < (ovr + tie_hw + eff_clr + 0.04):
                 return False
@@ -993,7 +997,7 @@ def fix_gnd_islands_and_thermals(
 
             # Find nearest same-net pad (different pad) or same-net via within 3.5 mm with clear F.Cu path
             cands: list[tuple[float, float, float]] = []
-            for pn, orf, opnum, opx, opy, _opr, _odr, is_npth in all_pads:
+            for pn, orf, opnum, opx, opy, _ohx, _ohy, _odr, _odeg, is_npth in all_pads:
                 if is_npth or pn != nk:
                     continue
                 if orf.lower() == fref.lower() and opnum == pnum:

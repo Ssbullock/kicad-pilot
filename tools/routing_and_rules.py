@@ -1241,6 +1241,63 @@ def delete_tracks_and_vias(
     )
 
 
+def pt_to_obb_dist(
+    px: float, py: float, cx: float, cy: float, hx: float, hy: float, deg: float
+) -> float:
+    """Exact Euclidean distance from point (px, py) to rotated rectangle centered at (cx, cy) with half-extents (hx, hy)."""
+    rad = math.radians(-deg)
+    c, s = math.cos(rad), math.sin(rad)
+    lx = (px - cx) * c + (py - cy) * s
+    ly = -(px - cx) * s + (py - cy) * c
+    dx = max(abs(lx) - hx, 0.0)
+    dy = max(abs(ly) - hy, 0.0)
+    return math.hypot(dx, dy)
+
+
+def seg_to_obb_dist(
+    sx: float, sy: float, ex: float, ey: float,
+    cx: float, cy: float, hx: float, hy: float, deg: float,
+) -> float:
+    """Exact Euclidean distance from segment (sx,sy)->(ex,ey) to rotated rectangle centered at (cx,cy)."""
+    rad = math.radians(-deg)
+    c, s = math.cos(rad), math.sin(rad)
+    ax = (sx - cx) * c + (sy - cy) * s
+    ay = -(sx - cx) * s + (sy - cy) * c
+    bx = (ex - cx) * c + (ey - cy) * s
+    by = -(ex - cx) * s + (ey - cy) * c
+    if (-hx <= ax <= hx and -hy <= ay <= hy) or (-hx <= bx <= hx and -hy <= by <= hy):
+        return 0.0
+
+    def _pt_seg(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+        vx, vy = x1 - x0, y1 - y0
+        l2 = vx * vx + vy * vy
+        if l2 <= 1e-12:
+            return math.hypot(px - x0, py - y0)
+        t = max(0.0, min(1.0, ((px - x0) * vx + (py - y0) * vy) / l2))
+        return math.hypot(px - (x0 + t * vx), py - (y0 + t * vy))
+
+    def _ccw(p, q, r):
+        return (r[1] - p[1]) * (q[0] - p[0]) > (q[1] - p[1]) * (r[0] - p[0])
+
+    def _ss(a0, a1, b0, b1) -> float:
+        if (_ccw(a0, b0, b1) != _ccw(a1, b0, b1)) and (_ccw(a0, a1, b0) != _ccw(a0, a1, b1)):
+            return 0.0
+        return min(
+            _pt_seg(a0[0], a0[1], b0[0], b0[1], b1[0], b1[1]),
+            _pt_seg(a1[0], a1[1], b0[0], b0[1], b1[0], b1[1]),
+            _pt_seg(b0[0], b0[1], a0[0], a0[1], a1[0], a1[1]),
+            _pt_seg(b1[0], b1[1], a0[0], a0[1], a1[0], a1[1]),
+        )
+
+    b_edges = (
+        ((-hx, -hy), (hx, -hy)),
+        ((hx, -hy), (hx, hy)),
+        ((hx, hy), (-hx, hy)),
+        ((-hx, hy), (-hx, -hy)),
+    )
+    return min(_ss((ax, ay), (bx, by), e0, e1) for e0, e1 in b_edges)
+
+
 def route_segments_batch(
     routes: list[dict[str, Any]],
     vias: list[dict[str, Any]] | None = None,
@@ -1361,12 +1418,13 @@ def route_segments_batch(
             )
             for v in board.get_vias()
         ]
-        ex_pads: list[tuple[str, str, str, int | None, float, float, float, float, bool]] = []
+        ex_pads: list[tuple[str, str, str, int | None, float, float, float, float, float, float, bool]] = []
         for fp in board.get_footprints():
             if not fp.definition:
                 continue
             fref = fp.reference_field.text.value if fp.reference_field else ""
             fp_lyr = int(fp.layer)
+            fp_deg = float(fp.orientation.degrees) if hasattr(fp.orientation, "degrees") else float(fp.orientation)
             for p in fp.definition.pads:
                 pn = normalize_net_name(p.net.name) if p.net and p.net.name else ""
                 ptype = getattr(getattr(p, "_proto", None), "type", None)
@@ -1375,16 +1433,18 @@ def route_segments_batch(
                 px, py = to_mm(p.position.x), to_mm(p.position.y)
                 try:
                     sz = p.padstack.copper_layers[0].size
-                    pr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+                    hx, hy = to_mm(sz.x) * 0.5, to_mm(sz.y) * 0.5
                 except Exception:
-                    pr = 0.4
+                    hx, hy = 0.4, 0.4
                 dr = 0.0
                 try:
                     dsz = p.padstack.drill.diameter
                     dr = max(to_mm(dsz.x), to_mm(dsz.y)) * 0.5
                 except Exception:
                     pass
-                ex_pads.append((pn, fref, str(p.number), None if is_pth else fp_lyr, px, py, max(pr, dr), dr, is_npth))
+                p_ori = getattr(p, "orientation", None)
+                p_deg = float(p_ori.degrees) if (p_ori is not None and hasattr(p_ori, "degrees")) else fp_deg
+                ex_pads.append((pn, fref, str(p.number), None if is_pth else fp_lyr, px, py, max(hx, dr), max(hy, dr), dr, p_deg, is_npth))
 
         for t_idx, (_tr, nk, lid, sx, sy, ex, ey, hw) in enumerate(created_tracks):
             for tn, tlid, tsx, tsy, tex, tey, thw in ex_tracks:
@@ -1396,14 +1456,14 @@ def route_segments_batch(
                 if vn != nk and _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) < (hw + ovr + eff_clr):
                     collisions.append({"kind": "track_vs_via", "route_seg": t_idx, "net": nk, "blocker_net": vn})
                     break
-            for pn, fref, pnum, plid, px, py, pr, dr, is_npth in ex_pads:
+            for pn, fref, pnum, plid, px, py, hx, hy, dr, p_deg, is_npth in ex_pads:
                 if plid is not None and plid != lid:
                     continue
                 if is_npth:
                     if _pt_seg_dist(px, py, sx, sy, ex, ey) < (hw + dr + eff_hole_clr):
                         collisions.append({"kind": "track_vs_npth", "route_seg": t_idx, "net": nk, "blocker": f"{fref}.{pnum}"})
                         break
-                elif pn != nk and _pt_seg_dist(px, py, sx, sy, ex, ey) < (hw + pr + eff_clr * 0.8):
+                elif pn != nk and (seg_to_obb_dist(sx, sy, ex, ey, px, py, hx, hy, p_deg) - hw) < eff_clr:
                     collisions.append({"kind": "track_vs_pad", "route_seg": t_idx, "net": nk, "blocker": f"{fref}.{pnum}[{pn}]"})
                     break
 
@@ -1416,12 +1476,12 @@ def route_segments_batch(
                 if vn != nk and math.hypot(vx - ovx, vy - ovy) < (vr + ovr + eff_clr):
                     collisions.append({"kind": "via_vs_via", "via": v_idx, "net": nk, "blocker_net": vn})
                     break
-            for pn, fref, pnum, _plid, px, py, pr, dr, is_npth in ex_pads:
-                d = math.hypot(vx - px, vy - py)
-                if is_npth and d < (vr + dr + eff_hole_clr):
-                    collisions.append({"kind": "via_vs_npth", "via": v_idx, "net": nk, "blocker": f"{fref}.{pnum}"})
-                    break
-                if (not is_npth) and pn != nk and d < (vr + pr + eff_clr):
+            for pn, fref, pnum, _plid, px, py, hx, hy, dr, p_deg, is_npth in ex_pads:
+                if is_npth:
+                    if math.hypot(vx - px, vy - py) < (vr + dr + eff_hole_clr):
+                        collisions.append({"kind": "via_vs_npth", "via": v_idx, "net": nk, "blocker": f"{fref}.{pnum}"})
+                        break
+                elif pn != nk and (pt_to_obb_dist(vx, vy, px, py, hx, hy, p_deg) - vr) < eff_clr:
                     collisions.append({"kind": "via_vs_pad", "via": v_idx, "net": nk, "blocker": f"{fref}.{pnum}[{pn}]"})
                     break
 

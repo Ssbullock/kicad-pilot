@@ -810,8 +810,11 @@ def _dock_in_frame(frame, pane_name: str, editor: str, toggle: bool = True) -> b
     pane = aui_mgr.GetPane(pane_name)
     if pane.IsOk():
         if toggle:
-            pane.Show(not pane.IsShown())
+            showing = not pane.IsShown()
+            pane.Show(showing)
             aui_mgr.Update()
+            if showing and isinstance(pane.window, AIChatWebPanel):
+                pane.window._finish_load(_is_server_up(), pane.window._initial_dark)
         return True
 
     panel = AIChatWebPanel(frame, editor=editor)

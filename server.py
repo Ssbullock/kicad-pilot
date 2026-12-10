@@ -141,9 +141,6 @@ def _cleanup_session_token_file() -> None:
             pass
 
 
-atexit.register(_cleanup_session_token_file)
-
-
 def _allowed_hosts() -> set[str]:
     hosts = {
         f"127.0.0.1:{PORT}",
@@ -2354,4 +2351,5 @@ app = Starlette(
 
 
 if __name__ == "__main__":
+    atexit.register(_cleanup_session_token_file)
     uvicorn.run(app, host=HOST, port=PORT, log_level="warning")

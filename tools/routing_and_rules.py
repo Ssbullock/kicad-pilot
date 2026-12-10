@@ -1372,7 +1372,15 @@ def route_segments_batch(
 
     for idx, vb in enumerate(vias or []):
         net_name = str(vb.get("net_name", "")).strip()
-        pts = vb.get("positions_mm") or []
+        pts = vb.get("positions_mm")
+        if not pts:
+            if "x_mm" in vb and "y_mm" in vb:
+                pts = [[vb["x_mm"], vb["y_mm"]]]
+            elif "pos_mm" in vb and len(vb["pos_mm"]) == 2:
+                pts = [vb["pos_mm"]]
+            else:
+                errors.append(f"vias[{idx}]: provide `positions_mm: [[x, y], ...]` or `x_mm`/`y_mm`.")
+                continue
         dia = float(vb.get("diameter_mm") or 0.6)
         drill = float(vb.get("drill_mm") or 0.3)
         net = resolve_net(board, net_name)

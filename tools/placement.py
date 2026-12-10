@@ -3170,9 +3170,17 @@ def inspect_subcircuit_context(
                 if not is_target and (not edge_bb or (bx0 <= ppx <= bx1 and by0 <= ppy <= by1)):
                     anchor_pts.append((ppx, ppy))
 
-    # Determine search box for nearby obstacles/zones/vias
+    # Determine search box for nearby obstacles/zones/vias:
+    # Prefer the on-board target footprints' bounding box when targets are already on-board;
+    # fall back to on-board ratsnest anchor centroid when targets are off-board.
+    onboard_target_bbs = [t["bbox_mm"] for t in targets_out if not t["offboard"]]
     if search_box_mm and len(search_box_mm) == 4:
         sx0, sy0, sx1, sy1 = [float(v) for v in search_box_mm]
+    elif onboard_target_bbs:
+        sx0 = min(b[0] for b in onboard_target_bbs) - margin_mm
+        sy0 = min(b[1] for b in onboard_target_bbs) - margin_mm
+        sx1 = max(b[2] for b in onboard_target_bbs) + margin_mm
+        sy1 = max(b[3] for b in onboard_target_bbs) + margin_mm
     elif anchor_pts:
         ax = sum(x for x, _ in anchor_pts) / len(anchor_pts)
         ay = sum(y for _, y in anchor_pts) / len(anchor_pts)

@@ -2402,7 +2402,7 @@ def move_group_and_reroute(
     group_nets = {n for n, refs in net_to_refs.items() if refs & group_set}
     internal_nets = {n for n in group_nets if net_to_refs[n].issubset(group_set)}
     zone_nets = {z.net.name for z in board.get_zones() if z.net and z.net.name}
-    plane_group_nets = {n for n in (group_nets - internal_nets) if n in zone_nets or "gnd" in n.lower()}
+    plane_group_nets = {n for n in (group_nets - internal_nets) if n in zone_nets}
     external_signal_nets = sorted(group_nets - internal_nets - plane_group_nets)
 
     all_tracks = [tr for tr in board.get_tracks() if isinstance(tr, Track)]
@@ -2683,12 +2683,11 @@ def move_group_and_reroute(
         )
         if has_track:
             continue
-        in_corridor = _in_local_box(vx, vy)
         collides = any(
             pad_net != vn and math.hypot(vx - px, vy - py) < (pad_r + vr + clearance_mm + 0.35)
             for pad_net, px, py, pad_r, _is_th, _fp_layer in moved_pads_after_info
         )
-        if collides or in_corridor:
+        if collides:
             stitch_remove_vias.append(v)
             stitching_vias_removed += 1
 

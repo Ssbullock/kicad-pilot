@@ -873,10 +873,11 @@ def fix_gnd_islands_and_thermals(
             if is_npth:
                 if math.hypot(x - opx, y - opy) < (odr + v_rad + eff_hole_clr + 0.06):
                     return False
-            elif pn != net_norm:
-                if (pt_to_obb_dist(x, y, opx, opy, ohx, ohy, odeg) - v_rad) < (eff_clr + 0.06):
-                    return False
+            else:
+                # Never drop a via on top of ANY PTH drill hole (even same-net!)
                 if odr > 0.05 and math.hypot(x - opx, y - opy) < (odr + v_drill_r + eff_hole_clr + 0.05):
+                    return False
+                if pn != net_norm and (pt_to_obb_dist(x, y, opx, opy, ohx, ohy, odeg) - v_rad) < (eff_clr + 0.06):
                     return False
         for vn, ovx, ovy, ovr in all_vias:
             d = math.hypot(x - ovx, y - ovy)

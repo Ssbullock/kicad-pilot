@@ -679,19 +679,20 @@ def get_mcu_pin_constraints(reference: str, refresh: bool = False) -> str:
         ext_vals = " ".join(v for _, v in ext_conns)
 
         reasons: list[str] = []
-        if prof.get("power") or re.search(r"^(GND|3V3|\+3\.?3V|\+5V|\+12V|VBUS|VCC|VDD)$", net, re.IGNORECASE):
+        bare_net = net.lstrip("/")
+        if prof.get("power") or re.search(r"^(GND|AGND|DGND|PGND|3V3|\+?3\.?3V|\+?5V|\+?12V|VBUS|VCC|VDD|VBAT|VCAP\d*)$", bare_net, re.IGNORECASE):
             reasons.append("power_or_ground")
-        if prof.get("en_reset"):
+        if prof.get("en_reset") or (not is_nc and re.search(r"^(EN|NRST|RST|RESET|ESP_EN)$", bare_net, re.IGNORECASE)):
             reasons.append("chip_enable_or_reset")
-        if prof.get("strapping"):
+        if prof.get("strapping") or (not is_nc and re.search(r"^(BOOT\d*|GPIO0|IO0|GPIO9|STRAPPING)$", bare_net, re.IGNORECASE)):
             reasons.append("datasheet_strapping_boot_pin")
-        if prof.get("usb") or (not is_nc and re.search(r"\bUSB|(?<![A-Za-z])D[\+\-](?![A-Za-z0-9])", net, re.IGNORECASE)):
+        if prof.get("usb") or (not is_nc and re.search(r"\bUSB|(?<![A-Za-z])D[\+\-](?![A-Za-z0-9])", bare_net, re.IGNORECASE)):
             reasons.append("fixed_usb_interface")
         if prof.get("flash_psram"):
             reasons.append("datasheet_flash_or_psram_reserved")
-        if prof.get("uart0_console"):
-            reasons.append("uart0_boot_console")
-        if prof.get("xtal") or any(r.upper().startswith(("Y", "X")) for r in ext_refs):
+        if prof.get("uart0_console") or (not is_nc and re.search(r"^(TXD0|RXD0|ESP_TX|ESP_RX|SWDIO|SWCLK|SWO|JTAG_.*)$", bare_net, re.IGNORECASE)):
+            reasons.append("uart0_or_debug_interface")
+        if prof.get("xtal") or any(r.upper().startswith(("Y", "X")) for r in ext_refs) or (not is_nc and re.search(r"^(XTAL|OSC|PH0|PH1|PC14|PC15)", bare_net, re.IGNORECASE)):
             reasons.append("crystal_oscillator")
         if prof.get("input_only"):
             reasons.append("input_only_pin")
@@ -700,12 +701,18 @@ def get_mcu_pin_constraints(reference: str, refresh: bool = False) -> str:
             reasons.append(f"wired_to_switch({','.join(sw_list)})")
         if not is_nc and net.startswith("Net-("):
             reasons.append("unlabeled_direct_schematic_wire")
-        elif not is_nc and sch_labels_near and net.lstrip("/") not in sch_labels_near and not prof.get("power"):
+        elif not is_nc and sch_labels_near and bare_net not in sch_labels_near and not prof.get("power"):
             reasons.append("no_local_schematic_label_near_symbol")
 
         is_adc1 = bool(prof.get("adc1"))
         is_adc2 = bool(prof.get("adc2"))
-        is_gpio = bool(prof.get("is_gpio")) or bool(re.match(r"^(GPIO|IO|P[A-H]|GP)\d+$", pname, re.IGNORECASE))
+        # When no PDF datasheet pin profile is cached (e.g. PCB-only board), allow non-locked named signal nets
+        # to participate in general_digital_gpio while clearly flagging `datasheet_verified: false`.
+        is_gpio = (
+            bool(prof.get("is_gpio"))
+            or bool(re.match(r"^(GPIO|IO|P[A-H]|GP)\d+$", pname, re.IGNORECASE))
+            or (not pin_profiles and not is_nc and not reasons)
+        )
 
         # Detect whether this connected net requires ADC1 (analog sensing / Wi-Fi-safe ADC)
         needs_adc1 = False
@@ -749,11 +756,12 @@ def get_mcu_pin_constraints(reference: str, refresh: bool = False) -> str:
     if digital_group:
         swappable_groups["general_digital_gpio"] = digital_group
 
+    meta_info = ds.get("meta") or {}
     return json.dumps(
         {
             "status": "ok",
             "reference": reference,
-            "mpn": (ds.get("entry") or {}).get("mpn") or "",
+            "mpn": (ds.get("entry") or {}).get("mpn") or meta_info.get("mpn") or meta_info.get("value") or "",
             "datasheet_verified": bool(ds.get("ok")),
             "datasheet_pdf": ds.get("pdf_path"),
             "datasheet_cache_source": ds.get("cached"),

@@ -224,6 +224,15 @@ def main() -> None:
                                     fp.Value().SetVisible(bool(it["val_visible"]))
                                 except Exception:
                                     pass
+                            pad_nets = it.get("pad_nets")
+                            if isinstance(pad_nets, dict):
+                                for pad in fp.Pads():
+                                    pnum = str(pad.GetNumber())
+                                    if pnum in pad_nets:
+                                        nn = str(pad_nets[pnum] or "")
+                                        ni = board.FindNet(nn) if nn else board.FindNet(0)
+                                        if ni is not None:
+                                            pad.SetNet(ni)
                             updated += 1
                     elif kind == "track":
                         tr = trks.get(uid)

@@ -314,10 +314,13 @@ def analyze_pin_swaps(
                 if not pnum:
                     continue
                 if pnum in locked_by_pin:
-                    locked_skipped.append(
-                        {"pin": pnum, "name": pads_by_num[pnum]["name"], "net": pads_by_num[pnum]["net"], "reasons": locked_by_pin[pnum]}
-                    )
-                    continue
+                    reasons = locked_by_pin[pnum]
+                    # For explicit user swappable_groups on unverified boards, don't block solely on `non_gpio_pin`
+                    if not (reasons == ["non_gpio_pin"] and not ds_constraints.get("datasheet_verified")):
+                        locked_skipped.append(
+                            {"pin": pnum, "name": pads_by_num[pnum]["name"], "net": pads_by_num[pnum]["net"], "reasons": reasons}
+                        )
+                        continue
                 if _matches_target(pnum):
                     resolved_nums.append(pnum)
             if len(resolved_nums) >= 2:
@@ -652,35 +655,47 @@ def _extract_gnd_filled_polygons(pcb_text: str) -> dict[str, list[list[tuple[flo
 
 
 def _prune_dangling_track_stubs(board, net_names: set[str]) -> int:
-    """Remove dangling 1-end signal track stubs left on `net_names` after partial rip-and-reroute.
+    """Remove only tiny dangling 1-end leaf stubs (<= 0.8 mm) left on `net_names` after partial rip-and-reroute.
 
-    NEVER touches power rails (+12V, +5V, +3.3V, GND) or wide power traces (>= 0.5mm), and uses
-    true copper-overlap tolerance `(w1 + w2) * 0.45` so thick junctions are never misclassified as dangling.
+    Uses exact rotated pad OBBs (`pt_to_obb_dist`) and never cascade-deletes routed trunks or power rails.
     """
     if not net_names:
         return 0
+    from tools.routing_and_rules import pt_to_obb_dist
+
     _pwr_re = re.compile(r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|vcc|vdd|vbat|vbus|vin|vout|gnd.*)$", re.IGNORECASE)
     aff_lower = {n.lower() for n in net_names if n and not _pwr_re.match(n.strip())}
     if not aff_lower:
         return 0
 
-    # Layer-aware pad anchors: (px, py, rad, pad_layer_or_None) — SMD pads ONLY anchor tracks on their own copper layer!
+    # Layer-aware rotated pad OBB anchors: (cx, cy, hx, hy, deg, pad_layer_or_None)
     f_cu_id = resolve_layer(board, "F.Cu")
-    pad_anchors: dict[str, list[tuple[float, float, float, int | None]]] = {}
+    pad_anchors: dict[str, list[tuple[float, float, float, float, float, int | None]]] = {}
     for fp in board.get_footprints():
         if not fp.definition:
             continue
         fp_layer = int(fp.layer) if hasattr(fp, "layer") else f_cu_id
+        fp_deg = float(fp.orientation.degrees) if getattr(fp, "orientation", None) else 0.0
         for p in fp.definition.pads:
             nn = p.net.name.lower() if p.net and p.net.name else ""
             if nn not in aff_lower:
                 continue
             px, py = to_mm(p.position.x), to_mm(p.position.y)
+            pw = ph = 0.8
             try:
-                sz = p.padstack.copper_layers[0].size
-                rad = max(to_mm(sz.x), to_mm(sz.y)) * 0.5 + 0.15
+                if hasattr(p, "size") and p.size:
+                    pw, ph = to_mm(p.size.x), to_mm(p.size.y)
+                elif getattr(p, "padstack", None) and getattr(p.padstack, "copper_layers", None):
+                    sz = p.padstack.copper_layers[0].size
+                    pw, ph = to_mm(sz.x), to_mm(sz.y)
             except Exception:
-                rad = 0.55
+                pass
+            p_deg = fp_deg
+            try:
+                if getattr(p, "orientation", None):
+                    p_deg = float(p.orientation.degrees)
+            except Exception:
+                pass
             is_pth = False
             try:
                 pt_s = str(p.pad_type or "").upper()
@@ -689,7 +704,7 @@ def _prune_dangling_track_stubs(board, net_names: set[str]) -> int:
                 )
             except Exception:
                 is_pth = False
-            pad_anchors.setdefault(nn, []).append((px, py, max(rad, 0.35), None if is_pth else fp_layer))
+            pad_anchors.setdefault(nn, []).append((px, py, max(pw, 0.3) * 0.5, max(ph, 0.3) * 0.5, p_deg, None if is_pth else fp_layer))
 
     via_anchors: dict[str, list[tuple[float, float, float]]] = {}
     for v in board.get_vias():
@@ -714,7 +729,7 @@ def _prune_dangling_track_stubs(board, net_names: set[str]) -> int:
         nn = tr.net.name.lower()
         if nn not in aff_lower:
             continue
-        w = to_mm(tr.width)
+        w = to_mm(tr.width) if tr.width else 0.2
         if w >= 0.95:
             continue
         by_key.setdefault((nn, int(tr.layer)), []).append(
@@ -723,41 +738,29 @@ def _prune_dangling_track_stubs(board, net_names: set[str]) -> int:
 
     to_remove: list[Track] = []
     for (nn, tr_layer), segs in by_key.items():
-        pads = pad_anchors.get(nn) or []
+        pads = [a for a in (pad_anchors.get(nn) or []) if a[5] is None or a[5] == tr_layer]
         vias = via_anchors.get(nn) or []
-        alive = list(segs)
-        changed = True
-        while changed and alive:
-            changed = False
-            next_alive = []
-            for idx, item in enumerate(alive):
-                tr, x1, y1, x2, y2, w1 = item
-                ok_both = True
-                for px, py in ((x1, y1), (x2, y2)):
-                    anchored = any(
-                        (plyr is None or plyr == tr_layer) and math.hypot(px - ax, py - ay) <= (ar + w1 * 0.5)
-                        for ax, ay, ar, plyr in pads
-                    )
-                    if not anchored:
-                        anchored = any(math.hypot(px - vx, py - vy) <= (vr + w1 * 0.5) for vx, vy, vr in vias)
-                    if not anchored:
-                        for jdx, oitem in enumerate(alive):
-                            if jdx == idx:
-                                continue
-                            _, ox1, oy1, ox2, oy2, w2 = oitem
-                            tol = max(0.09, (w1 + w2) * 0.45)
-                            if _pt_seg_dist(px, py, ox1, oy1, ox2, oy2) <= tol:
-                                anchored = True
-                                break
-                    if not anchored:
-                        ok_both = False
-                        break
-                if ok_both:
-                    next_alive.append(item)
-                else:
-                    to_remove.append(tr)
-                    changed = True
-            alive = next_alive
+
+        def _anchored(px: float, py: float, idx: int, w1: float) -> bool:
+            for cx, cy, hx, hy, deg, _ in pads:
+                if pt_to_obb_dist(px, py, cx, cy, hx, hy, deg) <= 0.12 + w1 * 0.5:
+                    return True
+            if any(math.hypot(px - vx, py - vy) <= (vr + w1 * 0.5) for vx, vy, vr in vias):
+                return True
+            for jdx, (_, ox1, oy1, ox2, oy2, w2) in enumerate(segs):
+                if jdx == idx:
+                    continue
+                tol = max(0.09, (w1 + w2) * 0.45)
+                if _pt_seg_dist(px, py, ox1, oy1, ox2, oy2) <= tol:
+                    return True
+            return False
+
+        # Single non-cascading pass: only prune short leaf stubs (<= 0.8 mm) with a floating end
+        for idx, (tr, x1, y1, x2, y2, w1) in enumerate(segs):
+            if math.hypot(x2 - x1, y2 - y1) > 0.8:
+                continue
+            if not _anchored(x1, y1, idx, w1) or not _anchored(x2, y2, idx, w1):
+                to_remove.append(tr)
 
     if to_remove:
         with live_commit(board, f"KiCad Pilot Co-Design: prune {len(to_remove)} dangling stub(s)"):
@@ -1002,7 +1005,11 @@ def commit_staged_schematic_swap(reference: str, net_swap_map: dict[str, str]) -
 
 
 def _nudge_blocking_gnd_vias(board, reference: str, target_pins: set[str]) -> int:
-    """Nudge standalone GND stitching vias that sit right in the pin-escape corridor of `reference`."""
+    """Safely nudge standalone GND stitching vias in the pin-escape corridor only if a collision-free site exists."""
+    from tools.autoroute import _pt_seg_dist
+    from tools.placement import _get_board_edge_bbox
+    from tools.routing_and_rules import pt_to_obb_dist
+
     fp = fp_by_ref(board).get(reference)
     if fp is None or not fp.definition:
         return 0
@@ -1014,33 +1021,85 @@ def _nudge_blocking_gnd_vias(board, reference: str, target_pins: set[str]) -> in
     if not pin_pts:
         return 0
 
-    # Identify GND vias that are NOT endpoints of any GND track (pure stitching vias)
+    edge_bb = _get_board_edge_bbox(board)
+    all_tracks = [t for t in board.get_tracks() if isinstance(t, Track)]
     gnd_track_pts: list[tuple[float, float]] = []
-    for tr in board.get_tracks():
-        if isinstance(tr, Track) and tr.net and tr.net.name == "GND":
-            gnd_track_pts.append((to_mm(tr.start.x), to_mm(tr.start.y)))
-            gnd_track_pts.append((to_mm(tr.end.x), to_mm(tr.end.y)))
+    foreign_tracks: list[tuple[float, float, float, float, float]] = []
+    for tr in all_tracks:
+        sx, sy = to_mm(tr.start.x), to_mm(tr.start.y)
+        ex, ey = to_mm(tr.end.x), to_mm(tr.end.y)
+        w = to_mm(tr.width) if tr.width else 0.2
+        if tr.net and tr.net.name == "GND":
+            gnd_track_pts.append((sx, sy))
+            gnd_track_pts.append((ex, ey))
+        else:
+            foreign_tracks.append((sx, sy, ex, ey, w * 0.5))
+
+    all_vias = list(board.get_vias())
+    other_pads: list[tuple[float, float, float, float, float]] = []
+    for ofp in board.get_footprints():
+        if not ofp.definition:
+            continue
+        fdeg = float(ofp.orientation.degrees) if getattr(ofp, "orientation", None) else 0.0
+        for p in ofp.definition.pads:
+            px, py = to_mm(p.position.x), to_mm(p.position.y)
+            pw = ph = 0.6
+            try:
+                if hasattr(p, "size") and p.size:
+                    pw, ph = to_mm(p.size.x), to_mm(p.size.y)
+                elif getattr(p, "padstack", None) and getattr(p.padstack, "copper_layers", None):
+                    sz = p.padstack.copper_layers[0].size
+                    pw, ph = to_mm(sz.x), to_mm(sz.y)
+            except Exception:
+                pass
+            other_pads.append((px, py, max(pw, 0.2) * 0.5, max(ph, 0.2) * 0.5, fdeg))
+
+    def _site_clear(nx: float, ny: float, v_rad: float, self_via: Via, clr: float = 0.25) -> bool:
+        if edge_bb:
+            bx0, by0, bx1, by1 = edge_bb
+            if nx < bx0 + v_rad + 0.4 or nx > bx1 - v_rad - 0.4 or ny < by0 + v_rad + 0.4 or ny > by1 - v_rad - 0.4:
+                return False
+        for sx, sy, ex, ey, hw in foreign_tracks:
+            if _pt_seg_dist(nx, ny, sx, sy, ex, ey) < v_rad + hw + clr:
+                return False
+        for ov in all_vias:
+            if ov is self_via:
+                continue
+            ov_r = (to_mm(ov.diameter) if hasattr(ov, "diameter") and ov.diameter else 0.6) * 0.5
+            if math.hypot(nx - to_mm(ov.position.x), ny - to_mm(ov.position.y)) < v_rad + ov_r + clr:
+                return False
+        for px, py, hx, hy, deg in other_pads:
+            if pt_to_obb_dist(nx, ny, px, py, hx, hy, deg) < v_rad + clr:
+                return False
+        return True
 
     to_move: list[Via] = []
     cx = sum(x for x, _ in pin_pts) / len(pin_pts)
     cy = sum(y for _, y in pin_pts) / len(pin_pts)
-    for v in board.get_vias():
+    for v in all_vias:
         if not v.net or v.net.name != "GND":
             continue
         vx, vy = to_mm(v.position.x), to_mm(v.position.y)
-        # Only touch vias sitting directly in the tight 1.0..4.5mm escape band of swapped pins
+        v_rad = (to_mm(v.diameter) if hasattr(v, "diameter") and v.diameter else 0.6) * 0.5
         min_d = min(math.hypot(vx - px, vy - py) for px, py in pin_pts)
         if not (0.9 <= min_d <= 4.2):
             continue
         if any(math.hypot(vx - tx, vy - ty) < 0.35 for tx, ty in gnd_track_pts):
             continue
-        # Nudge radially outward by 1.4mm away from the swapped pin centroid
-        dx, dy = vx - cx, vy - cy
-        norm = math.hypot(dx, dy) or 1.0
-        nx = round(vx + 1.4 * (dx / norm), 3)
-        ny = round(vy + 1.4 * (dy / norm), 3)
-        v.position = Vector2.from_xy_mm(nx, ny)
-        to_move.append(v)
+        base_ang = math.atan2(vy - cy, vx - cx)
+        placed = False
+        for dist in (1.2, 1.5, 1.9):
+            for deg_off in (0.0, 25.0, -25.0, 50.0, -50.0):
+                ang = base_ang + math.radians(deg_off)
+                nx = round(vx + dist * math.cos(ang), 3)
+                ny = round(vy + dist * math.sin(ang), 3)
+                if _site_clear(nx, ny, v_rad, v):
+                    v.position = Vector2.from_xy_mm(nx, ny)
+                    to_move.append(v)
+                    placed = True
+                    break
+            if placed:
+                break
 
     if to_move:
         with live_commit(board, f"KiCad Pilot Co-Design: nudge {len(to_move)} corridor GND via(s)"):

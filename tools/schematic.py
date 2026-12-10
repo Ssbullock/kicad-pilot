@@ -101,8 +101,33 @@ def _find_project_schematics() -> tuple[Path | None, list[Path]]:
         return None, []
 
     sheets = sorted(proj_dir.glob("*.kicad_sch"))
-    root = next((p for p in sheets if stem and p.stem == stem), sheets[0] if sheets else None)
-    return root, sheets
+    if not sheets:
+        return None, []
+    root = next((p for p in sheets if stem and p.stem == stem), sheets[0])
+    # If root matches the active board stem, scope strictly to root + its hierarchical sub-sheets
+    # so sibling backups/copies (e.g. `01_clean.kicad_sch`, `backup.kicad_sch`) are NEVER mutated!
+    if stem and root.stem == stem:
+        ordered: list[Path] = []
+        seen: set[Path] = set()
+        queue: list[Path] = [root]
+        while queue:
+            cur = queue.pop(0)
+            if cur in seen or not cur.exists():
+                continue
+            seen.add(cur)
+            ordered.append(cur)
+            try:
+                raw = cur.read_text(encoding="utf-8", errors="replace")
+                for m in re.finditer(r'\(property\s+"Sheetfile"\s+"([^"]+)"', raw):
+                    child = (cur.parent / m.group(1)).resolve()
+                    if child.exists() and child not in seen:
+                        queue.append(child)
+            except Exception:
+                pass
+        return root, ordered
+    # Otherwise put root first
+    ordered_all = [root] + [p for p in sheets if p != root]
+    return root, ordered_all
 
 
 def _extract_schematic_data(sch_path: Path) -> dict[str, Any]:

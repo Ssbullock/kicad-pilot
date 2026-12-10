@@ -301,7 +301,7 @@ class HeadlessBoard:
         return self._bboxes.get(uid)
 
     # --- Mutations ---
-    def update_items(self, items: Sequence[Any]) -> None:
+    def update_items(self, items: Sequence[Any]) -> list[Any]:
         payload = []
         for it in items:
             uid = getattr(getattr(it, "id", None), "value", "")
@@ -323,6 +323,11 @@ class HeadlessBoard:
                     rec["ref_visible"] = bool(it.reference_field.visible)
                 if it.value_field:
                     rec["val_visible"] = bool(it.value_field.visible)
+                if it.definition and it.definition.pads:
+                    rec["pad_nets"] = {
+                        str(p.number): (p.net.name if p.net and p.net.name else "")
+                        for p in it.definition.pads
+                    }
                 payload.append(rec)
             elif isinstance(it, Track):
                 payload.append({
@@ -347,6 +352,7 @@ class HeadlessBoard:
         if payload:
             self._call({"op": "update_items", "items": payload})
             self._invalidate()
+        return list(items)
 
     def create_items(self, items: Sequence[Any]) -> list[Any]:
         payload = []

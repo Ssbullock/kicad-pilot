@@ -40,6 +40,7 @@ from tools.design_rules import (
     compute_drc_delta,
     load_project_rules_dict,
     resolve_net_rule,
+    run_drc_cached,
     snapshot_drc_signatures,
 )
 from tools.ipc_client import (
@@ -139,24 +140,23 @@ def _parse_pcb_segments_and_vias(pcb_path: Path):
 
 
 def _count_short_cross_drc(pcb_path: Path) -> tuple[int, int, list[dict[str, Any]]]:
-    """Fast kicad-cli DRC count of severe copper errors (shorting_items, tracks_crossing)."""
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
-        out_json = Path(tf.name)
-    try:
-        subprocess.run(
-            [KICAD_CLI, "pcb", "drc", "--format", "json", "--severity-error", "-o", str(out_json), str(pcb_path)],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        rep = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
-    except Exception:
-        return (0, 0, [])
-    finally:
-        out_json.unlink(missing_ok=True)
+    """Fast cached DRC count of severe copper errors (shorting_items, tracks_crossing)."""
+    shorts, crossings, _clearances, samples = _count_copper_drc(pcb_path)
+    return (shorts, crossings, samples)
+
+
+def _count_copper_drc(pcb_path: Path) -> tuple[int, int, int, list[dict[str, Any]]]:
+    """Cached DRC count of copper errors (shorting_items, tracks_crossing, clearance)."""
+    shorts, crossings, clearances, _unconn_by_net, samples = _snapshot_copper_gate(pcb_path)
+    return (shorts, crossings, clearances, samples)
+
+
+def _snapshot_copper_gate(pcb_path: Path) -> tuple[int, int, int, dict[str, int], list[dict[str, Any]]]:
+    """Cached DRC snapshot of copper errors AND per-net unconnected counts for atomic post-merge gating."""
+    rep = run_drc_cached(pcb_path, timeout=45)
     shorts = 0
     crossings = 0
+    clearances = 0
     samples: list[dict[str, Any]] = []
     for v in rep.get("violations") or []:
         if v.get("severity") != "error":
@@ -166,9 +166,11 @@ def _count_short_cross_drc(pcb_path: Path) -> tuple[int, int, list[dict[str, Any
             shorts += 1
         elif vt == "tracks_crossing":
             crossings += 1
+        elif vt == "clearance":
+            clearances += 1
         else:
             continue
-        if len(samples) < 8:
+        if len(samples) < 10:
             samples.append(
                 {
                     "type": vt,
@@ -176,7 +178,17 @@ def _count_short_cross_drc(pcb_path: Path) -> tuple[int, int, list[dict[str, Any
                     "items": [it.get("description", "") for it in (v.get("items") or [])[:2]],
                 }
             )
-    return (shorts, crossings, samples)
+    unconn_by_net: dict[str, int] = {}
+    for item in rep.get("unconnected_items") or []:
+        net_label = ""
+        for sub in item.get("items") or []:
+            sd = str(sub.get("description", ""))
+            if "[" in sd and "]" in sd:
+                net_label = sd.split("[")[-1].split("]")[0].strip()
+                break
+        if net_label:
+            unconn_by_net[net_label] = unconn_by_net.get(net_label, 0) + 1
+    return (shorts, crossings, clearances, unconn_by_net, samples)
 
 
 def _inject_routed_diff_into_live_board(
@@ -314,17 +326,26 @@ def _inject_routed_diff_into_live_board(
                     to_remove.append(v)
                     rem_v_pool.pop(matched_idx)
 
-    # Snap newly created track endpoints within newly created same-net via radius to exact via center
+    # Snap newly created track endpoints within newly created OR existing same-net via annular ring
+    # (+0.25 mm margin) directly to exact via center so A* never leaves tangential via-rim grazes!
     vias_by_net_lower: dict[str, list[tuple[float, float, float]]] = {}
     for nname, vx, vy, size, _drill in new_vias:
-        vias_by_net_lower.setdefault(nname.lower(), []).append((vx, vy, max(size * 0.5, 0.25)))
+        vias_by_net_lower.setdefault(nname.lower(), []).append((vx, vy, max(size * 0.5 + 0.25, 0.50)))
+    for v_ex in board.get_vias():
+        if v_ex.net and v_ex.net.name and _is_allowed(v_ex.net.name):
+            vias_by_net_lower.setdefault(v_ex.net.name.lower(), []).append(
+                (to_mm(v_ex.position.x), to_mm(v_ex.position.y), max(to_mm(v_ex.diameter) * 0.5 + 0.25, 0.50))
+            )
 
     def _snap_to_via(nname: str, x: float, y: float) -> tuple[float, float]:
-        for vx, vy, vrad in vias_by_net_lower.get(nname.lower(), ()):
+        best_pt = (x, y)
+        best_d = 999.0
+        for vx, vy, snap_r in vias_by_net_lower.get(nname.lower(), ()):
             d = math.hypot(x - vx, y - vy)
-            if 0.001 < d <= vrad:
-                return (vx, vy)
-        return (x, y)
+            if 0.001 < d <= snap_r and d < best_d:
+                best_d = d
+                best_pt = (vx, vy)
+        return best_pt
 
     to_create: list[Any] = []
     net_cache: dict[str, Any] = {}
@@ -370,19 +391,7 @@ def get_unrouted_nets() -> str:
     """List all unrouted / partially unconnected nets (open airwires) on the live board without saving to disk."""
     _, board = connect()
     with temp_board_snapshot(board) as pcb_path:
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
-            out_json = Path(tf.name)
-        try:
-            subprocess.run(
-                [KICAD_CLI, "pcb", "drc", "--format", "json", "--severity-all", "-o", str(out_json), str(pcb_path)],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            rep = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
-        finally:
-            out_json.unlink(missing_ok=True)
+        rep = run_drc_cached(pcb_path)
 
     unconnected = rep.get("unconnected_items") or []
     by_net: dict[str, list[dict[str, Any]]] = {}
@@ -400,15 +409,59 @@ def get_unrouted_nets() -> str:
                 net_label = sd.split(" on ")[-1].strip().strip("'\"")
         by_net.setdefault(net_label, []).append({"description": desc, "endpoints": pts})
 
-    return json.dumps(
-        {
-            "board": board.name,
-            "unrouted_airwire_count": len(unconnected),
-            "unrouted_nets": sorted(by_net.keys()),
-            "details": by_net,
-        },
-        indent=2,
-    )
+    # When GND has disconnected copper pour islands (KiCad reports zone origin x0,y0 for both endpoints),
+    # report actual isolated polygon centroids + bboxes so the agent can stitch them in 1 call!
+    isolated_gnd_islands: list[dict[str, Any]] = []
+    if any(
+        net_k.upper() == "GND" and any(ep.get("item", "").startswith("Zone ") for d in dets for ep in d.get("endpoints", []))
+        for net_k, dets in by_net.items()
+    ):
+        try:
+            from tools.codesign import _extract_gnd_filled_polygons, _point_in_poly
+            with temp_board_snapshot(board) as pcb_path_z:
+                pcb_text_z = pcb_path_z.read_text(encoding="utf-8", errors="replace") if pcb_path_z.exists() else ""
+            if pcb_text_z:
+                gnd_ties: list[tuple[float, float]] = []
+                for ofp in board.get_footprints():
+                    if not ofp.definition:
+                        continue
+                    for p in ofp.definition.pads:
+                        if p.net and p.net.name.upper() == "GND":
+                            try:
+                                if p.pad_type and "PTH" in str(p.pad_type):
+                                    gnd_ties.append((to_mm(p.position.x), to_mm(p.position.y)))
+                            except Exception:
+                                pass
+                for v in board.get_vias():
+                    if v.net and v.net.name.upper() == "GND":
+                        gnd_ties.append((to_mm(v.position.x), to_mm(v.position.y)))
+                polys_by_layer = _extract_gnd_filled_polygons(pcb_text_z)
+                for lyr_n, polys in polys_by_layer.items():
+                    for poly in polys:
+                        xs = [p[0] for p in poly]
+                        ys = [p[1] for p in poly]
+                        minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+                        if any(minx <= tx <= maxx and miny <= ty <= maxy and _point_in_poly(tx, ty, poly) for tx, ty in gnd_ties):
+                            continue
+                        isolated_gnd_islands.append(
+                            {
+                                "layer": lyr_n,
+                                "center_mm": [round(0.5 * (minx + maxx), 2), round(0.5 * (miny + maxy), 2)],
+                                "bbox_mm": [round(minx, 2), round(miny, 2), round(maxx, 2), round(maxy, 2)],
+                            }
+                        )
+        except Exception:
+            pass
+
+    payload: dict[str, Any] = {
+        "board": board.name,
+        "unrouted_airwire_count": len(unconnected),
+        "unrouted_nets": sorted(by_net.keys()),
+        "details": by_net,
+    }
+    if isolated_gnd_islands:
+        payload["isolated_gnd_islands"] = isolated_gnd_islands[:15]
+    return json.dumps(payload, indent=2)
 
 
 def _diagnose_unrouted_endpoints(
@@ -733,23 +786,31 @@ def diagnose_unrouted_net(net_name: str = "") -> str:
     )
 
 
-def _auto_signal_layers(board) -> list[str]:
-    """Return usable copper signal layers (auto-including non-plane inner signal layers on >=4L boards)."""
+_PLANE_POWER_RE = re.compile(
+    r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|\+?batt|vcc|vdd|vbat|vbus|vin|vout|gnd.*|agnd|dgnd|pgnd|vss)$",
+    re.IGNORECASE,
+)
+
+
+def _detect_poured_plane_layers(board) -> set[str]:
+    """Identify inner copper layers whose aggregate poured zone area covers >= 25% of the board.
+
+    Handles both single full-board planes (e.g. GND) AND split multi-net power planes
+    (e.g. In1.Cu holding +BATT + VSU + VSW + VSV on a 4-layer motor controller).
+    """
     try:
         n_cu = int(board.get_copper_layer_count())
     except Exception:
-        n_cu = 2
+        return set()
     if n_cu <= 2:
-        return ["F.Cu", "B.Cu"]
-
-    # Determine full-board plane layers (zones covering >45% of board area) vs signal inner layers
-    inner_names = [f"In{i}.Cu" for i in range(1, n_cu - 1)]
+        return set()
+    inner_names = {f"In{i}.Cu" for i in range(1, n_cu - 1)}
     plane_layers: set[str] = set()
-    signal_track_layers: set[str] = set()
     try:
         from tools.ipc_client import get_board_bounds_mm
         bx0, by0, bx1, by1 = get_board_bounds_mm(board)
         b_area = max((bx1 - bx0) * (by1 - by0), 1.0)
+        area_by_layer: dict[str, float] = {}
         for z in board.get_zones():
             znet = z.net.name if getattr(z, "net", None) and z.net.name else ""
             if not znet:
@@ -758,22 +819,107 @@ def _auto_signal_layers(board) -> list[str]:
             if not bb:
                 continue
             z_area = to_mm(bb.size.x) * to_mm(bb.size.y)
-            if z_area >= 0.45 * b_area:
-                for lid in getattr(z, "layers", []) or []:
-                    plane_layers.add(board.get_layer_name(int(lid)))
+            for lid in getattr(z, "layers", []) or []:
+                ln = board.get_layer_name(int(lid))
+                if ln in inner_names:
+                    area_by_layer[ln] = area_by_layer.get(ln, 0.0) + z_area
+        for ln, total_a in area_by_layer.items():
+            if total_a >= 0.25 * b_area:
+                plane_layers.add(ln)
     except Exception:
         pass
+    return plane_layers
+
+
+def _auto_signal_layers(board) -> list[str]:
+    """Return usable copper signal layers (excluding poured inner plane layers unless signal tracks already live there)."""
+    try:
+        n_cu = int(board.get_copper_layer_count())
+    except Exception:
+        n_cu = 2
+    if n_cu <= 2:
+        return ["F.Cu", "B.Cu"]
+
+    inner_names = [f"In{i}.Cu" for i in range(1, n_cu - 1)]
+    plane_layers = _detect_poured_plane_layers(board)
+    signal_track_layers: set[str] = set()
     try:
         for tr in board.get_tracks():
             if isinstance(tr, Track):
                 ln = board.get_layer_name(int(tr.layer))
-                if ln in inner_names:
+                tnet = tr.net.name if tr.net and tr.net.name else ""
+                if ln in inner_names and tnet and not _PLANE_POWER_RE.match(tnet):
                     signal_track_layers.add(ln)
     except Exception:
         pass
 
     chosen_inner = [ln for ln in inner_names if (ln not in plane_layers) or (ln in signal_track_layers)]
     return ["F.Cu", *chosen_inner, "B.Cu"]
+
+
+def _resolve_routing_via_floor(
+    proj_rules: dict[str, Any],
+    via_size_mm: float,
+    via_drill_mm: float,
+) -> tuple[float, float, dict[str, Any]]:
+    """Clamp requested via dimensions ONLY to the board's actual KiCad DRC floor (min drill + 2x min annular ring),
+    NOT the interactive Default NetClass diameter (e.g. 0.8/0.4 mm when DRC allows 0.6/0.3 or 0.5/0.3 mm).
+    """
+    r = proj_rules["rules"]
+    min_drill = float(r.get("min_via_drill_mm", 0.25))
+    min_annular = float(r.get("min_via_annular_width_mm", 0.125))
+    min_diam = float(r.get("min_via_diameter_mm", 0.5))
+    eff_drill = round(max(float(via_drill_mm), min_drill), 4)
+    annular_floor = round(eff_drill + 2.0 * min_annular, 4)
+    eff_size = round(max(float(via_size_mm), min_diam, annular_floor), 4)
+    clamped: dict[str, Any] = {}
+    if eff_size > float(via_size_mm) + 1e-6:
+        clamped["via_size_mm"] = {
+            "requested": round(float(via_size_mm), 4),
+            "clamped_to": eff_size,
+            "reason": f"board_drc_floor(min_diam={min_diam}, drill+2*annular={annular_floor})",
+        }
+    if eff_drill > float(via_drill_mm) + 1e-6:
+        clamped["via_drill_mm"] = {
+            "requested": round(float(via_drill_mm), 4),
+            "clamped_to": eff_drill,
+            "reason": f"board_drc_min_drill({min_drill})",
+        }
+    return eff_size, eff_drill, clamped
+
+
+def _min_target_pad_pitch_mm(board, allowed_nets: set[str]) -> float | None:
+    """Compute the tightest center-to-center neighbor pad pitch among footprints touched by `allowed_nets`."""
+    if not allowed_nets:
+        return None
+    allow_low = {n.lower() for n in allowed_nets if n}
+    min_pitch: float | None = None
+    try:
+        for fp in board.get_footprints():
+            if not fp.definition or len(fp.definition.pads) < 3:
+                continue
+            pads = list(fp.definition.pads)
+            hit_pts: list[tuple[float, float]] = []
+            all_pts: list[tuple[float, float]] = []
+            for p in pads:
+                px, py = to_mm(p.position.x), to_mm(p.position.y)
+                all_pts.append((px, py))
+                pn = p.net.name.lower() if p.net and p.net.name else ""
+                if pn in allow_low:
+                    hit_pts.append((px, py))
+            if not hit_pts:
+                continue
+            for hx, hy in hit_pts:
+                best = 999.0
+                for ox, oy in all_pts:
+                    d = math.hypot(hx - ox, hy - oy)
+                    if 0.05 < d < best:
+                        best = d
+                if best < 999.0 and (min_pitch is None or best < min_pitch):
+                    min_pitch = best
+    except Exception:
+        return None
+    return round(min_pitch, 4) if min_pitch is not None else None
 
 
 def autoroute_nets(
@@ -849,13 +995,20 @@ def autoroute_nets(
     except Exception:
         pass
 
-    # Enforce project DRC floors from .kicad_pro / .kicad_dru / netclasses
+    # Enforce project DRC floors from .kicad_pro / .kicad_dru / netclasses:
+    # - clearance uses strictest of requested & NetClass/board minimum (KiCad DRC enforces NetClass clearance)
+    # - track width uses board minimum track width floor
+    # - via size/drill use board DRC floor (min_via_diameter, min_via_drill, drill + 2*min_annular),
+    #   NOT the interactive Default NetClass diameter (fixes sd2iec 0.8/0.4 & cogless 0.6/0.3 clamp bugs!)
     proj_rules = load_project_rules_dict(board)
     net_rules = [resolve_net_rule(proj_rules, n) for n in net_names]
-    eff_clearance = max(clearance_mm, *(float(r["clearance_mm"]) for r in net_rules))
-    eff_width = max(track_width_mm, float(proj_rules["rules"]["min_track_width_mm"]))
-    eff_via_size = max(via_size_mm, *(float(r["via_diameter_mm"]) for r in net_rules))
-    eff_via_drill = max(via_drill_mm, *(float(r["via_drill_mm"]) for r in net_rules))
+    eff_clearance = round(max(float(clearance_mm), *(float(r["clearance_mm"]) for r in net_rules)), 4)
+    eff_width = round(max(float(track_width_mm), float(proj_rules["rules"]["min_track_width_mm"])), 4)
+    eff_via_size, eff_via_drill, clamped_rules = _resolve_routing_via_floor(proj_rules, via_size_mm, via_drill_mm)
+    if eff_clearance > float(clearance_mm) + 1e-6:
+        clamped_rules["clearance_mm"] = {"requested": round(float(clearance_mm), 4), "clamped_to": eff_clearance}
+    if eff_width > float(track_width_mm) + 1e-6:
+        clamped_rules["track_width_mm"] = {"requested": round(float(track_width_mm), 4), "clamped_to": eff_width}
 
     # Resolve exact + glob-matched target nets so diff injection is strictly scoped to allowed_nets
     all_board_net_names = [n.name for n in board.get_nets() if n and n.name]
@@ -879,14 +1032,45 @@ def autoroute_nets(
         pass
 
     eff_layers = list(layers) if layers else _auto_signal_layers(board)
-    is_two_layer = int(board.get_copper_layer_count()) <= 2
-    # Add 0.015 mm smoothing grid-quantization clearance guardband so smoothed tracks never miss DRC by 1-2 um
-    route_clearance = round(eff_clearance + 0.015, 4)
+    poured_plane_layers = _detect_poured_plane_layers(board)
+    layer_costs: list[float] | None = None
+    if any(lyr in poured_plane_layers for lyr in eff_layers) and any(lyr not in poured_plane_layers for lyr in eff_layers):
+        # Strongly penalize routing signals through poured inner power/GND planes (e.g. cogless In1.Cu +BATT)
+        layer_costs = [6.0 if lyr in poured_plane_layers else 1.0 for lyr in eff_layers]
 
+    min_pad_pitch = _min_target_pad_pitch_mm(board, allowed_nets)
+    grid_step_mm = 0.05 if (min_pad_pitch is not None and min_pad_pitch < 0.75) else 0.1
+    same_net_pad_clr = 0.15 if grid_step_mm <= 0.05 else 0.25
+
+    is_two_layer = int(board.get_copper_layer_count()) <= 2
+    # Add 0.015 mm smoothing grid-quantization clearance guardband (reduced to 0.005 mm on 0.05 mm fine-pitch grids)
+    guardband_mm = 0.005 if grid_step_mm <= 0.05 else 0.015
+    route_clearance = round(eff_clearance + guardband_mm, 4)
+
+    # Snapshot pre-route live copper on allowed_nets so post-merge DRC regressions roll back atomically!
+    allowed_lower = {n.lower() for n in allowed_nets}
+    pre_route_tracks = [
+        (tr.net.name, int(tr.layer), to_mm(tr.width), to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y))
+        for tr in board.get_tracks()
+        if isinstance(tr, Track) and tr.net and tr.net.name.lower() in allowed_lower
+    ]
+    pre_route_vias = [
+        (v.net.name, to_mm(v.position.x), to_mm(v.position.y), to_mm(v.diameter), to_mm(v.drill_diameter))
+        for v in board.get_vias()
+        if v.net and v.net.name.lower() in allowed_lower
+    ]
+
+    in_zone_islands: dict[tuple[str, str], list[dict[str, Any]]] = {}
     with temp_board_snapshot(board) as in_pcb:
         out_pcb = in_pcb.parent / f"routed_{in_pcb.name}"
         before_segs, before_vias = _parse_pcb_segments_and_vias(in_pcb)
-        in_shorts, in_crossings, _ = _count_short_cross_drc(in_pcb)
+        in_shorts, in_crossings, in_clearances, in_unconn_by_net, _ = _snapshot_copper_gate(in_pcb)
+        if has_zones:
+            try:
+                from tools.zones_and_3d import summarize_zone_islands
+                in_zone_islands, _, _ = summarize_zone_islands(in_pcb)
+            except Exception:
+                in_zone_islands = {}
 
         cmd = [
             sys.executable,
@@ -904,20 +1088,28 @@ def autoroute_nets(
             str(round(eff_via_size, 4)),
             "--via-drill",
             str(round(eff_via_drill, 4)),
+            "--grid-step",
+            str(grid_step_mm),
             "--via-cost",
             str(via_cost),
             "--same-net-pad-clearance",
-            "0.25",
+            str(same_net_pad_clr),
             "--turn-cost",
             "2000",
+            "--quick",
+            "1",
+            "--max-ripup",
+            "2",
             "--smoothing",
             "--keep-input-copper",
             "--escalation",
-            "board" if allow_escalation else "off",
+            "board" if (allow_escalation or grid_step_mm <= 0.05) else "off",
             "--no-fix-drc-settings",
             "--layers",
             *eff_layers,
         ]
+        if layer_costs:
+            cmd.extend(["--layer-costs", *[str(c) for c in layer_costs]])
         if rip_existing:
             cmd.extend(["--rip-existing-nets", *net_names, "--force-reroute"])
         if bus:
@@ -926,28 +1118,43 @@ def autoroute_nets(
             cmd.extend(["--power-nets", *power_nets])
             cmd.extend(["--power-nets-widths", *[str(w) for w in power_widths_mm]])
 
-        # Strictly prevent route.py from silently ripping/regrading unrelated pre-existing board nets;
-        # on 2L boards disable plane-fragility cost so F.Cu pours don't force short F.Cu signals onto B.Cu via vias.
+        # Strictly prevent route.py from silently ripping/regrading unrelated pre-existing board nets
+        # and disable slow multi-lap rescue/escalation/improvement-gate DRC overhead (we run our own post-merge DRC gate!).
         route_env = os.environ.copy()
         route_env["KICAD_RIP_PREEXISTING"] = "0"
         route_env["KICAD_FINALIZE_RIP"] = "0"
+        route_env["KICAD_IMPROVEMENT_GATE"] = "0"
+        route_env["KICAD_NET_RESCUE"] = "0"
+        route_env["KICAD_TERMINAL_ESCALATION"] = "0"
         if is_two_layer:
             route_env["KICAD_PLANE_FRAGILITY_COST"] = "0"
             route_env["KICAD_POUR_GUARD"] = "0"
 
         proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
-        # If route.py's improvement_gate reverted all copper (0 added) on a valid reroute, retry once with gate off
-        if out_pcb.exists() and '"improvement_gate": "reverted"' in (proc.stdout or ""):
-            retry_env = route_env.copy()
-            retry_env["KICAD_IMPROVEMENT_GATE"] = "0"
-            proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=retry_env, capture_output=True, text=True, timeout=120)
-        # If fine-pitch/rotated pads choked on the +0.015 mm smoothing guardband, retry once at exact eff_clearance
-        if out_pcb.exists() and route_clearance > eff_clearance and '"failed": 0' not in (proc.stdout or ""):
-            if '"failed_single": [' in (proc.stdout or "") and '"failed_single": []' not in (proc.stdout or ""):
-                exact_cmd = list(cmd)
-                c_idx = exact_cmd.index("--clearance") + 1
-                exact_cmd[c_idx] = str(round(eff_clearance, 4))
-                proc = subprocess.run(exact_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+        # If fine-pitch/rotated pads choked on the smoothing guardband or oversized track width, retry cleanly!
+        min_board_w = float(proj_rules["rules"]["min_track_width_mm"])
+        had_failure = '"failed": 0' not in (proc.stdout or "")
+        if out_pcb.exists() and had_failure:
+            retry_cmd = list(cmd)
+            changed_retry = False
+            if min_pad_pitch is not None and min_pad_pitch < 0.75 and eff_width > min_board_w + 0.01:
+                neck_w = round(max(min_board_w, min(eff_width, min_pad_pitch - eff_clearance - 0.10)), 4)
+                if neck_w < eff_width - 0.005:
+                    w_idx = retry_cmd.index("--track-width") + 1
+                    retry_cmd[w_idx] = str(neck_w)
+                    eff_width = neck_w
+                    clamped_rules["track_width_mm"] = {
+                        "requested": round(float(track_width_mm), 4),
+                        "adjusted_to": neck_w,
+                        "reason": f"fine_pitch_escape(pitch={min_pad_pitch}mm)",
+                    }
+                    changed_retry = True
+            elif route_clearance > eff_clearance:
+                c_idx = retry_cmd.index("--clearance") + 1
+                retry_cmd[c_idx] = str(round(eff_clearance, 4))
+                changed_retry = True
+            if changed_retry:
+                proc = subprocess.run(retry_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
         if not out_pcb.exists():
             return json.dumps(
                 {
@@ -959,24 +1166,21 @@ def autoroute_nets(
                 indent=2,
             )
 
-        out_shorts, out_crossings, bad_samples = _count_short_cross_drc(out_pcb)
-        if out_shorts > in_shorts or out_crossings > in_crossings:
-            return json.dumps(
-                {
-                    "status": "error",
-                    "error": (
-                        f"Refused to inject routed copper: router output introduced net-new copper shorts/crossings "
-                        f"(shorting_items {in_shorts}->{out_shorts}, tracks_crossing {in_crossings}->{out_crossings}). "
-                        f"Live board was NOT modified."
-                    ),
-                    "nets": net_names,
-                    "drc_samples": bad_samples,
-                },
-                indent=2,
-            )
+        route_summary: dict[str, Any] = {}
+        for line in (proc.stdout or "").splitlines():
+            s = line.strip()
+            if s.startswith("JSON_SUMMARY:"):
+                try:
+                    route_summary = json.loads(s[len("JSON_SUMMARY:"):].strip())
+                except Exception:
+                    pass
+
+        # Skip injecting orphan partial copper for nets that completely failed in failed_single
+        failed_single_set = {str(n).lower() for n in (route_summary.get("failed_single") or [])}
+        inject_allowed = {n for n in allowed_nets if n.lower() not in failed_single_set}
 
         after_segs, after_vias = _parse_pcb_segments_and_vias(out_pcb)
-        rip_set = set(allowed_nets) if rip_existing else set()
+        rip_set = set(inject_allowed) if rip_existing else set()
         segs_added, vias_added, removed, bystander_ignored = _inject_routed_diff_into_live_board(
             board,
             before_segs,
@@ -985,7 +1189,7 @@ def autoroute_nets(
             after_vias,
             rip_set,
             f"KiCad Pilot Rust A*: route {', '.join(net_names[:3])}",
-            allowed_nets=allowed_nets,
+            allowed_nets=inject_allowed,
         )
         if has_zones and (segs_added or vias_added or removed):
             try:
@@ -993,14 +1197,113 @@ def autoroute_nets(
             except Exception:
                 pass
 
-    route_summary: dict[str, Any] = {}
-    for line in (proc.stdout or "").splitlines():
-        s = line.strip()
-        if s.startswith("JSON_SUMMARY:"):
-            try:
-                route_summary = json.loads(s[len("JSON_SUMMARY:"):].strip())
-            except Exception:
-                pass
+    # Post-merge live DRC + plane/pour continuity gate: checks the ACTUAL merged board (after zone refill!),
+    # catching shorts, crossings, bystander clearance collisions, AND bystander plane bisections (e.g. +BATT
+    # splitting on In1.Cu) and atomically rolling back if triggered!
+    zone_split_warnings: list[dict[str, Any]] = []
+    if segs_added or vias_added or removed:
+        with temp_board_snapshot(board) as post_pcb:
+            post_shorts, post_crossings, post_clearances, post_unconn_by_net, bad_samples = _snapshot_copper_gate(post_pcb)
+            post_zone_islands: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            if has_zones:
+                try:
+                    from tools.zones_and_3d import summarize_zone_islands
+                    post_zone_islands, _, _ = summarize_zone_islands(post_pcb)
+                except Exception:
+                    post_zone_islands = {}
+        bystander_clearance_hit = bool(bystander_ignored) and (post_clearances > in_clearances)
+        # Detect bystander / existing plane nets whose unconnected airwires increased (e.g. +BATT bisected on In1.Cu!)
+        bystander_unconn_regressed: list[dict[str, Any]] = []
+        for unet, post_cnt in post_unconn_by_net.items():
+            if unet.lower() in allowed_lower or unet.upper() == "GND":
+                continue
+            pre_cnt = int(in_unconn_by_net.get(unet, 0))
+            if post_cnt > pre_cnt:
+                bystander_unconn_regressed.append({"net": unet, "unconnected_before": pre_cnt, "unconnected_after": post_cnt})
+
+        # Detect non-GND copper pours that newly fractured into extra disconnected polygon islands (e.g. VSW severed!)
+        if has_zones and post_zone_islands:
+            for (znet, lyr), post_polys in post_zone_islands.items():
+                if znet.upper() == "GND":
+                    continue
+                in_polys = in_zone_islands.get((znet, lyr)) or []
+                if len(post_polys) > max(len(in_polys), 1):
+                    ordered = sorted(post_polys, key=lambda d: d["area_mm2"])
+                    if ordered[-1]["area_mm2"] >= 6.0:
+                        zone_split_warnings.append(
+                            {
+                                "net": znet,
+                                "layer": lyr,
+                                "islands_before": len(in_polys),
+                                "islands_after": len(post_polys),
+                                "smallest_island_mm2": ordered[0]["area_mm2"],
+                                "smallest_center_mm": ordered[0]["center_mm"],
+                                "smallest_bbox_mm": ordered[0]["bbox_mm"],
+                            }
+                        )
+
+        if post_shorts > in_shorts or post_crossings > in_crossings or bystander_clearance_hit or bystander_unconn_regressed:
+            # Atomic rollback of allowed_nets copper to exact pre-route state
+            cur_rm = [
+                tr for tr in board.get_tracks()
+                if isinstance(tr, Track) and tr.net and tr.net.name.lower() in allowed_lower
+            ] + [
+                v for v in board.get_vias()
+                if v.net and v.net.name.lower() in allowed_lower
+            ]
+            restore_items: list[Any] = []
+            nc_r: dict[str, Any] = {}
+            for nname, lyr, w, sx, sy, ex, ey in pre_route_tracks:
+                if nname not in nc_r:
+                    nc_r[nname] = resolve_net(board, nname)
+                if nc_r[nname] is None:
+                    continue
+                tr_r = Track()
+                tr_r.net = nc_r[nname]
+                tr_r.layer = lyr
+                tr_r.width = from_mm(w)
+                tr_r.start = Vector2.from_xy_mm(sx, sy)
+                tr_r.end = Vector2.from_xy_mm(ex, ey)
+                restore_items.append(tr_r)
+            for nname, vx, vy, vd, vdr in pre_route_vias:
+                if nname not in nc_r:
+                    nc_r[nname] = resolve_net(board, nname)
+                if nc_r[nname] is None:
+                    continue
+                v_r = Via()
+                v_r.type = ViaType.VT_THROUGH
+                v_r.net = nc_r[nname]
+                v_r.position = Vector2.from_xy_mm(vx, vy)
+                v_r.diameter = from_mm(vd)
+                v_r.drill_diameter = from_mm(vdr)
+                restore_items.append(v_r)
+            with live_commit(board, f"KiCad Pilot: rollback colliding autoroute on {', '.join(net_names[:3])}"):
+                if cur_rm:
+                    board.remove_items(cur_rm)
+                if restore_items:
+                    board.create_items(restore_items)
+            if has_zones:
+                try:
+                    board.refill_zones()
+                except Exception:
+                    pass
+            return json.dumps(
+                {
+                    "status": "error",
+                    "error": (
+                        f"Rolled back routed copper: post-merge live DRC detected net-new copper collisions or plane splits "
+                        f"(shorting_items {in_shorts}->{post_shorts}, tracks_crossing {in_crossings}->{post_crossings}, "
+                        f"clearance {in_clearances}->{post_clearances}, "
+                        f"bystander_unconnected_regressed={len(bystander_unconn_regressed)}). Live board was restored untouched."
+                    ),
+                    "nets": net_names,
+                    "bystander_nets_ignored": bystander_ignored,
+                    "bystander_unconnected_regressed": bystander_unconn_regressed,
+                    "zone_split_warnings": zone_split_warnings,
+                    "drc_samples": bad_samples,
+                },
+                indent=2,
+            )
 
     # Check BOTH route.py's failed_nets AND live get_unrouted_nets() so partial-stub skips never go unnoticed!
     failed_nets = list(route_summary.get("failed_nets") or [])
@@ -1008,17 +1311,19 @@ def autoroute_nets(
     try:
         live_u = json.loads(get_unrouted_nets())
         for un in live_u.get("unrouted_nets") or []:
-            un_s = str(un).strip()
+            un_s = str(un.get("net") if isinstance(un, dict) else un).strip()
             if un_s.lower() in req_lower and un_s not in failed_nets:
                 failed_nets.append(un_s)
     except Exception:
         pass
 
     shoved_blockers: list[str] = []
-    # Human-style blocker shove: if a signal net is still unrouted because a neighboring B.Cu/F.Cu signal trace
-    # sits directly under its pad blocking via escape, co-route that blocker alongside the failed net with --bus!
+    shove_rolled_back = False
+    # Human-style blocker shove (gated by atomic rollback!): if a signal net is still unrouted because a neighboring
+    # signal trace blocks via escape, co-route that blocker alongside the failed net — and ROLL BACK automatically
+    # if shoving introduces ANY new DRC error or fails to reduce failed_nets!
     if allow_blocker_shove and failed_nets:
-        _pwr_re = re.compile(r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|vcc|vdd|vbat|vbus|vin|vout|gnd.*)$", re.IGNORECASE)
+        _pwr_re = re.compile(r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|\+?batt|vcc|vdd|vbat|vbus|vin|vout|gnd.*|agnd|dgnd|pgnd|vss)$", re.IGNORECASE)
         _dp_re = re.compile(r"(usb|can|rs485|lvds|eth|mipi|hdmi|pcie|diff)", re.IGNORECASE)
         failed_set = {str(n) for n in failed_nets if n and not _pwr_re.match(str(n))}
         if failed_set:
@@ -1045,9 +1350,22 @@ def autoroute_nets(
                         blocker_scores[bn] = d
             shoved_blockers = [b for b, _ in sorted(blocker_scores.items(), key=lambda kv: kv[1])[:2]]
             if shoved_blockers:
+                shove_scope = failed_set | set(shoved_blockers)
+                # Snapshot pre-shove copper on shove_scope + pre-shove DRC so bad shoves roll back atomically!
+                pre_shove_drc = snapshot_drc_signatures(board)
+                pre_shove_tracks = [
+                    (tr.net.name, int(tr.layer), to_mm(tr.width), to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y))
+                    for tr in board.get_tracks()
+                    if isinstance(tr, Track) and tr.net and tr.net.name in shove_scope
+                ]
+                pre_shove_vias = [
+                    (v.net.name, to_mm(v.position.x), to_mm(v.position.y), to_mm(v.diameter), to_mm(v.drill_diameter))
+                    for v in board.get_vias()
+                    if v.net and v.net.name in shove_scope
+                ]
                 shove_res = json.loads(
                     autoroute_nets(
-                        net_names=sorted(failed_set | set(shoved_blockers)),
+                        net_names=sorted(shove_scope),
                         track_width_mm=eff_width,
                         clearance_mm=eff_clearance,
                         via_size_mm=eff_via_size,
@@ -1055,15 +1373,67 @@ def autoroute_nets(
                         layers=layers,
                         rip_existing=True,
                         bus=True,
-                        via_cost=min(via_cost, 3500),
+                        via_cost=min(via_cost, 300),
                         allow_blocker_shove=False,
                     )
                 )
-                if shove_res.get("status") == "ok":
+                post_shove_drc = snapshot_drc_signatures(board)
+                post_failed = shove_res.get("failed_nets") or []
+                drc_worsened = int(post_shove_drc.get("error_count", 0)) > int(pre_shove_drc.get("error_count", 0))
+                blocker_broken = any(b in post_failed for b in shoved_blockers)
+                no_progress = len([n for n in post_failed if n in failed_set]) >= len(failed_set)
+                if shove_res.get("status") != "ok" or drc_worsened or blocker_broken or no_progress:
+                    # Roll back shove_scope copper to exact pre-shove state so bystander nets stay 100% untouched!
+                    cur_rm = [
+                        tr for tr in board.get_tracks()
+                        if isinstance(tr, Track) and tr.net and tr.net.name in shove_scope
+                    ] + [
+                        v for v in board.get_vias()
+                        if v.net and v.net.name in shove_scope
+                    ]
+                    restore_items: list[Any] = []
+                    nc_r: dict[str, Any] = {}
+                    for nname, lyr, w, sx, sy, ex, ey in pre_shove_tracks:
+                        if nname not in nc_r:
+                            nc_r[nname] = resolve_net(board, nname)
+                        if nc_r[nname] is None:
+                            continue
+                        tr_r = Track()
+                        tr_r.net = nc_r[nname]
+                        tr_r.layer = lyr
+                        tr_r.width = from_mm(w)
+                        tr_r.start = Vector2.from_xy_mm(sx, sy)
+                        tr_r.end = Vector2.from_xy_mm(ex, ey)
+                        restore_items.append(tr_r)
+                    for nname, vx, vy, vd, vdr in pre_shove_vias:
+                        if nname not in nc_r:
+                            nc_r[nname] = resolve_net(board, nname)
+                        if nc_r[nname] is None:
+                            continue
+                        v_r = Via()
+                        v_r.type = ViaType.VT_THROUGH
+                        v_r.net = nc_r[nname]
+                        v_r.position = Vector2.from_xy_mm(vx, vy)
+                        v_r.diameter = from_mm(vd)
+                        v_r.drill_diameter = from_mm(vdr)
+                        restore_items.append(v_r)
+                    with live_commit(board, f"KiCad Pilot: rollback failed blocker shove ({', '.join(shoved_blockers)})"):
+                        if cur_rm:
+                            board.remove_items(cur_rm)
+                        if restore_items:
+                            board.create_items(restore_items)
+                    if has_zones:
+                        try:
+                            board.refill_zones()
+                        except Exception:
+                            pass
+                    shove_rolled_back = True
+                    shoved_blockers = []
+                else:
                     segs_added += int(shove_res.get("segments_added", 0))
                     vias_added += int(shove_res.get("vias_added", 0))
                     removed += int(shove_res.get("items_ripped", 0))
-                    failed_nets = shove_res.get("failed_nets") or []
+                    failed_nets = post_failed
                     route_summary["failed"] = int(shove_res.get("failed_count", 0))
 
     # If any requested signal net STILL has an open airwire, compute read-only X-ray diagnostics;
@@ -1133,7 +1503,7 @@ def autoroute_nets(
                         layers=layers,
                         rip_existing=False,
                         bus=len(esc_nets) >= 2,
-                        via_cost=min(via_cost, 3500),
+                        via_cost=min(via_cost, 300),
                         allow_blocker_shove=False,
                     )
                 )
@@ -1158,12 +1528,23 @@ def autoroute_nets(
             "returncode": proc.returncode,
             "nets": net_names,
             "shoved_blocker_nets": shoved_blockers,
+            "shove_rolled_back": shove_rolled_back,
             "escape_stubs_added": escape_stubs_added,
             "segments_added": segs_added,
             "vias_added": vias_added,
             "items_ripped": removed,
             "layers_used": eff_layers,
+            "layer_costs_used": layer_costs,
+            "effective_rules": {
+                "track_width_mm": round(eff_width, 4),
+                "clearance_mm": round(eff_clearance, 4),
+                "via_size_mm": round(eff_via_size, 4),
+                "via_drill_mm": round(eff_via_drill, 4),
+                "grid_step_mm": grid_step_mm,
+                "clamped_rules": clamped_rules,
+            },
             "zones_refilled": has_zones,
+            "zone_split_warnings": zone_split_warnings,
             "bystander_nets_ignored": bystander_ignored,
             "failed_count": len(failed_nets),
             "failed_nets": failed_nets,
@@ -1201,8 +1582,7 @@ def autoroute_diff_pairs(
     eff_clearance = max(clearance_mm, *(float(r["clearance_mm"]) for r in net_rules))
     eff_width = max(track_width_mm, float(proj_rules["rules"]["min_track_width_mm"]))
     eff_gap = max(eff_clearance, *(float(r["diff_pair_gap_mm"]) for r in net_rules))
-    eff_via_size = max(via_size_mm, *(float(r["via_diameter_mm"]) for r in net_rules))
-    eff_via_drill = max(via_drill_mm, *(float(r["via_drill_mm"]) for r in net_rules))
+    eff_via_size, eff_via_drill, _ = _resolve_routing_via_floor(proj_rules, via_size_mm, via_drill_mm)
 
     # Refill stale zones before snapshotting and auto-select inner signal layers on >=4L boards
     has_zones = False
@@ -1346,6 +1726,12 @@ def autoroute_diff_pairs(
             "status": "ok",
             "net_patterns": net_patterns,
             "layers_used": eff_layers,
+            "effective_rules": {
+                "track_width_mm": round(eff_width, 4),
+                "clearance_mm": round(eff_clearance, 4),
+                "via_size_mm": round(eff_via_size, 4),
+                "via_drill_mm": round(eff_via_drill, 4),
+            },
             "zones_refilled": has_zones,
             "segments_added": segs_added,
             "vias_added": vias_added,

@@ -273,21 +273,9 @@ def propose_sections() -> str:
 
 
 def _run_drc_raw(pcb_path: Path) -> dict[str, Any]:
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
-        out_json = Path(tf.name)
-    try:
-        subprocess.run(
-            [KICAD_CLI, "pcb", "drc", "--format", "json", "--severity-all", "-o", str(out_json), str(pcb_path)],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if out_json.exists():
-            return json.loads(out_json.read_text(encoding="utf-8"))
-        return {}
-    finally:
-        out_json.unlink(missing_ok=True)
+    from tools.design_rules import run_drc_cached
+
+    return run_drc_cached(pcb_path)
 
 
 def run_live_drc(select_offending: bool = False) -> str:
@@ -529,13 +517,18 @@ def _render_live_board_pillow(
             lx, ly = px(to_mm(fp.position.x), to_mm(fp.position.y))
             draw.text((lx - 8, ly - 5), ref, fill=(241, 245, 249, 235))
 
-    # Optional DRC hotspots
+    # Optional DRC hotspots (clamped inside canvas bounds so labels never clip off edges)
     for hs in hotspots or []:
         u_h, v_h = hs["uv"]
         hx = int(round(x0p + (x1p - x0p) * (u_h / 100.0)))
         hy = int(round(y0p + (y1p - y0p) * (v_h / 100.0)))
-        draw.ellipse([hx - 10, hy - 10, hx + 10, hy + 10], outline=(239, 68, 68, 255), width=2)
-        draw.text((hx + 12, hy - 6), hs.get("label", "DRC"), fill=(252, 165, 165, 255))
+        r_hs = 8
+        draw.ellipse([hx - r_hs, hy - r_hs, hx + r_hs, hy + r_hs], outline=(239, 68, 68, 255), width=2)
+        lbl = hs.get("label", "DRC")
+        lbl_w = max(24, len(lbl) * 6 + 6)
+        lx = hx + r_hs + 4 if (hx + r_hs + 4 + lbl_w) < (img_w - 6) else max(6, hx - r_hs - lbl_w)
+        ly = max(14, min(img_h - 14, hy - 6))
+        draw.text((lx, ly), lbl, fill=(252, 165, 165, 255))
 
     draw.text((margin, 12), f"{board.name} ({mode}) [0..100 UV]", fill=(226, 232, 240, 255))
     img.save(out_png)
@@ -549,6 +542,7 @@ def render_board_view(
     radius_mm: float = 15.0,
     box_mm: list[float] | None = None,
     errors_only_hotspots: bool = True,
+    drc_hotspot_filter: str = "all",
 ) -> list[Any]:
     """Render a pixel-aligned [0..100] (u, v) gridded PNG of the live in-memory board (never saves to disk).
 
@@ -563,6 +557,7 @@ def render_board_view(
         radius_mm: Zoom half-width in mm around `focus_ref` (default 15.0 mm).
         box_mm: Optional explicit [x0, y0, x1, y1] mm crop window (overrides focus_ref if provided).
         errors_only_hotspots: When True (default), plot only DRC error-severity hotspots so warnings don't clutter.
+        drc_hotspot_filter: 'all' (default) or 'copper_only' (focus on routing/clearance/short/thermal errors, hiding library annular_width noise).
     """
     from PIL import Image
 
@@ -592,11 +587,24 @@ def render_board_view(
     # Render higher base resolution when zooming so zoomed crop stays crisp and legible
     render_size = max(max_size, 1600) if crop_mm is not None else max_size
 
+    _COPPER_HOTSPOT_TYPES = {
+        "shorting_items",
+        "tracks_crossing",
+        "clearance",
+        "track_dangling",
+        "via_dangling",
+        "starved_thermal",
+        "copper_edge_clearance",
+        "hole_clearance",
+        "hole_to_hole",
+        "unconnected_items",
+    }
+
     with temp_board_snapshot(board) as pcb_path:
         hotspots = []
-        drc_err_count = 0
-        drc_warn_count = 0
-        drc_unconn_count = 0
+        drc_err_count: int | None = None
+        drc_warn_count: int | None = None
+        drc_unconn_count: int | None = None
         hotspots_in_crop = 0
         if include_drc_hotspots:
             rep = _run_drc_raw(pcb_path)
@@ -606,10 +614,19 @@ def render_board_view(
             warns = [v for v in raw_viols if v.get("severity") == "warning"]
             drc_err_count = len(errs)
             drc_warn_count = len(warns)
-            selected_viols = errs[:35] if errors_only_hotspots else (errs + warns)[:35]
+            selected_pool = errs if errors_only_hotspots else (errs + warns)
+            if str(drc_hotspot_filter).strip().lower() == "copper_only":
+                selected_pool = [v for v in selected_pool if str(v.get("type", "")) in _COPPER_HOTSPOT_TYPES]
+            selected_viols = selected_pool[:35]
             for v in selected_viols:
                 sev = v.get("severity", "error")
-                for it in v.get("items") or []:
+                v_items = v.get("items") or []
+                # Prefer non-zone item coordinates (e.g. Pad 2 of J9 on starved_thermal) over zone outline origin!
+                ordered_items = sorted(
+                    v_items,
+                    key=lambda it: 1 if str(it.get("description", "")).startswith("Zone ") else 0,
+                )
+                for it in ordered_items:
                     pos = it.get("pos")
                     if pos:
                         hx_mm, hy_mm = float(pos.get("x", 0.0)), float(pos.get("y", 0.0))

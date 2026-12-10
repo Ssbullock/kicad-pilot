@@ -303,18 +303,49 @@ def resize_net_tracks_and_vias(
     )
 
 
+def _pt_seg_closest(px: float, py: float, sx: float, sy: float, ex: float, ey: float) -> tuple[float, float, float]:
+    """Return (distance_mm, closest_x_mm, closest_y_mm) from point (px, py) to segment (sx, sy)->(ex, ey)."""
+    vx, vy = ex - sx, ey - sy
+    l2 = vx * vx + vy * vy
+    if l2 <= 1e-12:
+        return (math.hypot(px - sx, py - sy), sx, sy)
+    t = max(0.0, min(1.0, ((px - sx) * vx + (py - sy) * vy) / l2))
+    qx, qy = sx + t * vx, sy + t * vy
+    return (math.hypot(px - qx, py - qy), qx, qy)
+
+
+def _pt_obb_closest(
+    px: float, py: float, cx: float, cy: float, hx: float, hy: float, deg: float
+) -> tuple[float, float, float]:
+    """Return (distance_mm, closest_x_mm, closest_y_mm) from point (px, py) to rotated rectangle pad."""
+    rad = math.radians(-deg)
+    c, s = math.cos(rad), math.sin(rad)
+    lx = (px - cx) * c + (py - cy) * s
+    ly = -(px - cx) * s + (py - cy) * c
+    clx = max(-hx, min(hx, lx))
+    cly = max(-hy, min(hy, ly))
+    d = math.hypot(lx - clx, ly - cly)
+    # Transform closest local point back to world mm (forward KiCad rotation)
+    wx = cx + clx * c - cly * s
+    wy = cy + clx * s + cly * c
+    return (d, wx, wy)
+
+
 def route_net_segments(
     net_name: str,
     waypoints_mm: list[list[float]],
     layer: str = "F.Cu",
     width_mm: float = 0.25,
     check_collisions: bool = True,
-    clearance_mm: float = 0.18,
+    clearance_mm: float | None = None,
+    abort_on_collision: bool = True,
 ) -> str:
     """Create live copper track segments along a polyline of [x_mm, y_mm] waypoints in a single Cmd+Z commit.
 
-    When `check_collisions=True` (default), immediately checks each drawn segment against foreign
-    same-layer tracks, foreign vias, and foreign pads, reporting exact colliding items and coordinates.
+    When `check_collisions=True` (default), checks each segment against foreign same-layer tracks,
+    foreign vias, and foreign pads using the board's live DRC clearance rule (unless `clearance_mm`
+    is explicitly overridden). When `abort_on_collision=True` (default), refuses to commit colliding
+    segments so the live board stays DRC-clean.
 
     Args:
         net_name: Target net name on the board (e.g. '3V3', 'I2C_SDA').
@@ -322,7 +353,8 @@ def route_net_segments(
         layer: Copper layer ('F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu').
         width_mm: Track width in mm (default 0.25 mm).
         check_collisions: Check drawn segments for same-layer copper collisions (default True).
-        clearance_mm: Clearance threshold in mm for collision warning detection (default 0.18 mm).
+        clearance_mm: Clearance threshold in mm (default None = auto-read live project/netclass DRC clearance).
+        abort_on_collision: If True (default), refuse to commit segments when collisions are detected.
     """
     if len(waypoints_mm) < 2:
         return json.dumps({"status": "error", "error": "Provide at least 2 [x_mm, y_mm] waypoints."})
@@ -331,6 +363,16 @@ def route_net_segments(
     net = resolve_net(board, net_name)
     if net is None:
         return json.dumps({"status": "error", "error": f"Net '{net_name}' not found on board."})
+
+    if clearance_mm is None:
+        try:
+            from tools.design_rules import load_project_rules_dict, resolve_net_rule
+            eff_clr = float(resolve_net_rule(load_project_rules_dict(board), net.name)["clearance_mm"])
+        except Exception:
+            eff_clr = 0.2
+    else:
+        eff_clr = float(clearance_mm)
+    clearance_mm = eff_clr
 
     layer_id = resolve_layer(board, layer)
     w = from_mm(float(width_mm))
@@ -433,19 +475,27 @@ def route_net_segments(
             return min(_seg_seg_dist((ax, ay), (bx, by), e0, e1) for e0, e1 in b_edges)
 
         for idx, (sx, sy, ex, ey) in enumerate(segs_xy):
+            mx, my = 0.5 * (sx + ex), 0.5 * (sy + ey)
             for et in existing_tracks:
                 esx, esy = to_mm(et.start.x), to_mm(et.start.y)
                 eex, eey = to_mm(et.end.x), to_mm(et.end.y)
                 ehw = to_mm(et.width) * 0.5
                 d = _seg_seg_dist((sx, sy), (ex, ey), (esx, esy), (eex, eey)) - (hw + ehw)
                 if d < clearance_mm:
+                    _, ox, oy = _pt_seg_closest(mx, my, esx, esy, eex, eey)
+                    fnet = et.net.name if et.net else ""
                     collisions.append(
                         {
                             "segment_index": idx,
                             "kind": "track",
-                            "foreign_net": et.net.name if et.net else "",
+                            "obstacle_kind": "track",
+                            "foreign_net": fnet,
+                            "colliding_net": fnet,
                             "layer": layer,
+                            "obstacle_xy_mm": [round(ox, 3), round(oy, 3)],
                             "gap_mm": round(d, 3),
+                            "required_clearance_mm": round(clearance_mm, 4),
+                            "clearance_deficit_mm": round(clearance_mm - d, 4),
                             "segment_mm": [[round(sx, 2), round(sy, 2)], [round(ex, 2), round(ey, 2)]],
                         }
                     )
@@ -458,13 +508,20 @@ def route_net_segments(
                 vr = to_mm(ev.diameter) * 0.5
                 d = _pt_seg(vx, vy, sx, sy, ex, ey) - (hw + vr)
                 if d < clearance_mm:
+                    fnet = ev.net.name if ev.net else ""
                     collisions.append(
                         {
                             "segment_index": idx,
                             "kind": "via",
-                            "foreign_net": ev.net.name if ev.net else "",
-                            "pos_mm": [round(vx, 2), round(vy, 2)],
+                            "obstacle_kind": "via",
+                            "foreign_net": fnet,
+                            "colliding_net": fnet,
+                            "layer": layer,
+                            "pos_mm": [round(vx, 3), round(vy, 3)],
+                            "obstacle_xy_mm": [round(vx, 3), round(vy, 3)],
                             "gap_mm": round(d, 3),
+                            "required_clearance_mm": round(clearance_mm, 4),
+                            "clearance_deficit_mm": round(clearance_mm - d, 4),
                         }
                     )
                     if len(collisions) >= 12:
@@ -478,18 +535,45 @@ def route_net_segments(
                     continue
                 d = _seg_to_obb_dist(sx, sy, ex, ey, px, py, hx, hy, fdeg) - hw
                 if d < clearance_mm:
+                    _, ox, oy = _pt_obb_closest(mx, my, px, py, hx, hy, fdeg)
                     collisions.append(
                         {
                             "segment_index": idx,
                             "kind": "pad",
+                            "obstacle_kind": "pad",
                             "pad": f"{fref}.{pnum}",
                             "foreign_net": pnet,
-                            "pos_mm": [round(px, 2), round(py, 2)],
+                            "colliding_net": pnet,
+                            "layer": layer,
+                            "pos_mm": [round(px, 3), round(py, 3)],
+                            "obstacle_xy_mm": [round(ox, 3), round(oy, 3)],
                             "gap_mm": round(d, 3),
+                            "required_clearance_mm": round(clearance_mm, 4),
+                            "clearance_deficit_mm": round(clearance_mm - d, 4),
                         }
                     )
                     if len(collisions) >= 12:
                         break
+
+    if collisions and abort_on_collision:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": (
+                    f"Aborted: {len(collisions)} segment(s) collide with foreign copper on {layer} "
+                    f"(clearance_mm={round(clearance_mm, 4)}). Live board was NOT modified; adjust waypoints "
+                    f"or pass abort_on_collision=False to force."
+                ),
+                "net": net.name,
+                "layer": layer,
+                "width_mm": width_mm,
+                "clearance_mm": round(clearance_mm, 4),
+                "segments_created": 0,
+                "copper_collisions": collisions,
+                "undoable": False,
+            },
+            indent=2,
+        )
 
     with live_commit(board, f"KiCad Pilot: route {len(tracks)} segments on {net.name}"):
         board.create_items(tracks)
@@ -499,6 +583,7 @@ def route_net_segments(
         "net": net.name,
         "layer": layer,
         "width_mm": width_mm,
+        "clearance_mm": round(clearance_mm, 4),
         "segments_created": len(tracks),
         "copper_collisions": collisions,
         "undoable": True,
@@ -516,19 +601,217 @@ def add_vias(
     positions_mm: list[list[float]],
     diameter_mm: float = 0.6,
     drill_mm: float = 0.3,
+    check_collisions: bool = True,
+    clearance_mm: float | None = None,
+    abort_on_collision: bool = True,
 ) -> str:
-    """Place one or more through-hole vias on a net in a single Cmd+Z commit.
+    """Place one or more through-hole vias on a net in a single Cmd+Z commit, with multi-layer collision & net-hijack verification.
 
     Args:
         net_name: Target net name (e.g. 'GND', '3V3').
         positions_mm: List of [x_mm, y_mm] coordinates.
         diameter_mm: Via outer copper diameter in mm (default 0.6 mm).
         drill_mm: Via drill diameter in mm (default 0.3 mm).
+        check_collisions: If True (default), checks every via against foreign tracks, vias, and pads across all layers.
+        clearance_mm: Minimum copper clearance in mm (default None = auto-read live project/netclass DRC clearance).
+        abort_on_collision: If True (default), refuses to commit colliding vias so live board stays DRC-clean.
     """
+    import math
+
     _, board = connect()
     net = resolve_net(board, net_name)
     if net is None:
         return json.dumps({"status": "error", "error": f"Net '{net_name}' not found on board."})
+
+    vrad = float(diameter_mm) * 0.5
+    vdrill_r = float(drill_mm) * 0.5
+    min_h2h = 0.25
+    try:
+        from tools.design_rules import load_project_rules_dict, resolve_net_rule
+        proj_rules_v = load_project_rules_dict(board)
+        min_h2h = float(proj_rules_v["rules"].get("min_hole_to_hole_mm", 0.25))
+        if clearance_mm is None:
+            clr = float(resolve_net_rule(proj_rules_v, net.name)["clearance_mm"])
+        else:
+            clr = float(clearance_mm)
+    except Exception:
+        clr = float(clearance_mm) if clearance_mm is not None else 0.2
+    target_lower = net.name.lower()
+    collisions: list[dict[str, Any]] = []
+
+    if check_collisions and positions_mm:
+        f_tracks = [
+            (
+                tr.net.name if tr.net else "",
+                board.get_layer_name(int(tr.layer)),
+                to_mm(tr.width) * 0.5,
+                to_mm(tr.start.x),
+                to_mm(tr.start.y),
+                to_mm(tr.end.x),
+                to_mm(tr.end.y),
+            )
+            for tr in board.get_tracks()
+            if isinstance(tr, Track) and (not tr.net or tr.net.name.lower() != target_lower)
+        ]
+        all_existing_vias = [
+            (
+                v.net.name if v.net else "",
+                to_mm(v.position.x),
+                to_mm(v.position.y),
+                to_mm(v.diameter) * 0.5,
+                to_mm(v.drill_diameter) * 0.5,
+            )
+            for v in board.get_vias()
+        ]
+        # Exact rotated-rectangle OBBs for all foreign pads + drill holes for ALL PTH/NPTH pads (same-net included!)
+        f_pads_obb: list[tuple[str, str, str, str, float, float, float, float, float]] = []
+        pth_holes: list[tuple[str, str, str, float, float, float]] = []
+        for fp in board.get_footprints():
+            ref = fp.reference_field.text.value if fp.reference_field else ""
+            if not fp.definition:
+                continue
+            fp_lyr = board.get_layer_name(int(fp.layer))
+            fp_deg = float(fp.orientation.degrees)
+            for p in fp.definition.pads:
+                pn = p.net.name if p.net and p.net.name else ""
+                px, py = to_mm(p.position.x), to_mm(p.position.y)
+                ptype = getattr(getattr(p, "_proto", None), "type", None)
+                is_pth = ptype in (_PbPadType.PT_PTH, _PbPadType.PT_NPTH)
+                if is_pth:
+                    try:
+                        dr_sz = p.padstack.drill.diameter
+                        hdr = max(to_mm(dr_sz.x), to_mm(dr_sz.y)) * 0.5
+                    except Exception:
+                        hdr = 0.4
+                    if hdr > 0.05:
+                        pth_holes.append((ref, str(p.number), pn, px, py, hdr))
+                if pn.lower() == target_lower:
+                    continue
+                try:
+                    sz = p.padstack.copper_layers[0].size
+                    hx, hy = to_mm(sz.x) * 0.5, to_mm(sz.y) * 0.5
+                except Exception:
+                    hx, hy = 0.4, 0.4
+                ply_lbl = "all" if is_pth else fp_lyr
+                f_pads_obb.append((ref, str(p.number), pn, ply_lbl, px, py, hx, hy, fp_deg))
+
+        for x_raw, y_raw in positions_mm:
+            vx, vy = float(x_raw), float(y_raw)
+            for tnet, tlyr, thw, tx1, ty1, tx2, ty2 in f_tracks:
+                raw_d, ox, oy = _pt_seg_closest(vx, vy, tx1, ty1, tx2, ty2)
+                d = raw_d - (vrad + thw)
+                if d < clr:
+                    collisions.append(
+                        {
+                            "pos_mm": [round(vx, 3), round(vy, 3)],
+                            "hits": "track",
+                            "obstacle_kind": "track",
+                            "foreign_net": tnet,
+                            "colliding_net": tnet,
+                            "layer": tlyr,
+                            "obstacle_xy_mm": [round(ox, 3), round(oy, 3)],
+                            "gap_mm": round(d, 3),
+                            "required_clearance_mm": round(clr, 4),
+                            "clearance_deficit_mm": round(clr - d, 4),
+                        }
+                    )
+                    break
+            for vnet, evx, evy, evr, evdr in all_existing_vias:
+                center_d = math.hypot(vx - evx, vy - evy)
+                if vnet.lower() != target_lower:
+                    d = center_d - (vrad + evr)
+                    if d < clr:
+                        collisions.append(
+                            {
+                                "pos_mm": [round(vx, 3), round(vy, 3)],
+                                "hits": "via",
+                                "obstacle_kind": "via",
+                                "foreign_net": vnet,
+                                "colliding_net": vnet,
+                                "layer": "all",
+                                "obstacle_xy_mm": [round(evx, 3), round(evy, 3)],
+                                "gap_mm": round(d, 3),
+                                "required_clearance_mm": round(clr, 4),
+                                "clearance_deficit_mm": round(clr - d, 4),
+                            }
+                        )
+                        break
+                # Check hole-to-hole drill spacing against BOTH foreign and same-net vias!
+                h2h_gap = center_d - (vdrill_r + evdr)
+                if h2h_gap < min_h2h:
+                    collisions.append(
+                        {
+                            "pos_mm": [round(vx, 3), round(vy, 3)],
+                            "hits": "via_hole_to_hole",
+                            "obstacle_kind": "hole_to_hole",
+                            "foreign_net": vnet,
+                            "colliding_net": vnet,
+                            "layer": "drill",
+                            "obstacle_xy_mm": [round(evx, 3), round(evy, 3)],
+                            "gap_mm": round(h2h_gap, 3),
+                            "required_clearance_mm": round(min_h2h, 4),
+                            "clearance_deficit_mm": round(min_h2h - h2h_gap, 4),
+                        }
+                    )
+                    break
+            for ref, pnum, pnet, ply_lbl, px, py, hx, hy, fdeg in f_pads_obb:
+                # Exact rotated-rectangle pad OBB distance (handles large rectangular SMD pads like Q9.4 accurately!)
+                raw_d, ox, oy = _pt_obb_closest(vx, vy, px, py, hx, hy, fdeg)
+                d = raw_d - vrad
+                if d < clr:
+                    collisions.append(
+                        {
+                            "pos_mm": [round(vx, 3), round(vy, 3)],
+                            "hits": f"pad {ref}.{pnum}",
+                            "obstacle_kind": "pad",
+                            "pad": f"{ref}.{pnum}",
+                            "foreign_net": pnet,
+                            "colliding_net": pnet,
+                            "layer": ply_lbl,
+                            "obstacle_xy_mm": [round(ox, 3), round(oy, 3)],
+                            "gap_mm": round(d, 3),
+                            "required_clearance_mm": round(clr, 4),
+                            "clearance_deficit_mm": round(clr - d, 4),
+                        }
+                    )
+                    break
+            for ref, pnum, pnet, px, py, hdr in pth_holes:
+                h2h_gap = math.hypot(vx - px, vy - py) - (vdrill_r + hdr)
+                if h2h_gap < min_h2h:
+                    collisions.append(
+                        {
+                            "pos_mm": [round(vx, 3), round(vy, 3)],
+                            "hits": f"pth_hole {ref}.{pnum}",
+                            "obstacle_kind": "hole_to_hole",
+                            "pad": f"{ref}.{pnum}",
+                            "foreign_net": pnet,
+                            "colliding_net": pnet,
+                            "layer": "drill",
+                            "obstacle_xy_mm": [round(px, 3), round(py, 3)],
+                            "gap_mm": round(h2h_gap, 3),
+                            "required_clearance_mm": round(min_h2h, 4),
+                            "clearance_deficit_mm": round(min_h2h - h2h_gap, 4),
+                        }
+                    )
+                    break
+
+    if collisions and abort_on_collision:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": (
+                    f"Aborted: {len(collisions)} via collision(s) detected across copper layers "
+                    f"(clearance_mm={round(clr, 4)}). Live board was NOT modified; shift coordinates "
+                    f"into a clear site or pass abort_on_collision=False to force."
+                ),
+                "net": net.name,
+                "clearance_mm": round(clr, 4),
+                "vias_created": 0,
+                "copper_collisions": collisions,
+                "undoable": False,
+            },
+            indent=2,
+        )
 
     vias = []
     for x, y in positions_mm:
@@ -543,10 +826,34 @@ def add_vias(
     with live_commit(board, f"KiCad Pilot: add {len(vias)} vias on {net.name}"):
         board.create_items(vias)
 
-    return json.dumps(
-        {"status": "ok", "net": net.name, "vias_created": len(vias), "undoable": True},
-        indent=2,
-    )
+    # Read back created vias to catch silent KiCad net hijacking (e.g., touching a foreign track/zone on creation)
+    net_hijack_warnings: list[dict[str, Any]] = []
+    try:
+        live_vias = [(to_mm(lv.position.x), to_mm(lv.position.y), lv.net.name if lv.net else "") for lv in board.get_vias()]
+        for x_raw, y_raw in positions_mm:
+            vx, vy = float(x_raw), float(y_raw)
+            matched = [lnet for lx, ly, lnet in live_vias if math.hypot(lx - vx, ly - vy) < 0.05]
+            if matched and all(m.lower() != target_lower for m in matched):
+                net_hijack_warnings.append(
+                    {"pos_mm": [round(vx, 3), round(vy, 3)], "requested_net": net.name, "actual_net": matched[0]}
+                )
+    except Exception:
+        pass
+
+    resp: dict[str, Any] = {
+        "status": "ok",
+        "net": net.name,
+        "vias_created": len(vias),
+        "copper_collisions": collisions,
+        "net_hijack_warnings": net_hijack_warnings,
+        "undoable": True,
+    }
+    if collisions or net_hijack_warnings:
+        resp["collision_warning"] = (
+            f"WARNING: {len(collisions)} via collision(s) and {len(net_hijack_warnings)} net reassignment(s) detected! "
+            f"Delete and reposition the offending via(s) into a clear multi-layer site."
+        )
+    return json.dumps(resp, indent=2)
 
 
 def push_tracks_and_vias(

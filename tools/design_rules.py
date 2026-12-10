@@ -12,7 +12,9 @@ plus Copperhead/Fang's 3-valued verification verdicts (PASS / FAIL / UNDECIDED).
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -20,6 +22,85 @@ from pathlib import Path
 from typing import Any
 
 from tools.ipc_client import KICAD_CLI, connect, fp_by_ref, get_board_file_path, temp_board_snapshot
+
+_DRC_MEM_CACHE: dict[str, dict[str, Any]] = {}
+_DRC_CACHE_DIR = Path(tempfile.gettempdir()) / "kicad_pilot_drc_cache"
+
+
+def run_drc_cached(pcb_path: Path, timeout: int = 60) -> dict[str, Any]:
+    """Run `kicad-cli pcb drc --format json --severity-all` with a deterministic SHA-256 content cache.
+
+    Keyed by the exact bytes of `.kicad_pcb` + sibling `.kicad_pro` + `.kicad_dru` + `KICAD_CLI` path,
+    so any 1-byte board or rule change misses cleanly while identical-board queries across tools
+    (`run_live_drc`, `get_unrouted_nets`, `render_board_view`, `replicate_channel`, `autoroute_nets`)
+    return in ~3 ms instead of spawning redundant 1.9 s `kicad-cli` subprocesses.
+    """
+    h = hashlib.sha256()
+    h.update(str(KICAD_CLI).encode("utf-8", errors="ignore"))
+    h.update(b"\x00pcb\x00")
+    try:
+        h.update(pcb_path.read_bytes())
+    except OSError:
+        return {}
+    for ext in (".kicad_pro", ".kicad_dru"):
+        sib = pcb_path.with_suffix(ext)
+        h.update(f"\x00{ext}\x00".encode("ascii"))
+        if sib.exists():
+            try:
+                h.update(sib.read_bytes())
+            except OSError:
+                pass
+    key = h.hexdigest()[:32]
+
+    cached = _DRC_MEM_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    cache_file = _DRC_CACHE_DIR / f"{key}.json"
+    if cache_file.exists():
+        try:
+            rep = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(rep, dict):
+                if len(_DRC_MEM_CACHE) >= 16:
+                    _DRC_MEM_CACHE.pop(next(iter(_DRC_MEM_CACHE)))
+                _DRC_MEM_CACHE[key] = rep
+                return rep
+        except Exception:
+            pass
+
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        out_json = Path(tf.name)
+    try:
+        subprocess.run(
+            [KICAD_CLI, "pcb", "drc", "--format", "json", "--severity-all", "-o", str(out_json), str(pcb_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        rep = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
+    except Exception:
+        rep = {}
+    finally:
+        out_json.unlink(missing_ok=True)
+
+    if isinstance(rep, dict) and rep:
+        if len(_DRC_MEM_CACHE) >= 16:
+            _DRC_MEM_CACHE.pop(next(iter(_DRC_MEM_CACHE)))
+        _DRC_MEM_CACHE[key] = rep
+        try:
+            _DRC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_c = _DRC_CACHE_DIR / f".tmp_{os.getpid()}_{key}.json"
+            tmp_c.write_text(json.dumps(rep), encoding="utf-8")
+            os.replace(tmp_c, cache_file)
+            # Prune cache directory softly if it grows large
+            entries = sorted(_DRC_CACHE_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
+            if len(entries) > 64:
+                for old in entries[: len(entries) - 48]:
+                    old.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return rep if isinstance(rep, dict) else {}
 
 
 def _find_project_files(board) -> tuple[Path | None, Path | None, Path | None]:
@@ -185,73 +266,147 @@ def resolve_net_rule(rules_bundle: dict[str, Any], net_name: str) -> dict[str, f
 
 
 def snapshot_drc_signatures(board) -> dict[str, Any]:
-    """Run non-destructive live DRC and return violation/unconnected signature counts for delta comparison."""
+    """Run non-destructive live DRC and return coordinate-keyed violation/unconnected multiset counts for delta comparison."""
+    from collections import Counter
+
     with temp_board_snapshot(board) as pcb_path:
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
-            out_json = Path(tf.name)
-        try:
-            subprocess.run(
-                [KICAD_CLI, "pcb", "drc", "--format", "json", "--severity-all", "-o", str(out_json), str(pcb_path)],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            rep = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
-        finally:
-            out_json.unlink(missing_ok=True)
+        rep = run_drc_cached(pcb_path)
+
+    # Vector-font silk/text witness coords jitter by ~0.01 mm across kicad-cli snapshots; omit coords for those warning types
+    _JITTER_WARN_TYPES = {
+        "silk_overlap",
+        "silk_over_copper",
+        "silk_edge_clearance",
+        "text_thickness",
+        "text_height",
+    }
 
     def _sig(v: dict[str, Any]) -> str:
-        items_s = "|".join(sorted(str(it.get("description", "")) for it in (v.get("items") or [])))
-        return f"{v.get('type','')}::{v.get('severity','')}::{items_s}"
+        vt = str(v.get("type", ""))
+        sev = str(v.get("severity", ""))
+        use_coords = not (sev.lower() == "warning" and vt in _JITTER_WARN_TYPES)
+        parts = []
+        for it in v.get("items") or []:
+            desc = str(it.get("description", ""))
+            pos = it.get("pos") or {}
+            if use_coords and "x" in pos and "y" in pos:
+                coord = f"@{round(float(pos['x']), 2)},{round(float(pos['y']), 2)}"
+            else:
+                coord = ""
+            parts.append(f"{desc}{coord}")
+        items_s = "|".join(sorted(parts))
+        return f"{vt}::{sev}::{items_s}"
 
     viol_list = rep.get("violations") or []
     unconn_list = rep.get("unconnected_items") or []
+    error_count = sum(1 for v in viol_list if str(v.get("severity", "")).lower() == "error")
+    warning_count = sum(1 for v in viol_list if str(v.get("severity", "")).lower() == "warning")
+
+    v_counts: Counter[str] = Counter()
+    v_samples: dict[str, dict[str, Any]] = {}
+    for v in viol_list:
+        k = _sig(v)
+        v_counts[k] += 1
+        v_samples.setdefault(k, v)
+
+    u_counts: Counter[str] = Counter()
+    u_samples: dict[str, dict[str, Any]] = {}
+    unconn_nets: set[str] = set()
+    for u in unconn_list:
+        k = _sig(u)
+        u_counts[k] += 1
+        u_samples.setdefault(k, u)
+        for sub in u.get("items") or []:
+            sd = str(sub.get("description", ""))
+            if "[" in sd and "]" in sd:
+                unconn_nets.add(sd.split("[")[-1].split("]")[0].strip())
+
     return {
         "violation_count": len(viol_list),
+        "error_count": error_count,
+        "warning_count": warning_count,
         "unconnected_count": len(unconn_list),
-        "violation_sigs": {_sig(v): v for v in viol_list},
-        "unconnected_sigs": {_sig(u): u for u in unconn_list},
+        "unconnected_nets": sorted(unconn_nets),
+        "violation_counts": dict(v_counts),
+        "unconnected_counts": dict(u_counts),
+        "violation_sigs": v_samples,
+        "unconnected_sigs": u_samples,
     }
 
 
 def compute_drc_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-    """Compute exact incremental DRC violations & airwires added or resolved by an edit."""
+    """Compute exact incremental DRC violations & airwires added or resolved by an edit (coordinate + multiplicity aware)."""
+    b_vc = before.get("violation_counts") or {k: 1 for k in (before.get("violation_sigs") or {})}
+    a_vc = after.get("violation_counts") or {k: 1 for k in (after.get("violation_sigs") or {})}
+    b_uc = before.get("unconnected_counts") or {k: 1 for k in (before.get("unconnected_sigs") or {})}
+    a_uc = after.get("unconnected_counts") or {k: 1 for k in (after.get("unconnected_sigs") or {})}
     b_v = before.get("violation_sigs") or {}
     a_v = after.get("violation_sigs") or {}
     b_u = before.get("unconnected_sigs") or {}
     a_u = after.get("unconnected_sigs") or {}
 
-    added_v = [a_v[k] for k in a_v if k not in b_v]
-    resolved_v = [b_v[k] for k in b_v if k not in a_v]
-    added_u = [a_u[k] for k in a_u if k not in b_u]
-    resolved_u = [b_u[k] for k in b_u if k not in a_u]
+    added_v: list[dict[str, Any]] = []
+    for k, cnt in a_vc.items():
+        diff = cnt - int(b_vc.get(k, 0))
+        if diff > 0 and k in a_v:
+            added_v.extend([a_v[k]] * diff)
+    resolved_v_cnt = 0
+    for k, cnt in b_vc.items():
+        diff = cnt - int(a_vc.get(k, 0))
+        if diff > 0:
+            resolved_v_cnt += diff
+
+    added_u: list[dict[str, Any]] = []
+    for k, cnt in a_uc.items():
+        diff = cnt - int(b_uc.get(k, 0))
+        if diff > 0 and k in a_u:
+            added_u.extend([a_u[k]] * diff)
+    resolved_u_cnt = 0
+    for k, cnt in b_uc.items():
+        diff = cnt - int(a_uc.get(k, 0))
+        if diff > 0:
+            resolved_u_cnt += diff
+
+    # Sort errors first so actionable regressions are never hidden behind warnings
+    added_v.sort(key=lambda v: (0 if str(v.get("severity", "")).lower() == "error" else 1, v.get("type", "")))
 
     def _fmt(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        out = []
-        for it in items[:15]:
-            out.append(
-                {
-                    "type": it.get("type", ""),
-                    "severity": it.get("severity", ""),
+        grouped: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
+        order: list[tuple[str, str, tuple[str, ...]]] = []
+        for it in items:
+            sub_descs = tuple(sub.get("description", "") for sub in (it.get("items") or [])[:2])
+            gk = (str(it.get("type", "")), str(it.get("severity", "")), sub_descs)
+            if gk not in grouped:
+                order.append(gk)
+                grouped[gk] = {
+                    "type": gk[0],
+                    "severity": gk[1],
                     "description": it.get("description", ""),
-                    "items": [sub.get("description", "") for sub in (it.get("items") or [])[:2]],
+                    "items": list(sub_descs),
+                    "count": 1,
                 }
-            )
-        return out
+            else:
+                grouped[gk]["count"] += 1
+        return [grouped[k] for k in order[:15]]
 
-    # Only error-severity DRC violations or new open airwires trigger FAIL
     added_errors = [v for v in added_v if str(v.get("severity", "")).lower() == "error"]
-    verdict = "FAIL" if (added_errors or added_u) else "PASS"
+    added_warnings = [v for v in added_v if str(v.get("severity", "")).lower() == "warning"]
+    net_new_unconnected = int(after.get("unconnected_count", 0)) > int(before.get("unconnected_count", 0))
+    verdict = "FAIL" if (added_errors or (added_u and net_new_unconnected)) else "PASS"
     return {
         "verdict": verdict,
         "before_violations": before.get("violation_count", 0),
         "after_violations": after.get("violation_count", 0),
+        "before_errors": before.get("error_count", 0),
+        "after_errors": after.get("error_count", 0),
+        "before_warnings": before.get("warning_count", 0),
+        "after_warnings": after.get("warning_count", 0),
         "added_violation_count": len(added_v),
         "added_error_count": len(added_errors),
-        "resolved_violation_count": len(resolved_v),
+        "added_warning_count": len(added_warnings),
+        "resolved_violation_count": resolved_v_cnt,
         "added_unconnected_count": len(added_u),
-        "resolved_unconnected_count": len(resolved_u),
+        "resolved_unconnected_count": resolved_u_cnt,
         "added_violations": _fmt(added_v),
         "added_unconnected": _fmt(added_u),
     }

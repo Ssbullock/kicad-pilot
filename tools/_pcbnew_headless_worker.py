@@ -264,10 +264,15 @@ def main() -> None:
                         v.SetWidth(int(it["diameter"]))
                         v.SetDrill(int(it["drill"]))
                         v.SetViaType(pcbnew.VIATYPE_THROUGH)
+                        if hasattr(v, "SetIsFree"):
+                            try:
+                                v.SetIsFree(True)
+                            except Exception:
+                                pass
+                        board.Add(v)
                         ni = _find_net(board, it.get("net") or "")
                         if ni is not None:
                             v.SetNet(ni)
-                        board.Add(v)
                         created_ids.append(str(v.m_Uuid.AsString()))
                 pcbnew.SaveBoard(pcb_path, board)
                 resp = {"ok": True, "created_ids": created_ids}

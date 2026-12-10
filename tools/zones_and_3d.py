@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from pathlib import Path
 from typing import Any
 
 from kipy.board_types import (
@@ -28,6 +30,7 @@ from tools.ipc_client import (
     live_commit,
     resolve_layer,
     resolve_net,
+    temp_board_snapshot,
     uv_to_mm,
 )
 
@@ -162,11 +165,127 @@ def add_copper_pour(
     )
 
 
+def extract_zone_islands(pcb_text: str) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """Extract filled copper polygon islands keyed by (net_name, layer) with area, bbox, and center."""
+    out: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    if not pcb_text:
+        return out
+    xy_re = re.compile(r"\(xy\s+([-\d.]+)\s+([-\d.]+)\)")
+    net_name_re = re.compile(r'\(net_name\s+"([^"]*)"\)')
+    net_str_re = re.compile(r'\(net\s+"([^"]*)"\)')
+    lyr_re = re.compile(r'\(layer\s+"([^"]+)"\)')
+
+    for zm in re.finditer(r"\(zone\b", pcb_text):
+        depth = 0
+        end = zm.start()
+        for idx in range(zm.start(), len(pcb_text)):
+            ch = pcb_text[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end = idx + 1
+                    break
+        zblk = pcb_text[zm.start():end]
+        head = zblk[:450]
+        if "(keepout" in head:
+            continue
+        nm = net_name_re.search(head) or net_str_re.search(head)
+        znet = nm.group(1).strip() if nm else ""
+        if not znet:
+            continue
+
+        for fpm in re.finditer(r"\(filled_polygon\b", zblk):
+            d2 = 0
+            fend = fpm.start()
+            for idx in range(fpm.start(), len(zblk)):
+                ch = zblk[idx]
+                if ch == "(":
+                    d2 += 1
+                elif ch == ")":
+                    d2 -= 1
+                    if d2 == 0:
+                        fend = idx + 1
+                        break
+            fpblk = zblk[fpm.start():fend]
+            lm = lyr_re.search(fpblk[:160])
+            if not lm:
+                continue
+            pts = [(float(x), float(y)) for x, y in xy_re.findall(fpblk)]
+            if len(pts) < 3:
+                continue
+            # Shoelace area in mm^2
+            acc = 0.0
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+                acc += x0 * y1 - x1 * y0
+            area = abs(acc) * 0.5
+            if area < 0.05:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+            out.setdefault((znet, lm.group(1)), []).append(
+                {
+                    "area_mm2": round(area, 2),
+                    "center_mm": [round(0.5 * (minx + maxx), 2), round(0.5 * (miny + maxy), 2)],
+                    "bbox_mm": [round(minx, 2), round(miny, 2), round(maxx, 2), round(maxy, 2)],
+                }
+            )
+    return out
+
+
+def summarize_zone_islands(pcb_path: Path) -> tuple[dict[tuple[str, str], list[dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (raw_islands, multi_island_summary, non_gnd_split_warnings) for filled zones on `pcb_path`."""
+    try:
+        pcb_text = pcb_path.read_text(encoding="utf-8", errors="replace") if pcb_path.exists() else ""
+    except OSError:
+        return {}, [], []
+    islands = extract_zone_islands(pcb_text)
+    multi: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    for (znet, lyr), polys in islands.items():
+        if len(polys) < 2:
+            continue
+        ordered = sorted(polys, key=lambda d: d["area_mm2"])
+        entry = {
+            "net": znet,
+            "layer": lyr,
+            "island_count": len(ordered),
+            "largest_area_mm2": ordered[-1]["area_mm2"],
+            "smallest_area_mm2": ordered[0]["area_mm2"],
+            "smallest_center_mm": ordered[0]["center_mm"],
+            "smallest_bbox_mm": ordered[0]["bbox_mm"],
+        }
+        multi.append(entry)
+        if znet.upper() != "GND" and ordered[0]["area_mm2"] < 30.0:
+            warnings.append(entry)
+    multi.sort(key=lambda e: (0 if e["net"].upper() != "GND" else 1, -e["island_count"], e["net"], e["layer"]))
+    warnings.sort(key=lambda e: (e["smallest_area_mm2"], e["net"], e["layer"]))
+    return islands, multi[:15], warnings[:10]
+
+
 def refill_zones() -> str:
-    """Trigger KiCad to refill all copper zones live on the open board."""
+    """Trigger KiCad to refill all copper zones live on the open board and report multi-island pour splits."""
     _, board = connect()
     board.refill_zones()
-    return json.dumps({"status": "ok", "zone_count": len(board.get_zones())}, indent=2)
+    z_cnt = len(board.get_zones())
+    payload: dict[str, Any] = {"status": "ok", "zone_count": z_cnt}
+    if z_cnt > 0:
+        try:
+            with temp_board_snapshot(board) as pcb_path:
+                _, multi, split_warns = summarize_zone_islands(pcb_path)
+            if multi:
+                payload["multi_island_zones"] = multi
+            if split_warns:
+                payload["zone_split_warnings"] = split_warns
+                payload["warning"] = (
+                    f"{len(split_warns)} non-GND copper pour(s) have small disconnected island(s) "
+                    f"(check `zone_split_warnings` to ensure high-current pads were not severed from their pour)."
+                )
+        except Exception:
+            pass
+    return json.dumps(payload, indent=2)
 
 
 def delete_zones(name_query: str = "", net_name: str = "", keepouts_only: bool = False) -> str:

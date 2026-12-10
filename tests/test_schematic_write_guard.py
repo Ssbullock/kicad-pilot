@@ -540,6 +540,7 @@ def test_no_unguarded_schematic_writes_left() -> None:
         ("schematic_quality.py", "md_path.write_text("),
         ("schematic_quality.py", "h_path.write_text("),
         ("snapshots.py", "JOURNAL_FILE.write_text("),
+        ("design_rules.py", "tmp_c.write_text("),  # temp DRC JSON cache in /tmp
         ("datasheets.py", "dest.write_bytes("),
         ("server.py", "fpath.write_bytes(raw)"),  # chat screenshot attachments
     }

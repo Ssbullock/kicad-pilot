@@ -765,28 +765,41 @@ def _prune_dangling_track_stubs(board, net_names: set[str]) -> int:
     return len(to_remove)
 
 
-def _auto_stitch_isolated_gnd_pads(board) -> list[dict[str, Any]]:
-    """Detect any isolated SMD GND pad OR disconnected F.Cu/B.Cu GND copper pour island and drop a clean stitching via."""
+def _auto_stitch_isolated_gnd_pads(board, scope_refs: set[str] | None = None) -> list[dict[str, Any]]:
+    """Detect any isolated SMD GND pad OR disconnected F.Cu/B.Cu GND copper pour island inside Edge.Cuts and drop a clean stitching via.
+
+    Never stitches footprints sitting outside Edge.Cuts (e.g. off-board ratsnest parts).
+    If `scope_refs` is provided, pad-level stitching is restricted to pads belonging to `scope_refs`.
+    """
+    from tools.placement import _get_board_edge_bbox
+
     stitched: list[dict[str, Any]] = []
     gnd_net = resolve_net(board, "GND")
     if gnd_net is None:
         return stitched
 
+    edge_bb = _get_board_edge_bbox(board)
+
+    def _inside_board(x: float, y: float, margin: float = 0.2) -> bool:
+        if edge_bb is None:
+            return True
+        return (edge_bb[0] + margin) <= x <= (edge_bb[2] - margin) and (edge_bb[1] + margin) <= y <= (edge_bb[3] - margin)
+
+    scope_pad_pts: list[tuple[float, float]] = []
+    if scope_refs:
+        for ofp in board.get_footprints():
+            ref = ofp.reference_field.text.value if ofp.reference_field else ""
+            if ref in scope_refs and ofp.definition:
+                for p in ofp.definition.pads:
+                    if p.net and p.net.name.upper() == "GND":
+                        scope_pad_pts.append((to_mm(p.position.x), to_mm(p.position.y)))
+
+    from tools.design_rules import run_drc_cached
+
     pcb_text = ""
     with temp_board_snapshot(board) as pcb_path:
         pcb_text = pcb_path.read_text(encoding="utf-8", errors="replace")
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
-            out_json = Path(tf.name)
-        try:
-            subprocess.run(
-                [KICAD_CLI, "pcb", "drc", "--format", "json", "--severity-all", "-o", str(out_json), str(pcb_path)],
-                check=False,
-                capture_output=True,
-                timeout=45,
-            )
-            rep = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
-        finally:
-            out_json.unlink(missing_ok=True)
+        rep = run_drc_cached(pcb_path, timeout=45)
 
     unconnected = rep.get("unconnected_items") or []
     isolated_pads: list[tuple[float, float, str]] = []
@@ -796,7 +809,13 @@ def _auto_stitch_isolated_gnd_pads(board) -> list[dict[str, Any]]:
             desc = item.get("description") or ""
             pos = item.get("pos") or {}
             if "[GND]" in desc and desc.startswith("Pad "):
-                isolated_pads.append((float(pos.get("x", 0.0)), float(pos.get("y", 0.0)), desc))
+                px, py = float(pos.get("x", 0.0)), float(pos.get("y", 0.0))
+                if not _inside_board(px, py, margin=-0.1):
+                    continue
+                if scope_refs:
+                    if not any(math.hypot(px - spx, py - spy) < 0.35 for spx, spy in scope_pad_pts):
+                        continue
+                isolated_pads.append((px, py, desc))
             elif "[GND]" in desc and desc.startswith("Zone "):
                 has_isolated_gnd_zone = True
 
@@ -848,6 +867,8 @@ def _auto_stitch_isolated_gnd_pads(board) -> list[dict[str, Any]]:
         return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
     def _spot_clear(vx: float, vy: float) -> bool:
+        if not _inside_board(vx, vy, margin=0.5):
+            return False
         for fx, fy, r in foreign_pts:
             if math.hypot(vx - fx, vy - fy) < r:
                 return False
@@ -859,12 +880,14 @@ def _auto_stitch_isolated_gnd_pads(board) -> list[dict[str, Any]]:
     to_create: list[Any] = []
     seen_pads: set[str] = set()
     f_cu = resolve_layer(board, "F.Cu")
+    b_cu = resolve_layer(board, "B.Cu")
 
-    # 1) Stitch isolated SMD GND pads directly
+    # 1) Stitch isolated SMD GND pads directly (on their actual copper layer)
     for px, py, desc in isolated_pads:
         if desc in seen_pads:
             continue
         seen_pads.add(desc)
+        pad_layer = b_cu if "B.Cu" in desc else f_cu
         chosen: tuple[float, float] | None = None
         for radius in (0.75, 1.0, 1.25, 1.55, 1.85):
             for deg in range(0, 360, 20):
@@ -886,7 +909,7 @@ def _auto_stitch_isolated_gnd_pads(board) -> list[dict[str, Any]]:
             via.drill_diameter = from_mm(0.3)
             tr = Track()
             tr.net = gnd_net
-            tr.layer = f_cu
+            tr.layer = pad_layer
             tr.width = from_mm(0.25)
             tr.start = Vector2.from_xy_mm(px, py)
             tr.end = Vector2.from_xy_mm(vx, vy)

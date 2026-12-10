@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 from typing import Any
@@ -28,6 +29,226 @@ def _pt_seg_dist_mm(px: float, py: float, sx: float, sy: float, ex: float, ey: f
         return math.hypot(px - sx, py - sy)
     t = max(0.0, min(1.0, ((px - sx) * vx + (py - sy) * vy) / l2))
     return math.hypot(px - (sx + t * vx), py - (sy + t * vy))
+
+
+def _pt_obb_dist_mm(
+    px: float, py: float, cx: float, cy: float, hx: float, hy: float, deg: float
+) -> float:
+    """Exact Euclidean distance from point (px, py) to rotated rectangle centered at (cx, cy)."""
+    rad = math.radians(-deg)
+    c, s = math.cos(rad), math.sin(rad)
+    lx = (px - cx) * c + (py - cy) * s
+    ly = -(px - cx) * s + (py - cy) * c
+    dx = max(abs(lx) - hx, 0.0)
+    dy = max(abs(ly) - hy, 0.0)
+    return math.hypot(dx, dy)
+
+
+def _local_same_layer_splice(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    w_mm: float,
+    clr_mm: float,
+    pad_obbs: list[tuple[float, float, float, float, float]],
+    tracks_same_lyr: list[tuple[float, float, float, float, float]],
+    vias_all: list[tuple[float, float, float]],
+    board_bbox: tuple[float, float, float, float] | None,
+) -> list[tuple[float, float, float, float]]:
+    """Fast local 2D octilinear (0/45/90 deg) same-layer A* splice for short internal channel nets (<= 12 mm).
+
+    Used when a single foreign obstacle (e.g. cogless `NTC` crossing `Net-(Q9-Pad1)`) or 180-deg passive flip
+    prevents verbatim cloning of a short pad-to-pad internal channel trace, avoiding global wraparound detours.
+    Returns a minimal list of `(x1, y1, x2, y2)` segments on the same layer, or `[]` if no DRC-clean path exists.
+    """
+    dist01 = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+    if dist01 < 0.05 or dist01 > 12.0:
+        return []
+
+    hw = w_mm * 0.5
+    # Slight +0.015 mm margin so snapped diagonal corners clear KiCad DRC cleanly
+    eff_clr = clr_mm + 0.015
+
+    pad_margin = 2.8
+    wx0 = min(p0[0], p1[0]) - pad_margin
+    wx1 = max(p0[0], p1[0]) + pad_margin
+    wy0 = min(p0[1], p1[1]) - pad_margin
+    wy1 = max(p0[1], p1[1]) + pad_margin
+    if board_bbox is not None:
+        wx0 = max(wx0, board_bbox[0] + 0.35)
+        wy0 = max(wy0, board_bbox[1] + 0.35)
+        wx1 = min(wx1, board_bbox[2] - 0.35)
+        wy1 = min(wy1, board_bbox[3] - 0.35)
+
+    # Pre-filter obstacles to local search window (+2 mm) for O(1) inner checks
+    lx0, ly0, lx1, ly1 = wx0 - 2.0, wy0 - 2.0, wx1 + 2.0, wy1 + 2.0
+    loc_pads = [
+        o for o in pad_obbs
+        if (o[0] + math.hypot(o[2], o[3]) >= lx0 and o[0] - math.hypot(o[2], o[3]) <= lx1
+            and o[1] + math.hypot(o[2], o[3]) >= ly0 and o[1] - math.hypot(o[2], o[3]) <= ly1)
+    ]
+    loc_tracks = [
+        t for t in tracks_same_lyr
+        if (max(t[1], t[3]) + t[0] >= lx0 and min(t[1], t[3]) - t[0] <= lx1
+            and max(t[2], t[4]) + t[0] >= ly0 and min(t[2], t[4]) - t[0] <= ly1)
+    ]
+    loc_vias = [
+        v for v in vias_all
+        if (v[0] + v[2] >= lx0 and v[0] - v[2] <= lx1 and v[1] + v[2] >= ly0 and v[1] - v[2] <= ly1)
+    ]
+
+    def _pt_clear(x: float, y: float, margin: float = eff_clr) -> bool:
+        if x < wx0 or x > wx1 or y < wy0 or y > wy1:
+            return False
+        for cx, cy, hx, hy, deg in loc_pads:
+            if _pt_obb_dist_mm(x, y, cx, cy, hx, hy, deg) < (hw + margin):
+                return False
+        for thw, tx1, ty1, tx2, ty2 in loc_tracks:
+            if _pt_seg_dist_mm(x, y, tx1, ty1, tx2, ty2) < (hw + thw + margin):
+                return False
+        for vx, vy, vr in loc_vias:
+            if math.hypot(x - vx, y - vy) < (hw + vr + margin):
+                return False
+        return True
+
+    def _seg_clear(ax: float, ay: float, bx: float, by: float, margin: float = eff_clr) -> bool:
+        # Check endpoints + sub-samples along segment (fast & exact for short <= 12 mm segments)
+        slen = math.hypot(bx - ax, by - ay)
+        steps = max(2, int(math.ceil(slen / 0.08)))
+        for k in range(steps + 1):
+            t = k / steps
+            if not _pt_clear(ax + t * (bx - ax), ay + t * (by - ay), margin=margin):
+                return False
+        return True
+
+    # Fast check: direct straight or 1-bend 45° line (zero A* needed if wide open!)
+    if _seg_clear(p0[0], p0[1], p1[0], p1[1]):
+        return [(round(p0[0], 4), round(p0[1], 4), round(p1[0], 4), round(p1[1], 4))]
+
+    dirs = [
+        (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+        (1, 1, 1.41421356), (1, -1, 1.41421356), (-1, 1, 1.41421356), (-1, -1, 1.41421356),
+    ]
+
+    for grid_step, max_exp, run_margin in (
+        (0.10, 4500, eff_clr),
+        (0.05, 14000, eff_clr),
+        (0.05, 14000, clr_mm),
+    ):
+        nx = max(2, int(math.ceil((wx1 - wx0) / grid_step)) + 1)
+        ny = max(2, int(math.ceil((wy1 - wy0) / grid_step)) + 1)
+
+        def _to_grid(pt: tuple[float, float]) -> tuple[int, int]:
+            return (
+                max(0, min(nx - 1, int(round((pt[0] - wx0) / grid_step)))),
+                max(0, min(ny - 1, int(round((pt[1] - wy0) / grid_step)))),
+            )
+
+        def _to_world(ix: int, iy: int) -> tuple[float, float]:
+            return (wx0 + ix * grid_step, wy0 + iy * grid_step)
+
+        sg = _to_grid(p0)
+        eg = _to_grid(p1)
+        clear_cache: dict[tuple[int, int], bool] = {}
+
+        def _cell_ok(ix: int, iy: int) -> bool:
+            if ix < 0 or ix >= nx or iy < 0 or iy >= ny:
+                return False
+            if (ix, iy) == sg or (ix, iy) == eg:
+                return True
+            v = clear_cache.get((ix, iy))
+            if v is not None:
+                return v
+            wx, wy = _to_world(ix, iy)
+            ok = _pt_clear(wx, wy, margin=run_margin)
+            clear_cache[(ix, iy)] = ok
+            return ok
+
+        # State: (f, g, ix, iy, prev_dir_idx)
+        pq: list[tuple[float, float, int, int, int]] = []
+        h0 = math.hypot(eg[0] - sg[0], eg[1] - sg[1])
+        heapq.heappush(pq, (h0, 0.0, sg[0], sg[1], -1))
+        best_g: dict[tuple[int, int], float] = {sg: 0.0}
+        parent: dict[tuple[int, int], tuple[int, int]] = {}
+        goal_hit: tuple[int, int] | None = None
+        exp = 0
+
+        while pq and exp < max_exp:
+            _f, g, cx, cy, pdir = heapq.heappop(pq)
+            if g > best_g.get((cx, cy), 1e9) + 1e-6:
+                continue
+            if (cx, cy) == eg or (abs(cx - eg[0]) <= 1 and abs(cy - eg[1]) <= 1):
+                wx, wy = _to_world(cx, cy)
+                if _seg_clear(wx, wy, p1[0], p1[1], margin=clr_mm * 0.96):
+                    goal_hit = (cx, cy)
+                    break
+            exp += 1
+            wx_c, wy_c = _to_world(cx, cy)
+            for didx, (dx, dy, dcost) in enumerate(dirs):
+                nix, niy = cx + dx, cy + dy
+                if not _cell_ok(nix, niy):
+                    continue
+                if dx != 0 and dy != 0:
+                    # Midpoint check prevents diagonal steps from slicing across thin foreign traces
+                    wx_n, wy_n = _to_world(nix, niy)
+                    if not _pt_clear(0.5 * (wx_c + wx_n), 0.5 * (wy_c + wy_n), margin=run_margin):
+                        continue
+                turn_pen = 0.0 if (pdir == -1 or pdir == didx) else 0.18
+                ng = g + dcost + turn_pen
+                if ng < best_g.get((nix, niy), 1e9) - 1e-6:
+                    best_g[(nix, niy)] = ng
+                    parent[(nix, niy)] = (cx, cy)
+                    h = math.hypot(eg[0] - nix, eg[1] - niy)
+                    heapq.heappush(pq, (ng + h * 1.05, ng, nix, niy, didx))
+
+        if goal_hit is None:
+            continue
+
+        # Reconstruct grid path and collapse collinear 0/45/90-deg runs into clean KiCad segments
+        rev_cells = [goal_hit]
+        cur = goal_hit
+        while cur in parent:
+            cur = parent[cur]
+            rev_cells.append(cur)
+        rev_cells.reverse()
+
+        pts_world: list[tuple[float, float]] = [(p0[0], p0[1])]
+        for ix, iy in rev_cells[1:]:
+            pts_world.append(_to_world(ix, iy))
+        if math.hypot(pts_world[-1][0] - p1[0], pts_world[-1][1] - p1[1]) >= 0.005:
+            pts_world.append((p1[0], p1[1]))
+
+        # Simplify collinear intermediate vertices
+        simp: list[tuple[float, float]] = [pts_world[0]]
+        for pt in pts_world[1:-1]:
+            ax, ay = simp[-1]
+            bx, by = pt
+            if math.hypot(bx - ax, by - ay) < 0.02:
+                continue
+            if len(simp) >= 2:
+                px0, py0 = simp[-2]
+                v1x, v1y = ax - px0, ay - py0
+                v2x, v2y = bx - ax, by - ay
+                cross = abs(v1x * v2y - v1y * v2x)
+                dot = v1x * v2x + v1y * v2y
+                if dot > 0 and cross <= 1e-4 * (math.hypot(v1x, v1y) * math.hypot(v2x, v2y) + 1e-9):
+                    simp[-1] = pt
+                    continue
+            simp.append(pt)
+        if math.hypot(pts_world[-1][0] - simp[-1][0], pts_world[-1][1] - simp[-1][1]) >= 0.005:
+            simp.append(pts_world[-1])
+
+        segs: list[tuple[float, float, float, float]] = []
+        valid = True
+        for a, b in zip(simp, simp[1:]):
+            if math.hypot(b[0] - a[0], b[1] - a[1]) < 0.01:
+                continue
+            if not _seg_clear(a[0], a[1], b[0], b[1], margin=clr_mm * 0.96):
+                valid = False
+                break
+            segs.append((round(a[0], 4), round(a[1], 4), round(b[0], 4), round(b[1], 4)))
+        if valid and segs:
+            return segs
+    return []
 
 
 def _fp_copper_sides(board, fp) -> set[str]:
@@ -553,6 +774,54 @@ def _fp_bbox_mm(board, fp) -> tuple[float, float, float, float]:
     return (cx - 1.5, cy - 1.5, cx + 1.5, cy + 1.5)
 
 
+def _seg_seg_dist(
+    ax1: float, ay1: float, ax2: float, ay2: float,
+    bx1: float, by1: float, bx2: float, by2: float,
+) -> float:
+    """Exact Euclidean distance between two 2D line segments A and B (0.0 if intersecting)."""
+    import math
+
+    def _orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    def _on_seg(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> bool:
+        return (
+            min(px, rx) - 1e-9 <= qx <= max(px, rx) + 1e-9
+            and min(py, ry) - 1e-9 <= qy <= max(py, ry) + 1e-9
+        )
+
+    o1 = _orient(ax1, ay1, ax2, ay2, bx1, by1)
+    o2 = _orient(ax1, ay1, ax2, ay2, bx2, by2)
+    o3 = _orient(bx1, by1, bx2, by2, ax1, ay1)
+    o4 = _orient(bx1, by1, bx2, by2, ax2, ay2)
+
+    if ((o1 > 0) != (o2 > 0)) and ((o3 > 0) != (o4 > 0)):
+        return 0.0
+    if abs(o1) < 1e-9 and _on_seg(ax1, ay1, bx1, by1, ax2, ay2):
+        return 0.0
+    if abs(o2) < 1e-9 and _on_seg(ax1, ay1, bx2, by2, ax2, ay2):
+        return 0.0
+    if abs(o3) < 1e-9 and _on_seg(bx1, by1, ax1, ay1, bx2, by2):
+        return 0.0
+    if abs(o4) < 1e-9 and _on_seg(bx1, by1, ax2, ay2, bx2, by2):
+        return 0.0
+
+    def _pt_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+        dx, dy = x2 - x1, y2 - y1
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-9:
+            return math.hypot(px - x1, py - y1)
+        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+        return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+    return min(
+        _pt_seg(ax1, ay1, bx1, by1, bx2, by2),
+        _pt_seg(ax2, ay2, bx1, by1, bx2, by2),
+        _pt_seg(bx1, by1, ax1, ay1, ax2, ay2),
+        _pt_seg(bx2, by2, ax1, ay1, ax2, ay2),
+    )
+
+
 def replicate_channel(
     source_refs: list[str],
     target_refs: list[str],
@@ -566,12 +835,20 @@ def replicate_channel(
     For example, replicate PUMP_4 driver parts ['J6', 'Q4', 'R10', 'D8'] onto PUMP_2 ['J4', 'Q2', 'R8', 'D6'].
     Uses the first footprint in target_refs as the anchor unless anchor_offset_mm is provided.
 
+    Features:
+    - Multi-pin-first net mapping with automatic 180° flip for pin-swapped symmetric 2-pin passives (R/C/L/FB).
+    - Homologous host-IC offset inference (e.g. U_CAN2 - U_CAN1) + layer-aware ratsnest-guided auto-stacking.
+    - Pad-anchored graph extraction (iterative leaf peeling) so ONLY internal channel copper & pad-embedded thermal
+      via arrays are cloned (including intra-channel SMD-to-PTH GND straps), never external feeder tails.
+    - Pre-commit foreign-copper collision guard on cloned tracks/vias and obstacle-checked power taps.
+    - Precise clearance-only GND via removal (never wipes unrelated corridor vias) and Edge.Cuts-clipped GND stitching.
+
     Args:
         source_refs: Ordered list of template channel references (anchor first).
         target_refs: Ordered list of target channel references matching source_refs 1-to-1.
-        anchor_offset_mm: Optional [dx_mm, dy_mm] shift from source_refs[0]; if omitted, uses target_refs[0]'s current position.
-        copy_routing: If True (default), clones the source channel's exact internal tracks, widths, layers (F.Cu/B.Cu), and vias.
-        reroute: If True (default), nudges blocking vias, routes remaining airwires & collided diff pairs, refills zones, and checks DRC.
+        anchor_offset_mm: Optional [dx_mm, dy_mm] shift from source_refs[0]; if omitted, auto-infers or uses target_refs[0].
+        copy_routing: If True (default), clones the source channel's exact internal tracks, widths, layers, and pad vias.
+        reroute: If True (default), taps power rails cleanly, routes remaining target airwires, refills zones, and checks DRC.
     """
     if len(source_refs) != len(target_refs) or len(source_refs) < 2:
         return json.dumps({"status": "error", "error": "source_refs and target_refs must have the same length (>= 2)."})
@@ -583,9 +860,13 @@ def replicate_channel(
     from tools.autoroute import _diagnose_unrouted_endpoints, autoroute_diff_pairs, autoroute_nets, get_unrouted_nets
     from tools.codesign import _auto_stitch_isolated_gnd_pads, _prune_dangling_track_stubs
     from tools.design_rules import compute_drc_delta, load_project_rules_dict, snapshot_drc_signatures
-    from tools.ipc_client import resolve_net
+    from tools.ipc_client import resolve_layer, resolve_net
 
-    _POWER_NET_RE = re.compile(r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|vcc|vdd|vbat|vbus|vin|vout|gnd.*)$", re.IGNORECASE)
+    _POWER_NET_RE = re.compile(
+        r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|\+?batt|vcc|vdd|vbat|vbus|vin|vout|gnd.*|agnd|dgnd|pgnd|vss)$",
+        re.IGNORECASE,
+    )
+    _SYMMETRIC_2PIN_RE = re.compile(r"^(R|C|L|FB|RN)\d*", re.IGNORECASE)
     _DIFF_PAIR_BASE_RE = re.compile(
         r"(usb|can|rs485|lvds|eth|mdio|rgmii|mipi|hdmi|pcie|sata|sgmii|diff|clk|tx|rx|dp$|dn$)",
         re.IGNORECASE,
@@ -623,11 +904,44 @@ def replicate_channel(
         t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
         return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
+    def _pad_meta(fp, default_layer: int) -> list[tuple[float, float, float, str, bool, int, str]]:
+        """Return [(px, py, rad_mm, net_name, is_pth, layer_id, pad_num), ...] for a footprint."""
+        out: list[tuple[float, float, float, str, bool, int, str]] = []
+        if not fp or not fp.definition:
+            return out
+        fp_layer = int(fp.layer) if hasattr(fp, "layer") else default_layer
+        for p in fp.definition.pads:
+            pn = p.net.name if p.net and p.net.name else ""
+            try:
+                sz = p.padstack.copper_layers[0].size
+                rad = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+            except Exception:
+                rad = 0.65
+            is_pth = False
+            try:
+                pt_s = str(p.pad_type or "").upper()
+                is_pth = (
+                    ("PTH" in pt_s)
+                    or ("NPTH" in pt_s)
+                    or (getattr(p.padstack, "drill", None) is not None and to_mm(p.padstack.drill.diameter.x) > 0.05)
+                )
+            except Exception:
+                is_pth = False
+            out.append((to_mm(p.position.x), to_mm(p.position.y), max(rad, 0.35), pn, is_pth, fp_layer, str(p.number)))
+        return out
+
     _, board = connect()
     by_ref = fp_by_ref(board)
     missing = [r for r in source_refs + target_refs if r not in by_ref]
     if missing:
         return json.dumps({"status": "error", "error": "Missing footprints", "missing": missing})
+
+    f_cu_layer = resolve_layer(board, "F.Cu")
+    proj_rules = load_project_rules_dict(board)
+    min_w = max(0.2, float(proj_rules["rules"]["min_track_width_mm"]))
+    min_clr = max(0.2, float(proj_rules["rules"]["min_clearance_mm"]))
+    min_vs = max(0.6, float(proj_rules["rules"]["min_via_diameter_mm"]))
+    min_vd = max(0.3, float(proj_rules["rules"]["min_via_drill_mm"]))
 
     before_drc = snapshot_drc_signatures(board) if reroute else None
 
@@ -662,7 +976,105 @@ def replicate_channel(
                 indent=2,
             )
 
+    # 1) Build pin-swap-safe 1-to-1 net map (multi-pin anchors first, then symmetric 2-pin passives!)
+    src_to_dst_net: dict[str, str] = {}
+    pin_swapped_refs: set[str] = set()
+    src_pad_info: list[tuple[float, float, float, str, bool, int, str]] = []
+    target_channel_nets: set[str] = set()
+    src_set = set(source_refs)
+    tgt_set = set(target_refs)
+
+    multi_pairs: list[tuple[str, str]] = []
+    sym2_pairs: list[tuple[str, str]] = []
+    for sref, tref in zip(source_refs, target_refs):
+        sfp = by_ref[sref]
+        spads = {str(p.number): p for p in (sfp.definition.pads if sfp.definition else [])}
+        if len(spads) == 2 and _SYMMETRIC_2PIN_RE.match(sref):
+            sym2_pairs.append((sref, tref))
+        else:
+            multi_pairs.append((sref, tref))
+
+    for sref, tref in multi_pairs:
+        sfp, tfp = by_ref[sref], by_ref[tref]
+        spads = {str(p.number): p for p in (sfp.definition.pads if sfp.definition else [])}
+        tpads = {str(p.number): p for p in (tfp.definition.pads if tfp.definition else [])}
+        for pnum, sp in spads.items():
+            sn = sp.net.name if sp.net and sp.net.name else ""
+            tp = tpads.get(pnum)
+            tn = tp.net.name if tp and tp.net and tp.net.name else ""
+            if sn and tn and sn not in src_to_dst_net:
+                src_to_dst_net[sn] = tn
+            if tn and tn.upper() != "GND":
+                target_channel_nets.add(tn)
+
+    # Reconcile 2-pin symmetric passives (R, C, L, FB): detect swapped schematic pins & auto-flip 180°!
+    for sref, tref in sym2_pairs:
+        sfp, tfp = by_ref[sref], by_ref[tref]
+        spads = {str(p.number): p for p in (sfp.definition.pads if sfp.definition else [])}
+        tpads = {str(p.number): p for p in (tfp.definition.pads if tfp.definition else [])}
+        pnums = sorted(spads.keys())
+        if len(pnums) == 2 and all(pn in tpads for pn in pnums):
+            sn1 = spads[pnums[0]].net.name if spads[pnums[0]].net and spads[pnums[0]].net.name else ""
+            sn2 = spads[pnums[1]].net.name if spads[pnums[1]].net and spads[pnums[1]].net.name else ""
+            tn1 = tpads[pnums[0]].net.name if tpads[pnums[0]].net and tpads[pnums[0]].net.name else ""
+            tn2 = tpads[pnums[1]].net.name if tpads[pnums[1]].net and tpads[pnums[1]].net.name else ""
+
+            def _pair_score(pairs_list: list[tuple[str, str]]) -> int:
+                sc = 0
+                for s_n, t_n in pairs_list:
+                    if not s_n or not t_n:
+                        continue
+                    if s_n in src_to_dst_net:
+                        sc += 3 if src_to_dst_net[s_n] == t_n else -5
+                    elif s_n == t_n:
+                        sc += 2
+                return sc
+
+            sc_straight = _pair_score([(sn1, tn1), (sn2, tn2)])
+            sc_swapped = _pair_score([(sn1, tn2), (sn2, tn1)])
+            if sc_swapped > sc_straight and (sn1 != sn2 or tn1 != tn2):
+                pin_swapped_refs.add(tref)
+                chosen_pairs = [(sn1, tn2), (sn2, tn1)]
+            else:
+                chosen_pairs = [(sn1, tn1), (sn2, tn2)]
+            for s_n, t_n in chosen_pairs:
+                if s_n and t_n and s_n not in src_to_dst_net:
+                    src_to_dst_net[s_n] = t_n
+                if t_n and t_n.upper() != "GND":
+                    target_channel_nets.add(t_n)
+        else:
+            for pnum, sp in spads.items():
+                sn = sp.net.name if sp.net and sp.net.name else ""
+                tp = tpads.get(pnum)
+                tn = tp.net.name if tp and tp.net and tp.net.name else ""
+                if sn and tn and sn not in src_to_dst_net:
+                    src_to_dst_net[sn] = tn
+                if tn and tn.upper() != "GND":
+                    target_channel_nets.add(tn)
+
+    for sref in source_refs:
+        src_pad_info.extend(_pad_meta(by_ref[sref], f_cu_layer))
+    src_pad_pts = [(p[0], p[1]) for p in src_pad_info]
+
+    # Collect non-source / non-target on-board pads by net for host-IC matching & graph classification
+    other_pads_by_net: dict[str, list[tuple[float, float, str]]] = {}
+    for r, fp in by_ref.items():
+        if r in src_set or r in tgt_set:
+            continue
+        fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
+        if board_bbox is not None and not (
+            board_bbox[0] - 0.5 <= fx <= board_bbox[2] + 0.5 and board_bbox[1] - 0.5 <= fy <= board_bbox[3] + 0.5
+        ):
+            continue
+        if fp.definition:
+            for p in fp.definition.pads:
+                pn = p.net.name if p.net and p.net.name else ""
+                if pn:
+                    other_pads_by_net.setdefault(pn, []).append((to_mm(p.position.x), to_mm(p.position.y), r))
+
+    # 2) Compute target anchor position: explicit anchor_offset_mm -> homologous host-IC -> layer-aware auto-stack
     auto_placed_anchor = False
+    auto_place_method: str | None = None
     if anchor_offset_mm and len(anchor_offset_mm) == 2:
         dax, day = sax + float(anchor_offset_mm[0]), say + float(anchor_offset_mm[1])
     else:
@@ -672,35 +1084,56 @@ def replicate_channel(
             and not (board_bbox[0] <= cur_dx <= board_bbox[2] and board_bbox[1] <= cur_dy <= board_bbox[3])
         )
         if is_offboard and board_bbox is not None:
-            # Target channel is sitting off-board in the ratsnest! Auto-stack cleanly INSIDE Edge.Cuts adjacent to source!
             bx0, by0, bx1, by1 = board_bbox
             src_boxes = [_fp_bbox_mm(board, by_ref[r]) for r in source_refs]
+            src_sides = [_fp_copper_sides(board, by_ref[r]) for r in source_refs]
             scx0, scy0 = min(b[0] for b in src_boxes), min(b[1] for b in src_boxes)
             scx1, scy1 = max(b[2] for b in src_boxes), max(b[3] for b in src_boxes)
             ch_w, ch_h = (scx1 - scx0), (scy1 - scy0)
-            step_y = round(ch_h + 1.2, 2)
-            step_x = round(ch_w + 1.8, 2)
+            # Compute tightest interlocking Y & X pitches across source footprint pairs that strictly overlap orthogonally
+            # (e.g. HydroPCB J6 [154.8..161.6] vs Q4/R10 [161.57..165.02] do not truly overlap in X -> pitch ~8.85 mm!)
+            min_dy = 0.0
+            min_dx = 0.0
+            stack_gap = 0.40
+            for i_s, a_b in enumerate(src_boxes):
+                for j_s, b_b in enumerate(src_boxes):
+                    if not (src_sides[i_s] & src_sides[j_s]):
+                        continue
+                    x_ov = min(a_b[2], b_b[2]) - max(a_b[0], b_b[0])
+                    y_ov = min(a_b[3], b_b[3]) - max(a_b[1], b_b[1])
+                    if x_ov > 0.15:
+                        min_dy = max(min_dy, (a_b[3] - b_b[1]) + stack_gap, (b_b[3] - a_b[1]) + stack_gap)
+                    if y_ov > 0.15:
+                        min_dx = max(min_dx, (a_b[2] - b_b[0]) + stack_gap, (b_b[2] - a_b[0]) + stack_gap)
+            step_y = round(max(min_dy, 2.0), 2) if min_dy > 0.0 else round(ch_h + 0.8, 2)
+            step_x = round(max(min_dx, 2.0), 2) if min_dx > 0.0 else round(ch_w + 0.8, 2)
             ignore_set = set(target_refs)
-            obs_boxes = [
-                _fp_bbox_mm(board, fp)
-                for r, fp in by_ref.items()
-                if r not in ignore_set
-                and bx0 <= to_mm(fp.position.x) <= bx1
-                and by0 <= to_mm(fp.position.y) <= by1
-            ]
-            # Also avoid netless keepout zones (e.g. RF antenna keepout at top of board)
+            obs_boxes_layered: list[tuple[float, float, float, float, set[str]]] = []
+            for r, fp in by_ref.items():
+                if r in ignore_set:
+                    continue
+                if bx0 <= to_mm(fp.position.x) <= bx1 and by0 <= to_mm(fp.position.y) <= by1:
+                    bb = _fp_bbox_mm(board, fp)
+                    obs_boxes_layered.append((bb[0], bb[1], bb[2], bb[3], _fp_copper_sides(board, fp)))
             for z in board.get_zones():
                 try:
                     if z.net is None or not z.net.name:
                         zbb = board.get_item_bounding_box(z)
                         if zbb:
                             zx0, zy0 = to_mm(zbb.pos.x), to_mm(zbb.pos.y)
-                            obs_boxes.append((zx0, zy0, zx0 + to_mm(zbb.size.x), zy0 + to_mm(zbb.size.y)))
+                            z_sides = set()
+                            for lid in getattr(z, "layers", []) or []:
+                                ln = board.get_layer_name(int(lid))
+                                if ln in ("F.Cu", "B.Cu"):
+                                    z_sides.add(ln)
+                            obs_boxes_layered.append(
+                                (zx0, zy0, zx0 + to_mm(zbb.size.x), zy0 + to_mm(zbb.size.y), z_sides or {"F.Cu", "B.Cu"})
+                            )
                 except Exception:
                     pass
+
             chosen_off: tuple[float, float] | None = None
             margin = 1.5
-            # Allow stacking aligned with source even when source sits flush against a board edge (e.g. edge terminal blocks!)
             min_x_lim = min(bx0 + margin, scx0 - 0.05)
             max_x_lim = max(bx1 - margin, scx1 + 0.05)
             min_y_lim = min(by0 + margin, scy0 - 0.05)
@@ -710,29 +1143,76 @@ def replicate_channel(
                 nx0, ny0, nx1, ny1 = scx0 + ox, scy0 + oy, scx1 + ox, scy1 + oy
                 if nx0 < min_x_lim or ny0 < min_y_lim or nx1 > max_x_lim or ny1 > max_y_lim:
                     return False
-                for sb in src_boxes:
-                    tx0_f, ty0_f, tx1_f, ty1_f = sb[0] + ox - 0.20, sb[1] + oy - 0.20, sb[2] + ox + 0.20, sb[3] + oy + 0.20
-                    if any(not (tx1_f < ob[0] or ob[2] < tx0_f or ty1_f < ob[1] or ob[3] < ty0_f) for ob in obs_boxes):
-                        return False
+                for sb, ss in zip(src_boxes, src_sides):
+                    tx0_f, ty0_f, tx1_f, ty1_f = sb[0] + ox - 0.08, sb[1] + oy - 0.08, sb[2] + ox + 0.08, sb[3] + oy + 0.08
+                    for ob0, ob1, ob2, ob3, osides in obs_boxes_layered:
+                        if not (ss & osides):
+                            continue
+                        if min(tx1_f, ob2) - max(tx0_f, ob0) > 0.15 and min(ty1_f, ob3) - max(ty0_f, ob1) > 0.15:
+                            return False
                 return True
 
-            for k in range(1, 8):
-                for ox, oy in ((0.0, -k * step_y), (0.0, k * step_y), (k * step_x, 0.0), (-k * step_x, 0.0)):
-                    if _fits(ox, oy):
-                        chosen_off = (ox, oy)
-                        break
-                if chosen_off is not None:
-                    break
-            # Fine vertical scan fallback if quantized multiples of step_y hit an obstacle
+            # Step A: Homologous host-IC offset inference (e.g. Y1->U_CAN1 vs Y2->U_CAN2)!
+            src_host_refs: set[str] = set()
+            dst_host_refs: set[str] = set()
+            for sn, dn in src_to_dst_net.items():
+                if _POWER_NET_RE.match(sn) or sn == dn:
+                    continue
+                for _, _, r_h in other_pads_by_net.get(sn, []):
+                    src_host_refs.add(r_h)
+                for _, _, r_h in other_pads_by_net.get(dn, []):
+                    dst_host_refs.add(r_h)
+            if len(src_host_refs) == 1 and len(dst_host_refs) == 1:
+                sh_r = next(iter(src_host_refs))
+                dh_r = next(iter(dst_host_refs))
+                if sh_r != dh_r and sh_r in by_ref and dh_r in by_ref:
+                    sh_fp, dh_fp = by_ref[sh_r], by_ref[dh_r]
+                    sh_n = len(sh_fp.definition.pads) if sh_fp.definition else 0
+                    dh_n = len(dh_fp.definition.pads) if dh_fp.definition else 0
+                    rot_diff = abs(((sh_fp.orientation.degrees - dh_fp.orientation.degrees + 180.0) % 360.0) - 180.0)
+                    if sh_n >= 4 and sh_n == dh_n and rot_diff < 1.5:
+                        hdx = round(to_mm(dh_fp.position.x) - to_mm(sh_fp.position.x), 3)
+                        hdy = round(to_mm(dh_fp.position.y) - to_mm(sh_fp.position.y), 3)
+                        if _fits(hdx, hdy):
+                            chosen_off = (hdx, hdy)
+                            auto_place_method = f"homologous_host_ic:{sh_r}->{dh_r}"
+
+            # Step B: Layer-aware ratsnest-guided adjacent stacking fallback
+            if chosen_off is None:
+                # Compute ratsnest gravity of non-power target nets to prefer stacking toward connected ICs/headers
+                grav_pts: list[tuple[float, float]] = []
+                for tn in target_channel_nets:
+                    if _POWER_NET_RE.match(tn):
+                        continue
+                    for gx, gy, _ in other_pads_by_net.get(tn, []):
+                        grav_pts.append((gx, gy))
+                gx_avg = sum(p[0] for p in grav_pts) / len(grav_pts) if grav_pts else sax
+                gy_avg = sum(p[1] for p in grav_pts) / len(grav_pts) if grav_pts else say
+
+                cands: list[tuple[float, float, float]] = []
+                for k in range(1, 8):
+                    for ox, oy in ((0.0, -k * step_y), (0.0, k * step_y), (k * step_x, 0.0), (-k * step_x, 0.0)):
+                        if _fits(ox, oy):
+                            # Prefer nearest slot k, breaking ties toward ratsnest gravity center
+                            dist_g = math.hypot((sax + ox) - gx_avg, (say + oy) - gy_avg)
+                            cands.append((k * 100.0 + dist_g, ox, oy))
+                if cands:
+                    cands.sort(key=lambda t: t[0])
+                    chosen_off = (cands[0][1], cands[0][2])
+                    auto_place_method = "adjacent_stack"
+
             if chosen_off is None:
                 max_span_y = max(by1 - by0, 40.0)
-                for dist in [round(ch_h + 0.6 + i * 1.5, 2) for i in range(int(max_span_y / 1.5) + 1)]:
+                start_scan = max(2.0, step_y - 0.2)
+                for dist in [round(start_scan + i * 1.0, 2) for i in range(int(max_span_y / 1.0) + 1)]:
                     for oy in (-dist, dist):
                         if _fits(0.0, oy):
                             chosen_off = (0.0, oy)
+                            auto_place_method = "fine_vertical_scan"
                             break
                     if chosen_off is not None:
                         break
+
             if chosen_off is not None:
                 dax, day = sax + chosen_off[0], say + chosen_off[1]
                 auto_placed_anchor = True
@@ -754,79 +1234,301 @@ def replicate_channel(
             dax, day = cur_dx, cur_dy
     shift_x, shift_y = dax - sax, day - say
 
-    # 1) Build exact 1-to-1 pad net map (source net -> target net) & source channel bounding box
-    src_to_dst_net: dict[str, str] = {}
-    src_pad_pts: list[tuple[float, float]] = []
-    target_channel_nets: set[str] = set()
-    old_pad_pts: list[tuple[float, float, str]] = []
+    # 3) Pad-anchored graph extraction of template channel copper (tracks + vias)
+    #    - Case 1 (channel-private net): clone 100% of tracks & vias on that net.
+    #    - Case 2 (pad-embedded vias on any mapped net): clone vias sitting inside a source pad (e.g. 5x5 MOSFET drain vias).
+    #    - Case 3 (shared/external net, INCLUDING GND): build graph inside tight source hull, split at source pads,
+    #      and iteratively peel degree-1 vertices NOT on a source pad -> keeps ONLY intra-channel pad-to-pad copper!
+    sx0_hull = min(p[0] for p in src_pad_pts) - 2.0
+    sx1_hull = max(p[0] for p in src_pad_pts) + 2.0
+    sy0_hull = min(p[1] for p in src_pad_pts) - 2.0
+    sy1_hull = max(p[1] for p in src_pad_pts) + 2.0
 
-    for sref, tref in zip(source_refs, target_refs):
-        sfp = by_ref[sref]
-        tfp = by_ref[tref]
-        spads = {str(p.number): p for p in (sfp.definition.pads if sfp.definition else [])}
-        tpads = {str(p.number): p for p in (tfp.definition.pads if tfp.definition else [])}
-        for pnum, sp in spads.items():
-            src_pad_pts.append((to_mm(sp.position.x), to_mm(sp.position.y)))
-            sn = sp.net.name if sp.net and sp.net.name else ""
-            tp = tpads.get(pnum)
-            tn = tp.net.name if tp and tp.net and tp.net.name else ""
-            if sn and tn:
-                src_to_dst_net[sn] = tn
-            if tn and tn.upper() != "GND":
-                target_channel_nets.add(tn)
-        if tfp.definition:
-            for p in tfp.definition.pads:
-                pn = p.net.name if p.net and p.net.name else ""
-                old_pad_pts.append((to_mm(p.position.x), to_mm(p.position.y), pn))
+    src_pads_by_net: dict[str, list[tuple[float, float, float, bool, int]]] = {}
+    for px, py, prad, pnet, is_pth, plyr, _ in src_pad_info:
+        if pnet:
+            src_pads_by_net.setdefault(pnet, []).append((px, py, prad, is_pth, plyr))
 
-    sx0 = min(p[0] for p in src_pad_pts) - 3.0
-    sx1 = max(p[0] for p in src_pad_pts) + 3.0
-    sy0 = min(p[1] for p in src_pad_pts) - 3.0
-    sy1 = max(p[1] for p in src_pad_pts) + 3.0
+    src_private_nets: set[str] = {
+        sn for sn in src_to_dst_net
+        if not _POWER_NET_RE.match(sn) and not other_pads_by_net.get(sn)
+    }
+    target_private_nets: set[str] = {src_to_dst_net[sn] for sn in src_private_nets}
 
-    # 2) Snapshot template channel tracks & vias (exact widths, exact F.Cu/B.Cu layers, exact via sizes!)
     template_tracks: list[tuple[str, int, float, float, float, float, float]] = []
     template_vias: list[tuple[str, float, float, float, float]] = []
     template_width_by_dst_net: dict[str, float] = {}
     all_board_nets: set[str] = set()
 
-    for tr in board.get_tracks():
+    all_tracks_snap = list(board.get_tracks())
+    all_vias_snap = list(board.get_vias())
+
+    # Index tracks and vias per mapped source net
+    segs_by_sn: dict[str, list[tuple[int, float, float, float, float, float]]] = {}
+    vias_by_sn: dict[str, list[tuple[float, float, float, float]]] = {}
+
+    for tr in all_tracks_snap:
         if not isinstance(tr, Track) or not tr.net or not tr.net.name:
             continue
         sn = tr.net.name
         all_board_nets.add(sn)
-        if not copy_routing or sn not in src_to_dst_net or sn.upper() == "GND":
+        if not copy_routing or sn not in src_to_dst_net:
             continue
         x1, y1 = to_mm(tr.start.x), to_mm(tr.start.y)
         x2, y2 = to_mm(tr.end.x), to_mm(tr.end.y)
         w = round(to_mm(tr.width), 4)
-        # Always record the actual trace width touching any source pad (e.g. 2.0mm on D8.1 +12V!)
         dn = src_to_dst_net[sn]
         if any(math.hypot(x1 - px, y1 - py) < 1.5 or math.hypot(x2 - px, y2 - py) < 1.5 for px, py in src_pad_pts):
             if w > template_width_by_dst_net.get(dn, 0.0):
                 template_width_by_dst_net[dn] = w
-        # Keep segments inside source channel bbox (skip board-wide >1.4mm main power trunks from cloning)
-        if _POWER_NET_RE.match(sn) and w > 1.4:
-            continue
-        in_box = (sx0 <= x1 <= sx1 and sy0 <= y1 <= sy1) and (sx0 <= x2 <= sx1 and sy0 <= y2 <= sy1)
-        if in_box:
-            template_tracks.append((dn, int(tr.layer), w, x1, y1, x2, y2))
-            if w > template_width_by_dst_net.get(dn, 0.0):
-                template_width_by_dst_net[dn] = w
+        segs_by_sn.setdefault(sn, []).append((int(tr.layer), w, x1, y1, x2, y2))
 
-    for v in board.get_vias():
+    for v in all_vias_snap:
         if not v.net or not v.net.name:
             continue
         sn = v.net.name
-        if not copy_routing or sn not in src_to_dst_net or sn.upper() == "GND":
+        all_board_nets.add(sn)
+        if not copy_routing or sn not in src_to_dst_net:
             continue
         vx, vy = to_mm(v.position.x), to_mm(v.position.y)
-        if sx0 <= vx <= sx1 and sy0 <= vy <= sy1:
-            template_vias.append(
-                (src_to_dst_net[sn], vx, vy, round(to_mm(v.diameter), 4), round(to_mm(v.drill_diameter), 4))
-            )
+        vias_by_sn.setdefault(sn, []).append((vx, vy, round(to_mm(v.diameter), 4), round(to_mm(v.drill_diameter), 4)))
 
-    # 3) Move target footprints into exact replicated poses
+    if copy_routing:
+        for sn, dn in src_to_dst_net.items():
+            sn_segs = segs_by_sn.get(sn) or []
+            sn_vias = vias_by_sn.get(sn) or []
+            sn_pads = src_pads_by_net.get(sn) or []
+            is_pwr = bool(_POWER_NET_RE.match(sn))
+
+            # Case 1: Channel-private net -> clone 100% of its tracks and vias!
+            if sn in src_private_nets:
+                for lyr, w, x1, y1, x2, y2 in sn_segs:
+                    template_tracks.append((dn, lyr, w, x1, y1, x2, y2))
+                    if w > template_width_by_dst_net.get(dn, 0.0):
+                        template_width_by_dst_net[dn] = w
+                for vx, vy, vd, vdr in sn_vias:
+                    template_vias.append((dn, vx, vy, vd, vdr))
+                continue
+
+            # Case 2: Pad-embedded thermal/power via arrays inside a source_refs pad (e.g. 5x5 / 6x5 +BATT MOSFET drain vias!)
+            pad_embedded_vias: set[tuple[float, float]] = set()
+            for vx, vy, vd, vdr in sn_vias:
+                in_src_pad = any(
+                    math.hypot(vx - px, vy - py) <= (prad * 1.42 + 0.15)
+                    for px, py, prad, _, _ in sn_pads
+                )
+                if in_src_pad and (sn.upper() != "GND" or any(prad >= 1.2 for _, _, prad, _, _ in sn_pads)):
+                    template_vias.append((dn, vx, vy, vd, vdr))
+                    pad_embedded_vias.add((round(vx, 3), round(vy, 3)))
+
+            # Case 3: Shared/external net (including GND!) -> only clone strictly intra-channel pad-to-pad subgraph
+            if len(sn_pads) < 2:
+                # Only 1 source pad touches this external/shared net (e.g. +3.3V on R9.1, /IEC_CLK on Q1.3):
+                # NO internal pad-to-pad routing exists; any track is an external feeder tail -> do NOT clone!
+                continue
+
+            # Filter candidate segments inside tight source hull (exclude >1.4mm main power bus trunks)
+            hull_segs: list[tuple[int, float, float, float, float, float]] = []
+            for lyr, w, x1, y1, x2, y2 in sn_segs:
+                if is_pwr and w > 1.4:
+                    continue
+                if (
+                    (sx0_hull <= x1 <= sx1_hull and sy0_hull <= y1 <= sy1_hull)
+                    and (sx0_hull <= x2 <= sx1_hull and sy0_hull <= y2 <= sy1_hull)
+                ):
+                    hull_segs.append((lyr, w, x1, y1, x2, y2))
+            if not hull_segs:
+                continue
+
+            # Split segments passing directly over a source pad so external tails clip cleanly right at the pad
+            split_segs: list[tuple[int, float, float, float, float, float]] = []
+            for lyr, w, x1, y1, x2, y2 in hull_segs:
+                dx_s, dy_s = x2 - x1, y2 - y1
+                l2 = dx_s * dx_s + dy_s * dy_s
+                if l2 < 1e-6:
+                    continue
+                ts: list[float] = [0.0, 1.0]
+                for px, py, prad, is_pth, plyr in sn_pads:
+                    if not is_pth and plyr != lyr:
+                        continue
+                    t = ((px - x1) * dx_s + (py - y1) * dy_s) / l2
+                    if 0.02 < t < 0.98:
+                        qx, qy = x1 + t * dx_s, y1 + t * dy_s
+                        if math.hypot(px - qx, py - qy) <= max(prad * 0.65, 0.25):
+                            ts.append(t)
+                ts.sort()
+                for ta, tb in zip(ts, ts[1:]):
+                    if tb - ta < 1e-4:
+                        continue
+                    ax, ay = x1 + ta * dx_s, y1 + ta * dy_s
+                    bx, by = x1 + tb * dx_s, y1 + tb * dy_s
+                    if math.hypot(bx - ax, by - ay) >= 0.02:
+                        split_segs.append((lyr, w, ax, ay, bx, by))
+
+            # Build node-merging graph across layers (vias inside hull bridge layers!)
+            nodes: list[tuple[float, float]] = []
+
+            def _get_node(x: float, y: float) -> int:
+                for idx, (nx, ny) in enumerate(nodes):
+                    if math.hypot(x - nx, y - ny) <= 0.12:
+                        return idx
+                nodes.append((x, y))
+                return len(nodes) - 1
+
+            # Seed source pad centers as anchor nodes
+            pad_node_ids: set[int] = set()
+            for px, py, _, _, _ in sn_pads:
+                pad_node_ids.add(_get_node(px, py))
+
+            # Map segments to edges (u, v, seg_tuple)
+            edges: list[tuple[int, int, tuple[int, float, float, float, float, float]]] = []
+            for seg in split_segs:
+                lyr, w, x1, y1, x2, y2 = seg
+                u = _get_node(x1, y1)
+                v = _get_node(x2, y2)
+                if u != v:
+                    edges.append((u, v, seg))
+
+            # Mark any node touching a source pad (within pad radius + 0.15 mm) as a protected pad anchor!
+            for idx, (nx, ny) in enumerate(nodes):
+                if any(math.hypot(nx - px, ny - py) <= (prad + 0.15) for px, py, prad, _, _ in sn_pads):
+                    pad_node_ids.add(idx)
+
+            # Iteratively peel degree-1 vertices NOT in pad_node_ids (strips all external tails & dangling spurs!)
+            alive_edges = list(edges)
+            changed = True
+            while changed and alive_edges:
+                changed = False
+                deg: dict[int, int] = {}
+                for u, v, _ in alive_edges:
+                    deg[u] = deg.get(u, 0) + 1
+                    deg[v] = deg.get(v, 0) + 1
+                next_edges = []
+                for e in alive_edges:
+                    u, v, _ = e
+                    if (deg[u] <= 1 and u not in pad_node_ids) or (deg[v] <= 1 and v not in pad_node_ids):
+                        changed = True
+                        continue
+                    next_edges.append(e)
+                alive_edges = next_edges
+
+            # Keep only connected components that actually bridge >= 2 DISTINCT source pads!
+            if alive_edges:
+                adj: dict[int, list[int]] = {}
+                for u, v, _ in alive_edges:
+                    adj.setdefault(u, []).append(v)
+                    adj.setdefault(v, []).append(u)
+                visited: set[int] = set()
+                valid_nodes: set[int] = set()
+                for nid in list(adj.keys()):
+                    if nid in visited:
+                        continue
+                    comp: set[int] = set()
+                    stack = [nid]
+                    while stack:
+                        cur = stack.pop()
+                        if cur in comp:
+                            continue
+                        comp.add(cur)
+                        visited.add(cur)
+                        stack.extend(adj.get(cur, ()))
+                    # Count distinct source pads touched by this component
+                    touched_pads = set()
+                    for cn in comp:
+                        nx, ny = nodes[cn]
+                        for pidx, (px, py, prad, _, _) in enumerate(sn_pads):
+                            if math.hypot(nx - px, ny - py) <= (prad + 0.18):
+                                touched_pads.add(pidx)
+                    if len(touched_pads) >= 2:
+                        valid_nodes.update(comp)
+
+                kept_segs: list[tuple[int, float, float, float, float, float]] = []
+                for u, v, seg in alive_edges:
+                    if u in valid_nodes and v in valid_nodes:
+                        lyr, w, x1, y1, x2, y2 = seg
+                        template_tracks.append((dn, lyr, w, x1, y1, x2, y2))
+                        kept_segs.append(seg)
+                        if w > template_width_by_dst_net.get(dn, 0.0):
+                            template_width_by_dst_net[dn] = w
+
+                # Also clone internal vias that bridge two kept segments on different layers!
+                if kept_segs and sn.upper() != "GND":
+                    for vx, vy, vd, vdr in sn_vias:
+                        if (round(vx, 3), round(vy, 3)) in pad_embedded_vias:
+                            continue
+                        hit_layers = {
+                            lyr for lyr, _, x1, y1, x2, y2 in kept_segs
+                            if _pt_seg_dist(vx, vy, x1, y1, x2, y2) <= (vd * 0.5 + 0.15)
+                        }
+                        if len(hit_layers) >= 2:
+                            template_vias.append((dn, vx, vy, vd, vdr))
+
+    # 3.5) PRE-MOVE cleanup of standalone GND stitching vias that will collide with landed target pads or cloned copper!
+    #      Deleting colliding standalone GND vias BEFORE moving footprints / committing cloned tracks prevents KiCad's
+    #      live IPC from silently net-hijacking those vias into +12V / signal nets (which leaves via_dangling warnings).
+    vias_removed = 0
+    removed_vias_list: list[dict[str, Any]] = []
+    pre_standalone_gnd_coords: list[tuple[float, float]] = []
+    if copy_routing or reroute:
+        pre_gnd_track_pts: list[tuple[float, float]] = []
+        for tr in all_tracks_snap:
+            if isinstance(tr, Track) and tr.net and tr.net.name.upper() == "GND":
+                pre_gnd_track_pts.append((to_mm(tr.start.x), to_mm(tr.start.y)))
+                pre_gnd_track_pts.append((to_mm(tr.end.x), to_mm(tr.end.y)))
+
+        pred_landed_pads: list[tuple[float, float, float, str]] = [
+            (px + shift_x, py + shift_y, max(prad, 0.40), src_to_dst_net.get(pnet, pnet))
+            for px, py, prad, pnet, _, _, _ in src_pad_info
+        ]
+        pred_cloned_tracks: list[tuple[str, float, float, float, float, float]] = (
+            [
+                (dn, w_mm * 0.5, x1 + shift_x, y1 + shift_y, x2 + shift_x, y2 + shift_y)
+                for dn, _lyr, w_mm, x1, y1, x2, y2 in template_tracks
+            ]
+            if copy_routing
+            else []
+        )
+        pred_cloned_vias: list[tuple[str, float, float, float]] = (
+            [
+                (dn, vx + shift_x, vy + shift_y, vd * 0.5)
+                for dn, vx, vy, vd, _vdr in template_vias
+            ]
+            if copy_routing
+            else []
+        )
+
+        pre_vias_to_remove: list[Any] = []
+        for v in all_vias_snap:
+            vnet = v.net.name if v.net and v.net.name else ""
+            if vnet.upper() != "GND":
+                continue
+            vx, vy = to_mm(v.position.x), to_mm(v.position.y)
+            if any(math.hypot(vx - gx, vy - gy) < 0.35 for gx, gy in pre_gnd_track_pts):
+                continue
+            vrad = to_mm(v.diameter) * 0.5
+            hit_pred_pad = any(
+                pnet.upper() != "GND" and math.hypot(vx - px, vy - py) < (prad + vrad + min_clr + 0.08)
+                for px, py, prad, pnet in pred_landed_pads
+            )
+            hit_pred_clone = any(
+                dn.upper() != "GND" and _pt_seg_dist(vx, vy, cx1, cy1, cx2, cy2) < (chw + vrad + min_clr + 0.05)
+                for dn, chw, cx1, cy1, cx2, cy2 in pred_cloned_tracks
+            ) or any(
+                dn.upper() != "GND" and math.hypot(vx - cvx, vy - cvy) < (cvr + vrad + min_clr + 0.05)
+                for dn, cvx, cvy, cvr in pred_cloned_vias
+            )
+            if hit_pred_pad or hit_pred_clone:
+                pre_vias_to_remove.append(v)
+                vias_removed += 1
+                removed_vias_list.append({"net": vnet, "pos_mm": [round(vx, 3), round(vy, 3)], "phase": "pre_move"})
+            else:
+                pre_standalone_gnd_coords.append((vx, vy))
+
+        if pre_vias_to_remove:
+            with live_commit(board, f"KiCad Pilot: pre-clear {len(pre_vias_to_remove)} colliding GND stitching via(s)"):
+                board.remove_items(pre_vias_to_remove)
+
+    # 4) Move target footprints into replicated poses (with auto-180° flip for pin-swapped 2-pin passives!)
     updated = []
     for sref, tref in zip(source_refs, target_refs):
         sfp = by_ref[sref]
@@ -834,59 +1536,108 @@ def replicate_channel(
         rel_x = to_mm(sfp.position.x) - sax
         rel_y = to_mm(sfp.position.y) - say
         tfp.position = Vector2.from_xy_mm(dax + rel_x, day + rel_y)
-        tfp.orientation = Angle.from_degrees(sfp.orientation.degrees)
+        base_deg = sfp.orientation.degrees
+        if tref in pin_swapped_refs:
+            base_deg = (base_deg + 180.0) % 360.0
+        tfp.orientation = Angle.from_degrees(base_deg)
         updated.append(tfp)
 
     with live_commit(board, f"KiCad Pilot: replicate channel {source_refs[0]} -> {target_refs[0]}"):
         board.update_items(updated)
 
-    vias_nudged = 0
-    vias_removed = 0
-    cloned_tracks_cnt = 0
-    cloned_vias_cnt = 0
-    collided_foreign_nets: set[str] = set()
-    reroute_report = None
-
-    if copy_routing or reroute:
-        from tools.ipc_client import resolve_layer
-        f_cu_layer = resolve_layer(board, "F.Cu")
-        b_cu_layer = resolve_layer(board, "B.Cu")
-        by_ref_after = fp_by_ref(board)
-        # (px, py, rad, net, is_pth, pad_layer)
-        new_pads: list[tuple[float, float, float, str, bool, int]] = []
-        for r in target_refs:
-            fp_a = by_ref_after.get(r)
-            if not fp_a or not fp_a.definition:
-                continue
-            fp_layer = int(fp_a.layer) if hasattr(fp_a, "layer") else f_cu_layer
-            for p in fp_a.definition.pads:
-                pn = p.net.name if p.net and p.net.name else ""
+    # Check per-member copper pad-hull collisions against non-target on-board footprints (layer-aware!)
+    # Uses tight pad hulls (not oversized silkscreen/refdes boxes) so tight neighboring resistors don't false-trigger.
+    def _pad_hull_mm(fp) -> tuple[float, float, float, float]:
+        if fp and fp.definition and fp.definition.pads:
+            x0s, y0s, x1s, y1s = [], [], [], []
+            for p in fp.definition.pads:
+                px, py = to_mm(p.position.x), to_mm(p.position.y)
                 try:
                     sz = p.padstack.copper_layers[0].size
-                    rad = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+                    rx, ry = to_mm(sz.x) * 0.5, to_mm(sz.y) * 0.5
                 except Exception:
-                    rad = 0.65
-                is_pth = False
-                try:
-                    pt_s = str(p.pad_type or "").upper()
-                    is_pth = ("PTH" in pt_s) or ("NPTH" in pt_s) or (getattr(p.padstack, "drill", None) is not None and to_mm(p.padstack.drill.diameter.x) > 0.05)
-                except Exception:
-                    is_pth = False
-                new_pads.append((to_mm(p.position.x), to_mm(p.position.y), max(rad, 0.45), pn, is_pth, fp_layer))
+                    rx, ry = 0.4, 0.4
+                x0s.append(px - max(rx, 0.2))
+                y0s.append(py - max(ry, 0.2))
+                x1s.append(px + max(rx, 0.2))
+                y1s.append(py + max(ry, 0.2))
+            return (min(x0s), min(y0s), max(x1s), max(y1s))
+        return _fp_bbox_mm(board, fp)
 
-        tx0, tx1 = sx0 + shift_x, sx1 + shift_x
-        ty0, ty1 = sy0 + shift_y, sy1 + shift_y
+    by_ref_after = fp_by_ref(board)
+    member_collisions: list[dict[str, Any]] = []
+    other_fp_boxes: list[tuple[str, tuple[float, float, float, float], set[str]]] = []
+    for r, fp in by_ref_after.items():
+        if r in tgt_set:
+            continue
+        fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
+        if board_bbox is not None and not (board_bbox[0] <= fx <= board_bbox[2] and board_bbox[1] <= fy <= board_bbox[3]):
+            continue
+        other_fp_boxes.append((r, _pad_hull_mm(fp), _fp_copper_sides(board, fp)))
 
-        # 4) Rip old stale internal target-channel copper inside target bbox (NEVER rip >1.4mm main power trunks!)
-        if copy_routing and template_tracks:
+    for tref in target_refs:
+        tfp = by_ref_after.get(tref)
+        if not tfp:
+            continue
+        tbb = _pad_hull_mm(tfp)
+        tsides = _fp_copper_sides(board, tfp)
+        for oref, obb, osides in other_fp_boxes:
+            if not (tsides & osides):
+                continue
+            ox_ov = min(tbb[2], obb[2]) - max(tbb[0], obb[0])
+            oy_ov = min(tbb[3], obb[3]) - max(tbb[1], obb[1])
+            if ox_ov > 0.05 and oy_ov > 0.05:
+                member_collisions.append(
+                    {
+                        "target_ref": tref,
+                        "collides_with": oref,
+                        "overlap_mm": [round(ox_ov, 3), round(oy_ov, 3)],
+                        "target_pos_mm": [round(to_mm(tfp.position.x), 3), round(to_mm(tfp.position.y), 3)],
+                    }
+                )
+
+    vias_nudged = 0
+    cloned_tracks_cnt = 0
+    cloned_vias_cnt = 0
+    skipped_cloned_items: list[dict[str, Any]] = []
+    spliced_internal_nets: list[str] = []
+    unrouted_power_pads: list[dict[str, Any]] = []
+    collided_foreign_nets: set[str] = set()
+    reroute_report = None
+    zones_refilled = False
+
+    if copy_routing or reroute:
+        # (px, py, rad, net, is_pth, pad_layer, ref)
+        new_pads: list[tuple[float, float, float, str, bool, int, str]] = []
+        for r in target_refs:
+            fp_a = by_ref_after.get(r)
+            for px, py, prad, pn, is_pth, plyr, _ in _pad_meta(fp_a, f_cu_layer):
+                new_pads.append((px, py, max(prad, 0.40), pn, is_pth, plyr, r))
+
+        # Index all non-target on-board pads for foreign-copper collision checks
+        foreign_board_pads: list[tuple[float, float, float, str, bool, int]] = []
+        for r, fp in by_ref_after.items():
+            if r in tgt_set:
+                continue
+            fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
+            if board_bbox is not None and not (
+                board_bbox[0] - 1.0 <= fx <= board_bbox[2] + 1.0 and board_bbox[1] - 1.0 <= fy <= board_bbox[3] + 1.0
+            ):
+                continue
+            for px, py, prad, pn, is_pth, plyr, _ in _pad_meta(fp, f_cu_layer):
+                foreign_board_pads.append((px, py, prad, pn, is_pth, plyr))
+
+        tx0, tx1 = sx0_hull + shift_x, sx1_hull + shift_x
+        ty0, ty1 = sy0_hull + shift_y, sy1_hull + shift_y
+
+        # 5) Rip ONLY stale internal copper on target PRIVATE nets (NEVER rip global _POWER_NET_RE trunks!)
+        if copy_routing and (template_tracks or template_vias):
             stale_internal: list[Any] = []
             for tr in board.get_tracks():
                 if not isinstance(tr, Track) or not tr.net:
                     continue
                 tn = tr.net.name
-                if tn not in target_channel_nets:
-                    continue
-                if _POWER_NET_RE.match(tn) and to_mm(tr.width) > 1.4:
+                if tn not in target_private_nets:
                     continue
                 x1, y1 = to_mm(tr.start.x), to_mm(tr.start.y)
                 x2, y2 = to_mm(tr.end.x), to_mm(tr.end.y)
@@ -895,7 +1646,7 @@ def replicate_channel(
                 ):
                     stale_internal.append(tr)
             for v in board.get_vias():
-                if v.net and v.net.name in target_channel_nets:
+                if v.net and v.net.name in target_private_nets:
                     vx, vy = to_mm(v.position.x), to_mm(v.position.y)
                     if tx0 <= vx <= tx1 and ty0 <= vy <= ty1:
                         stale_internal.append(v)
@@ -903,10 +1654,310 @@ def replicate_channel(
                 with live_commit(board, f"KiCad Pilot: replace {len(stale_internal)} old channel item(s)"):
                     board.remove_items(stale_internal)
 
-            # 5) CLONE exact template tracks & vias (exact widths, exact F.Cu/B.Cu layers!) onto target channel
-            to_clone: list[Any] = []
-            cloned_via_pts: list[tuple[float, float, float, str]] = []
+            # 6) Pre-commit foreign-copper collision guard BEFORE creating cloned tracks & vias!
+            #    Also remove standalone GND stitching vias strictly colliding with landed pads or cloned copper first
+            existing_tracks = [
+                (
+                    tr.net.name if tr.net else "",
+                    int(tr.layer),
+                    to_mm(tr.width) * 0.5,
+                    to_mm(tr.start.x),
+                    to_mm(tr.start.y),
+                    to_mm(tr.end.x),
+                    to_mm(tr.end.y),
+                )
+                for tr in board.get_tracks()
+                if isinstance(tr, Track)
+            ]
+            # Standalone GND stitching vias colliding with target pads or cloned tracks are cleanly removed below
+            # regardless of reroute=True/False so they never block cloning internal channel copper!
+            gnd_track_pts_pre: list[tuple[float, float]] = []
+            for tnet, _, _, x1, y1, x2, y2 in existing_tracks:
+                if tnet.upper() == "GND":
+                    gnd_track_pts_pre.append((x1, y1))
+                    gnd_track_pts_pre.append((x2, y2))
+
+            existing_vias = []
+            for v in board.get_vias():
+                vn = v.net.name if v.net else ""
+                vx, vy, vr = to_mm(v.position.x), to_mm(v.position.y), to_mm(v.diameter) * 0.5
+                is_standalone_gnd = (
+                    vn.upper() == "GND"
+                    and not any(math.hypot(vx - gx, vy - gy) < 0.35 for gx, gy in gnd_track_pts_pre)
+                )
+                if not is_standalone_gnd:
+                    existing_vias.append((vn, vx, vy, vr))
+
+            colliding_member_refs = {m["target_ref"] for m in member_collisions}
+            colliding_member_pads = [
+                (px, py, max(prad, 0.45) + 0.35)
+                for px, py, prad, _, _, _, r in new_pads
+                if r in colliding_member_refs
+            ]
+
+            def _seg_collides_foreign(dn: str, layer_id: int, w_mm: float, x1: float, y1: float, x2: float, y2: float) -> str | None:
+                hw = w_mm * 0.5
+                clr = min_clr * 0.92
+                if colliding_member_pads:
+                    for cpx, cpy, cr in colliding_member_pads:
+                        if _pt_seg_dist(cpx, cpy, x1, y1, x2, y2) < cr:
+                            return "colliding_target_member"
+                for px, py, prad, pnet, is_pth, plyr in foreign_board_pads:
+                    if pnet == dn:
+                        continue
+                    if not is_pth and plyr != layer_id:
+                        continue
+                    if _pt_seg_dist(px, py, x1, y1, x2, y2) < (prad + hw + clr):
+                        return f"foreign_pad:{pnet}"
+                for tnet, tlyr, thw, tx1, ty1, tx2, ty2 in existing_tracks:
+                    if tnet == dn or tlyr != layer_id:
+                        continue
+                    if _seg_seg_dist(x1, y1, x2, y2, tx1, ty1, tx2, ty2) < (hw + thw + clr):
+                        return f"foreign_track:{tnet}"
+                for vnet, vx, vy, vr in existing_vias:
+                    if vnet == dn:
+                        continue
+                    if _pt_seg_dist(vx, vy, x1, y1, x2, y2) < (hw + vr + clr):
+                        return f"foreign_via:{vnet}"
+                return None
+
+            def _via_collides_foreign(dn: str, vx: float, vy: float, vd: float) -> str | None:
+                vr = vd * 0.5
+                clr = min_clr * 0.92
+                if colliding_member_pads:
+                    for cpx, cpy, cr in colliding_member_pads:
+                        if math.hypot(vx - cpx, vy - cpy) < cr:
+                            return "colliding_target_member"
+                for px, py, prad, pnet, _, _ in foreign_board_pads:
+                    if pnet == dn:
+                        continue
+                    if math.hypot(vx - px, vy - py) < (prad + vr + clr):
+                        return f"foreign_pad:{pnet}"
+                for tnet, _, thw, tx1, ty1, tx2, ty2 in existing_tracks:
+                    if tnet == dn:
+                        continue
+                    if _pt_seg_dist(vx, vy, tx1, ty1, tx2, ty2) < (vr + thw + clr):
+                        return f"foreign_track:{tnet}"
+                for vnet, evx, evy, evr in existing_vias:
+                    if vnet == dn:
+                        continue
+                    if math.hypot(vx - evx, vy - evy) < (vr + evr + clr):
+                        return f"foreign_via:{vnet}"
+                return None
+
+            cand_tracks: list[tuple[str, int, float, float, float, float, float]] = []
+            cand_vias: list[tuple[str, float, float, float, float]] = []
+            skipped_nets: set[str] = set()
             for dn, layer_id, w_mm, x1, y1, x2, y2 in template_tracks:
+                if resolve_net(board, dn) is None:
+                    continue
+                nx1, ny1 = round(x1 + shift_x, 4), round(y1 + shift_y, 4)
+                nx2, ny2 = round(x2 + shift_x, 4), round(y2 + shift_y, 4)
+                reason = _seg_collides_foreign(dn, layer_id, w_mm, nx1, ny1, nx2, ny2)
+                if reason is not None:
+                    skipped_cloned_items.append({"kind": "track", "net": dn, "reason": reason, "start_mm": [nx1, ny1], "end_mm": [nx2, ny2]})
+                    skipped_nets.add(dn)
+                    continue
+                cand_tracks.append((dn, layer_id, w_mm, nx1, ny1, nx2, ny2))
+            for dn, vx, vy, vd, vdr in template_vias:
+                if resolve_net(board, dn) is None:
+                    continue
+                nvx, nvy = round(vx + shift_x, 4), round(vy + shift_y, 4)
+                reason = _via_collides_foreign(dn, nvx, nvy, vd)
+                if reason is not None:
+                    skipped_cloned_items.append({"kind": "via", "net": dn, "reason": reason, "pos_mm": [nvx, nvy]})
+                    skipped_nets.add(dn)
+                    continue
+                cand_vias.append((dn, nvx, nvy, vd, vdr))
+
+            # Post-skip degree-1 dead-end stub pruning: if collision filtering dropped part of a net's cloned chain,
+            # peel away any orphaned dead-end stub whose free endpoint isn't anchored on a target pad or committed via!
+            if skipped_nets and cand_tracks:
+                kept_after_prune: list[tuple[str, int, float, float, float, float, float]] = []
+                by_dn_tr: dict[str, list[tuple[str, int, float, float, float, float, float]]] = {}
+                for t in cand_tracks:
+                    by_dn_tr.setdefault(t[0], []).append(t)
+                for dn, segs_dn in by_dn_tr.items():
+                    if dn not in skipped_nets:
+                        kept_after_prune.extend(segs_dn)
+                        continue
+                    anchors = [(px, py, max(prad, 0.4) + 0.15) for px, py, prad, pn, _, _, _ in new_pads if pn == dn]
+                    anchors += [(nvx, nvy, vd * 0.5 + 0.15) for vdn, nvx, nvy, vd, _ in cand_vias if vdn == dn]
+                    alive = list(segs_dn)
+                    changed_p = True
+                    while changed_p and alive:
+                        changed_p = False
+                        pts_deg: list[tuple[float, float]] = []
+                        for _, _, _, ax, ay, bx, by in alive:
+                            pts_deg.append((ax, ay))
+                            pts_deg.append((bx, by))
+                        nxt = []
+                        for seg in alive:
+                            _, _, _, ax, ay, bx, by = seg
+                            def _anchored(px0: float, py0: float) -> bool:
+                                if any(math.hypot(px0 - ax0, py0 - ay0) <= ar for ax0, ay0, ar in anchors):
+                                    return True
+                                cnt = sum(1 for qx, qy in pts_deg if math.hypot(px0 - qx, py0 - qy) <= 0.12)
+                                return cnt >= 2
+                            if _anchored(ax, ay) and _anchored(bx, by):
+                                nxt.append(seg)
+                            else:
+                                changed_p = True
+                        alive = nxt
+                    kept_after_prune.extend(alive)
+                cand_tracks = kept_after_prune
+
+            # 6.5) Local same-layer 45-deg obstacle-detour splice for short (<=12 mm) 2-pad channel-private nets
+            #      whose cloned copper was dropped/disconnected by a local foreign obstacle (e.g. cogless NTC crossing
+            #      Net-(Q9-Pad1)) or displaced by a 180-deg passive flip! Keeps internal channel copper short, 0-via,
+            #      and pour-safe (dropping any orphaned half-stub left inside a large SMD pad).
+            if skipped_nets or pin_swapped_refs:
+                def _two_pads_connected_in_cands(
+                    dn_chk: str,
+                    pa: tuple[float, float, float],
+                    pb: tuple[float, float, float],
+                ) -> bool:
+                    segs_dn = [(ax, ay, bx, by) for cdn, _, _, ax, ay, bx, by in cand_tracks if cdn == dn_chk]
+                    if not segs_dn:
+                        return False
+                    # BFS across segment endpoints + pad anchors
+                    adj_pts: list[tuple[float, float]] = [(pa[0], pa[1]), (pb[0], pb[1])]
+                    edges_c: list[tuple[int, int]] = []
+                    for ax, ay, bx, by in segs_dn:
+                        ia = len(adj_pts)
+                        adj_pts.append((ax, ay))
+                        ib = len(adj_pts)
+                        adj_pts.append((bx, by))
+                        edges_c.append((ia, ib))
+                    n_pts = len(adj_pts)
+                    g_adj: dict[int, list[int]] = {i: [] for i in range(n_pts)}
+                    for u_c, v_c in edges_c:
+                        g_adj[u_c].append(v_c)
+                        g_adj[v_c].append(u_c)
+                    for i in range(2, n_pts):
+                        px_i, py_i = adj_pts[i]
+                        if math.hypot(px_i - pa[0], py_i - pa[1]) <= max(pa[2], 0.4) + 0.15:
+                            g_adj[0].append(i)
+                            g_adj[i].append(0)
+                        if math.hypot(px_i - pb[0], py_i - pb[1]) <= max(pb[2], 0.4) + 0.15:
+                            g_adj[1].append(i)
+                            g_adj[i].append(1)
+                        for j in range(i + 1, n_pts):
+                            if math.hypot(px_i - adj_pts[j][0], py_i - adj_pts[j][1]) <= 0.15:
+                                g_adj[i].append(j)
+                                g_adj[j].append(i)
+                    seen_c = {0}
+                    q_c = [0]
+                    while q_c:
+                        cur_c = q_c.pop()
+                        if cur_c == 1:
+                            return True
+                        for nb in g_adj.get(cur_c, ()):
+                            if nb not in seen_c:
+                                seen_c.add(nb)
+                                q_c.append(nb)
+                    return False
+
+                splice_candidates: list[str] = []
+                for dn in sorted(target_private_nets):
+                    if resolve_net(board, dn) is None:
+                        continue
+                    dn_pads_chk = [p for p in new_pads if p[3] == dn]
+                    if len(dn_pads_chk) != 2:
+                        continue
+                    pa_c = (dn_pads_chk[0][0], dn_pads_chk[0][1], dn_pads_chk[0][2])
+                    pb_c = (dn_pads_chk[1][0], dn_pads_chk[1][1], dn_pads_chk[1][2])
+                    if not _two_pads_connected_in_cands(dn, pa_c, pb_c):
+                        splice_candidates.append(dn)
+                if splice_candidates:
+                    # Build exact rotated-rectangle pad OBBs across all on-board footprints once
+                    all_pad_obbs_meta: list[tuple[str, bool, int, float, float, float, float, float]] = []
+                    for r_ob, fp_ob in by_ref_after.items():
+                        if not fp_ob.definition:
+                            continue
+                        fx_ob, fy_ob = to_mm(fp_ob.position.x), to_mm(fp_ob.position.y)
+                        if board_bbox is not None and not (
+                            board_bbox[0] - 1.0 <= fx_ob <= board_bbox[2] + 1.0
+                            and board_bbox[1] - 1.0 <= fy_ob <= board_bbox[3] + 1.0
+                        ):
+                            continue
+                        fdeg_ob = float(fp_ob.orientation.degrees)
+                        fp_lyr_id_ob = int(fp_ob.layer)
+                        for p_ob in fp_ob.definition.pads:
+                            pnet_ob = p_ob.net.name if p_ob.net and p_ob.net.name else ""
+                            ptype_ob = getattr(getattr(p_ob, "_proto", None), "type", None)
+                            is_pth_ob = ptype_ob in (_PbPadType.PT_PTH, _PbPadType.PT_NPTH)
+                            try:
+                                sz_ob = p_ob.padstack.copper_layers[0].size
+                                hx_ob, hy_ob = to_mm(sz_ob.x) * 0.5, to_mm(sz_ob.y) * 0.5
+                            except Exception:
+                                hx_ob, hy_ob = 0.4, 0.4
+                            all_pad_obbs_meta.append(
+                                (pnet_ob, is_pth_ob, fp_lyr_id_ob, to_mm(p_ob.position.x), to_mm(p_ob.position.y), hx_ob, hy_ob, fdeg_ob)
+                            )
+
+                    for dn in splice_candidates:
+                        dn_pads = [p for p in new_pads if p[3] == dn]
+                        if len(dn_pads) != 2:
+                            continue
+                        (p0x, p0y, _, _, p0_pth, p0_lyr, _), (p1x, p1y, _, _, p1_pth, p1_lyr, _) = dn_pads
+                        # Determine common copper layer (prefer template track layer, else shared pad layer)
+                        tmpl_lyrs = [lyr for tdn, lyr, *_ in template_tracks if tdn == dn]
+                        if tmpl_lyrs:
+                            splice_lyr = tmpl_lyrs[0]
+                        elif p0_lyr == p1_lyr:
+                            splice_lyr = p0_lyr
+                        elif p0_pth:
+                            splice_lyr = p1_lyr
+                        elif p1_pth:
+                            splice_lyr = p0_lyr
+                        else:
+                            continue
+                        if (not p0_pth and p0_lyr != splice_lyr) or (not p1_pth and p1_lyr != splice_lyr):
+                            continue
+                        w_sp = template_width_by_dst_net.get(dn) or min_w
+                        pad_obbs_dn = [
+                            (cx, cy, hx, hy, deg)
+                            for pnet_ob, is_pth_ob, plyr_ob, cx, cy, hx, hy, deg in all_pad_obbs_meta
+                            if pnet_ob != dn and (is_pth_ob or plyr_ob == splice_lyr)
+                        ]
+                        trks_dn = [
+                            (thw, tx1, ty1, tx2, ty2)
+                            for tnet, tlyr, thw, tx1, ty1, tx2, ty2 in existing_tracks
+                            if tnet != dn and tlyr == splice_lyr
+                        ] + [
+                            (cw * 0.5, cx1, cy1, cx2, cy2)
+                            for cdn, clyr, cw, cx1, cy1, cx2, cy2 in cand_tracks
+                            if cdn != dn and clyr == splice_lyr
+                        ]
+                        vias_dn = [
+                            (vx, vy, vr) for vnet, vx, vy, vr in existing_vias if vnet != dn
+                        ] + [
+                            (cvx, cvy, cvd * 0.5) for cdn, cvx, cvy, cvd, _ in cand_vias if cdn != dn
+                        ]
+                        spliced_segs = _local_same_layer_splice(
+                            (p0x, p0y),
+                            (p1x, p1y),
+                            w_mm=w_sp,
+                            clr_mm=min_clr,
+                            pad_obbs=pad_obbs_dn,
+                            tracks_same_lyr=trks_dn,
+                            vias_all=vias_dn,
+                            board_bbox=board_bbox,
+                        )
+                        if spliced_segs:
+                            # Remove any orphaned half-stub on `dn` before inserting the clean spliced path
+                            cand_tracks = [t for t in cand_tracks if t[0] != dn]
+                            for sx1, sy1, sx2, sy2 in spliced_segs:
+                                cand_tracks.append((dn, splice_lyr, w_sp, sx1, sy1, sx2, sy2))
+                            spliced_internal_nets.append(dn)
+                            skipped_nets.discard(dn)
+                            skipped_cloned_items = [it for it in skipped_cloned_items if it.get("net") != dn]
+
+            to_clone: list[Any] = []
+            cloned_track_geom: list[tuple[str, int, float, float, float, float, float]] = []
+            cloned_via_pts: list[tuple[float, float, float, str]] = []
+            for dn, layer_id, w_mm, nx1, ny1, nx2, ny2 in cand_tracks:
                 net_obj = resolve_net(board, dn)
                 if net_obj is None:
                     continue
@@ -914,15 +1965,15 @@ def replicate_channel(
                 tr.net = net_obj
                 tr.layer = layer_id
                 tr.width = from_mm(w_mm)
-                tr.start = Vector2.from_xy_mm(round(x1 + shift_x, 4), round(y1 + shift_y, 4))
-                tr.end = Vector2.from_xy_mm(round(x2 + shift_x, 4), round(y2 + shift_y, 4))
+                tr.start = Vector2.from_xy_mm(nx1, ny1)
+                tr.end = Vector2.from_xy_mm(nx2, ny2)
                 to_clone.append(tr)
+                cloned_track_geom.append((dn, layer_id, w_mm * 0.5, nx1, ny1, nx2, ny2))
                 cloned_tracks_cnt += 1
-            for dn, vx, vy, vd, vdr in template_vias:
+            for dn, nvx, nvy, vd, vdr in cand_vias:
                 net_obj = resolve_net(board, dn)
                 if net_obj is None:
                     continue
-                nvx, nvy = round(vx + shift_x, 4), round(vy + shift_y, 4)
                 v = Via()
                 v.type = ViaType.VT_THROUGH
                 v.net = net_obj
@@ -935,69 +1986,75 @@ def replicate_channel(
             if to_clone:
                 with live_commit(board, f"KiCad Pilot: clone {cloned_tracks_cnt} track(s) & {cloned_vias_cnt} via(s)"):
                     board.create_items(to_clone)
+        else:
+            cloned_track_geom = []
+            cloned_via_pts = []
+
+        # 7) Always delete ONLY standalone GND stitching vias that actually violate clearance against landed pads
+        #    or newly cloned non-GND copper (both reroute=True and reroute=False!), never wiping non-colliding vias!
+        gnd_track_pts: list[tuple[float, float]] = []
+        for tr in board.get_tracks():
+            if isinstance(tr, Track) and tr.net and tr.net.name.upper() == "GND":
+                gnd_track_pts.append((to_mm(tr.start.x), to_mm(tr.start.y)))
+                gnd_track_pts.append((to_mm(tr.end.x), to_mm(tr.end.y)))
+
+        vias_to_remove: list[Via] = []
+        for v in board.get_vias():
+            vx, vy = to_mm(v.position.x), to_mm(v.position.y)
+            vrad = to_mm(v.diameter) * 0.5
+            vnet = v.net.name if v.net and v.net.name else ""
+            hit_pad = any(
+                vnet != pnet and math.hypot(vx - px, vy - py) < (prad + vrad + min_clr + 0.08)
+                for px, py, prad, pnet, _, _, _ in new_pads
+            )
+            hit_cloned = any(
+                vnet != dn and _pt_seg_dist(vx, vy, cx1, cy1, cx2, cy2) < (chw + vrad + min_clr + 0.05)
+                for dn, _, chw, cx1, cy1, cx2, cy2 in cloned_track_geom
+            ) or any(
+                vnet != cvnet and math.hypot(vx - cvx, vy - cvy) < (cvr + vrad + min_clr + 0.05)
+                for cvx, cvy, cvr, cvnet in cloned_via_pts
+            )
+            was_pre_standalone_gnd = any(math.hypot(vx - gx, vy - gy) < 0.05 for gx, gy in pre_standalone_gnd_coords)
+            if (vnet.upper() == "GND" or was_pre_standalone_gnd) and (hit_pad or hit_cloned):
+                if not any(math.hypot(vx - gx, vy - gy) < 0.35 for gx, gy in gnd_track_pts):
+                    vias_to_remove.append(v)
+                    vias_removed += 1
+                    removed_vias_list.append({"net": vnet, "pos_mm": [round(vx, 3), round(vy, 3)], "phase": "post_clone"})
+            elif reroute and hit_pad and vnet and not _POWER_NET_RE.match(vnet):
+                collided_foreign_nets.add(vnet)
+
+        if vias_to_remove:
+            with live_commit(board, f"KiCad Pilot: delete {len(vias_to_remove)} colliding GND stitching via(s)"):
+                board.remove_items(vias_to_remove)
 
         if reroute:
-            # 6) Delete any standalone GND stitching via blocking the target channel corridor or colliding with pads!
-            gnd_track_pts: list[tuple[float, float]] = []
-            for tr in board.get_tracks():
-                if isinstance(tr, Track) and tr.net and tr.net.name.upper() == "GND":
-                    gnd_track_pts.append((to_mm(tr.start.x), to_mm(tr.start.y)))
-                    gnd_track_pts.append((to_mm(tr.end.x), to_mm(tr.end.y)))
 
-            vias_to_remove: list[Via] = []
-            for v in board.get_vias():
-                vx, vy = to_mm(v.position.x), to_mm(v.position.y)
-                vrad = to_mm(v.diameter) * 0.5
-                vnet = v.net.name if v.net and v.net.name else ""
-                hit_pad = any(
-                    vnet != pnet and math.hypot(vx - px, vy - py) < (prad + vrad + 0.35)
-                    for px, py, prad, pnet, _, _ in new_pads
-                )
-                in_corridor = (tx0 <= vx <= tx1 and ty0 <= vy <= ty1)
-                if vnet.upper() == "GND" and (hit_pad or in_corridor):
-                    # Safe to delete standalone GND stitching vias (isolated islands get re-stitched cleanly at end)
-                    if not any(math.hypot(vx - gx, vy - gy) < 0.35 for gx, gy in gnd_track_pts):
-                        vias_to_remove.append(v)
-                        vias_removed += 1
-                elif hit_pad and vnet:
-                    collided_foreign_nets.add(vnet)
-
-            if vias_to_remove:
-                with live_commit(board, f"KiCad Pilot: delete {len(vias_to_remove)} blocking GND stitching via(s)"):
-                    board.remove_items(vias_to_remove)
-
-            # 7) Layer-aware foreign track collision detection against BOTH landed pads AND cloned through-vias!
-            #    (Catches B.Cu tracks like Dosing_PH+ sitting directly under a newly cloned Dosing_2 via!)
+            # 8) Layer-aware foreign track collision detection against landed pads ONLY (never touch bystander nets otherwise)
             collided_track_ids: set[str] = set()
             for tr in board.get_tracks():
                 if not isinstance(tr, Track) or not tr.net:
                     continue
                 tnet = tr.net.name
-                if not tnet or tnet.upper() == "GND" or tnet in target_channel_nets:
+                if not tnet or _POWER_NET_RE.match(tnet) or tnet in target_channel_nets:
                     continue
                 tlayer = int(tr.layer)
                 sx, sy = to_mm(tr.start.x), to_mm(tr.start.y)
                 ex, ey = to_mm(tr.end.x), to_mm(tr.end.y)
                 tw = to_mm(tr.width) * 0.5
                 hit = False
-                for px, py, prad, pnet, is_pth, pad_layer in new_pads:
+                for px, py, prad, pnet, is_pth, pad_layer, _ in new_pads:
                     if tnet == pnet:
                         continue
                     if not is_pth and tlayer != pad_layer:
                         continue
-                    if _pt_seg_dist(px, py, sx, sy, ex, ey) < (prad + tw + 0.25):
+                    if _pt_seg_dist(px, py, sx, sy, ex, ey) < (prad + tw + min_clr):
                         hit = True
                         break
-                if not hit:
-                    for vx, vy, vrad, vnet in locals().get("cloned_via_pts", []):
-                        if tnet != vnet and _pt_seg_dist(vx, vy, sx, sy, ex, ey) < (vrad + tw + 0.25):
-                            hit = True
-                            break
                 if hit:
                     collided_foreign_nets.add(tnet)
                     collided_track_ids.add(tr.id.value)
 
-            # 8) Query live unrouted nets; handle power nets (+12V) via direct same-width local tap (NEVER re-route whole +12V bus!)
+            # 9) Query live unrouted nets; handle power nets via OBSTACLE-CHECKED direct local tap (NEVER short pads!)
             unrouted_target_nets: set[str] = set()
             try:
                 uinfo = json.loads(get_unrouted_nets())
@@ -1008,74 +2065,141 @@ def replicate_channel(
             except Exception:
                 unrouted_target_nets = set(target_channel_nets)
 
-            # Direct local tap for unrouted power pads (e.g. D5.1 +12V -> extend nearest +12V track at its EXACT width!)
+            # Snapshot all current pads/tracks/vias for power-tap obstacle verification
+            tap_tracks = [
+                (
+                    tr.net.name if tr.net else "",
+                    int(tr.layer),
+                    to_mm(tr.width) * 0.5,
+                    to_mm(tr.start.x),
+                    to_mm(tr.start.y),
+                    to_mm(tr.end.x),
+                    to_mm(tr.end.y),
+                )
+                for tr in board.get_tracks()
+                if isinstance(tr, Track)
+            ]
+            tap_vias = [
+                (v.net.name if v.net else "", to_mm(v.position.x), to_mm(v.position.y), to_mm(v.diameter) * 0.5)
+                for v in board.get_vias()
+            ]
+            all_onboard_pads = list(foreign_board_pads) + [
+                (px, py, prad, pn, is_pth, plyr) for px, py, prad, pn, is_pth, plyr, _ in new_pads
+            ]
+
+            def _tap_polyline_clear(pnet: str, lyr: int, w_mm: float, pts: list[tuple[float, float]]) -> bool:
+                hw = w_mm * 0.5
+                for a_pt, b_pt in zip(pts, pts[1:]):
+                    if math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]) < 0.02:
+                        continue
+                    ax, ay, bx, by = a_pt[0], a_pt[1], b_pt[0], b_pt[1]
+                    for px, py, prad, fnet, is_pth, plyr in all_onboard_pads:
+                        if fnet == pnet:
+                            continue
+                        if not is_pth and plyr != lyr:
+                            continue
+                        if _pt_seg_dist(px, py, ax, ay, bx, by) < (prad + hw + min_clr):
+                            return False
+                    for tnet, tlyr, thw, tx1, ty1, tx2, ty2 in tap_tracks:
+                        if tnet == pnet or tlyr != lyr:
+                            continue
+                        if _seg_seg_dist(ax, ay, bx, by, tx1, ty1, tx2, ty2) < (hw + thw + min_clr):
+                            return False
+                    for vnet, vx, vy, vr in tap_vias:
+                        if vnet == pnet:
+                            continue
+                        if _pt_seg_dist(vx, vy, ax, ay, bx, by) < (hw + vr + min_clr):
+                            return False
+                return True
+
             power_taps_to_create: list[Track] = []
             for pnet in list(unrouted_target_nets):
                 if not _POWER_NET_RE.match(pnet):
                     continue
-                # Find target pads on this power net
-                cand_pads = [(px, py, pad_layer) for px, py, _, pn, _, pad_layer in new_pads if pn == pnet]
+                cand_pads = [(px, py, pad_layer, is_pth) for px, py, _, pn, is_pth, pad_layer, _ in new_pads if pn == pnet]
                 existing_pwr_segs = [
                     (to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y), to_mm(tr.width), int(tr.layer))
                     for tr in board.get_tracks()
                     if isinstance(tr, Track) and tr.net and tr.net.name == pnet
                 ]
                 if not existing_pwr_segs:
+                    unrouted_target_nets.discard(pnet)
                     continue
                 net_obj = resolve_net(board, pnet)
                 if net_obj is None:
+                    unrouted_target_nets.discard(pnet)
                     continue
-                any_tapped = False
-                for px, py, pad_layer in cand_pads:
-                    # Skip pads already touching an existing power segment
-                    if any(_pt_seg_dist(px, py, x1, y1, x2, y2) < (w * 0.5 + 0.4) for x1, y1, x2, y2, w, lyr in existing_pwr_segs if lyr == pad_layer):
+
+                max_pwr_w = max(s[4] for s in existing_pwr_segs)
+                all_tapped = True
+                for px, py, pad_layer, is_pth in cand_pads:
+                    # Skip pads already touching an existing power segment on any matching layer
+                    if any(
+                        _pt_seg_dist(px, py, x1, y1, x2, y2) < (w * 0.5 + 0.4)
+                        for x1, y1, x2, y2, w, lyr in existing_pwr_segs
+                        if is_pth or lyr == pad_layer
+                    ):
                         continue
-                    # Find nearest same-layer power track endpoint/projection and tap at its EXACT width!
-                    best = None
+
+                    # Evaluate candidate projections on matching layers; prefer wide main trunks & collision-free L-bends!
+                    cand_routes: list[tuple[float, list[tuple[float, float]], float, int]] = []
                     for x1, y1, x2, y2, w, lyr in existing_pwr_segs:
-                        if lyr != pad_layer:
+                        if not is_pth and lyr != pad_layer:
                             continue
                         dx_s, dy_s = x2 - x1, y2 - y1
                         l2 = dx_s * dx_s + dy_s * dy_s
                         t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0, ((px - x1) * dx_s + (py - y1) * dy_s) / l2))
                         qx, qy = x1 + t * dx_s, y1 + t * dy_s
                         d = math.hypot(px - qx, py - qy)
-                        if best is None or d < best[0]:
-                            best = (d, qx, qy, w, lyr)
-                    if best and best[0] <= 25.0:
-                        _, qx, qy, w_exact, lyr = best
-                        # Use clean 90°/45° Manhattan+octagonal tap instead of an arbitrary off-angle diagonal!
+                        if d > 25.0:
+                            continue
+                        # Small priority bonus for tapping main trunks (width >= 1.2 mm or >= 80% of max rail width)
+                        trunk_bonus = -1.5 if (w >= 1.2 or w >= max_pwr_w * 0.8) else 0.0
+                        # Test up to 3 clean 90°/45° routes: straight/octagonal, H-then-V L-bend, V-then-H L-bend
                         dx_t, dy_t = qx - px, qy - py
-                        if abs(dx_t) > 0.15 and abs(dy_t) > 0.15 and abs(abs(dx_t) - abs(dy_t)) > 0.15:
+                        geoms: list[list[tuple[float, float]]] = []
+                        if abs(dx_t) <= 0.15 or abs(dy_t) <= 0.15 or abs(abs(dx_t) - abs(dy_t)) <= 0.15:
+                            geoms.append([(px, py), (qx, qy)])
+                        else:
                             diag = min(abs(dx_t), abs(dy_t))
                             if abs(dy_t) >= abs(dx_t):
-                                mid_x = px
-                                mid_y = qy - math.copysign(diag, dy_t)
+                                geoms.append([(px, py), (px, qy - math.copysign(diag, dy_t)), (qx, qy)])
                             else:
-                                mid_x = qx - math.copysign(diag, dx_t)
-                                mid_y = py
-                            pts_tap = [(px, py), (mid_x, mid_y), (qx, qy)]
-                        else:
-                            pts_tap = [(px, py), (qx, qy)]
-                        for a_pt, b_pt in zip(pts_tap, pts_tap[1:]):
+                                geoms.append([(px, py), (qx - math.copysign(diag, dx_t), py), (qx, qy)])
+                            geoms.append([(px, py), (qx, py), (qx, qy)])
+                            geoms.append([(px, py), (px, qy), (qx, qy)])
+                        for pts_cand in geoms:
+                            if _tap_polyline_clear(pnet, lyr, w, pts_cand):
+                                plen = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts_cand, pts_cand[1:]))
+                                cand_routes.append((plen + trunk_bonus, pts_cand, w, lyr))
+
+                    if cand_routes:
+                        cand_routes.sort(key=lambda r: r[0])
+                        _, best_pts, w_exact, lyr_best = cand_routes[0]
+                        for a_pt, b_pt in zip(best_pts, best_pts[1:]):
                             if math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]) < 0.02:
                                 continue
                             tr_tap = Track()
                             tr_tap.net = net_obj
-                            tr_tap.layer = lyr
+                            tr_tap.layer = lyr_best
                             tr_tap.width = from_mm(round(w_exact, 4))
                             tr_tap.start = Vector2.from_xy_mm(round(a_pt[0], 4), round(a_pt[1], 4))
                             tr_tap.end = Vector2.from_xy_mm(round(b_pt[0], 4), round(b_pt[1], 4))
                             power_taps_to_create.append(tr_tap)
-                        any_tapped = True
-                if any_tapped:
-                    unrouted_target_nets.discard(pnet)
+                            existing_pwr_segs.append((a_pt[0], a_pt[1], b_pt[0], b_pt[1], w_exact, lyr_best))
+                            tap_tracks.append((pnet, lyr_best, w_exact * 0.5, a_pt[0], a_pt[1], b_pt[0], b_pt[1]))
+                    else:
+                        all_tapped = False
+                        unrouted_power_pads.append({"net": pnet, "pad_mm": [round(px, 3), round(py, 3)], "reason": "no_collision_free_local_tap"})
+                # Never pass board-wide power rails to autoroute_nets!
+                unrouted_target_nets.discard(pnet)
+                _ = all_tapped
 
             if power_taps_to_create:
-                with live_commit(board, f"KiCad Pilot: tap {len(power_taps_to_create)} power pad(s) at exact bus width"):
+                with live_commit(board, f"KiCad Pilot: tap {len(power_taps_to_create)} power pad(s) cleanly at bus width"):
                     board.create_items(power_taps_to_create)
 
-            all_to_fix = unrouted_target_nets | collided_foreign_nets
+            all_to_fix = {n for n in (unrouted_target_nets | collided_foreign_nets) if not _POWER_NET_RE.match(n)}
             diff_pairs, diff_pair_nets = _detect_diff_pairs(all_to_fix, all_board_nets)
             single_ended_nets = sorted(all_to_fix - diff_pair_nets)
 
@@ -1091,7 +2215,7 @@ def replicate_channel(
                         rip_foreign.append(tr)
                     elif tnet in collided_foreign_nets and (
                         tr.id.value in collided_track_ids
-                        or any(_pt_seg_dist(px, py, sx, sy, ex, ey) < 4.5 for px, py, _, _, _, _ in new_pads)
+                        or any(_pt_seg_dist(px, py, sx, sy, ex, ey) < 4.5 for px, py, _, _, _, _, _ in new_pads)
                     ):
                         rip_foreign.append(tr)
                 for v in board.get_vias():
@@ -1100,12 +2224,6 @@ def replicate_channel(
                 if rip_foreign:
                     with live_commit(board, f"KiCad Pilot: rip {len(rip_foreign)} colliding foreign trace(s)"):
                         board.remove_items(rip_foreign)
-
-            proj_rules = load_project_rules_dict(board)
-            min_w = max(0.2, float(proj_rules["rules"]["min_track_width_mm"]))
-            min_clr = max(0.2, float(proj_rules["rules"]["min_clearance_mm"]))
-            min_vs = max(0.6, float(proj_rules["rules"]["min_via_diameter_mm"]))
-            min_vd = max(0.3, float(proj_rules["rules"]["min_via_drill_mm"]))
 
             dp_reports = []
             for pos_n, neg_n in diff_pairs:
@@ -1122,15 +2240,11 @@ def replicate_channel(
                 )
 
             if single_ended_nets:
-                # Preserve exact source template widths (e.g. 2.0mm for +12V bus, 1.0mm for Net-(D*-A))
                 p_nets = []
                 p_widths = []
                 for n in single_ended_nets:
                     tw = template_width_by_dst_net.get(n, 0.0)
-                    if _POWER_NET_RE.match(n):
-                        p_nets.append(n)
-                        p_widths.append(round(min(max(tw, 0.8), 2.0), 3))
-                    elif tw > 0.25:
+                    if tw > 0.25:
                         p_nets.append(n)
                         p_widths.append(round(min(tw, 1.0), 3))
                 reroute_report = json.loads(
@@ -1142,20 +2256,19 @@ def replicate_channel(
                         via_drill_mm=min_vd,
                         rip_existing=False,
                         bus=len(single_ended_nets) >= 2,
-                        via_cost=4000,
+                        via_cost=250,
                         power_nets=p_nets or None,
                         power_widths_mm=p_widths or None,
                     )
                 )
-                # Fallback pass: if any non-power signal net is STILL unrouted (e.g. broken micro-stubs),
-                # rip-and-reroute ONLY those still-unrouted signal nets cleanly!
+                # Fallback pass: properly unwrap dict/str entries from get_unrouted_nets!
                 try:
                     u2 = json.loads(get_unrouted_nets())
-                    still_unrouted = [
-                        str(r).strip()
-                        for r in (u2.get("unrouted_nets") or [])
-                        if str(r).strip() in target_channel_nets and not _POWER_NET_RE.match(str(r).strip())
-                    ]
+                    still_unrouted: list[str] = []
+                    for rec in u2.get("unrouted_nets") or []:
+                        un = str(rec.get("net") if isinstance(rec, dict) else rec).strip()
+                        if un in target_channel_nets and not _POWER_NET_RE.match(un):
+                            still_unrouted.append(un)
                     if still_unrouted:
                         retry_rep = json.loads(
                             autoroute_nets(
@@ -1166,7 +2279,7 @@ def replicate_channel(
                                 via_drill_mm=min_vd,
                                 rip_existing=True,
                                 bus=len(still_unrouted) >= 2,
-                                via_cost=3500,
+                                via_cost=250,
                             )
                         )
                         reroute_report = {"initial": reroute_report, "still_unrouted_retry": retry_rep}
@@ -1175,13 +2288,13 @@ def replicate_channel(
             if dp_reports:
                 reroute_report = {"single_ended": reroute_report, "diff_pairs": dp_reports}
 
-            # Prune dangling stubs ONLY on non-power signal nets (NEVER touch +12V/+5V/+3.3V!)
+            # Prune dangling stubs ONLY on non-power signal nets
             signal_cleanup_nets = {n for n in (all_to_fix | target_channel_nets) if not _POWER_NET_RE.match(n)}
             try:
                 _prune_dangling_track_stubs(board, signal_cleanup_nets)
             except Exception:
                 pass
-            # Also prune any orphaned dangling signal vias (0 tracks connected on F.Cu or B.Cu)
+            # Prune orphaned dangling signal vias (skipping vias sitting inside a same-net pad!)
             try:
                 dangling_vias: list[Via] = []
                 sig_lower = {n.lower() for n in signal_cleanup_nets}
@@ -1190,12 +2303,19 @@ def replicate_channel(
                     for tr in board.get_tracks()
                     if isinstance(tr, Track) and tr.net and tr.net.name.lower() in sig_lower
                 ]
+                sig_pads_all: list[tuple[str, float, float, float]] = [
+                    (pn.lower(), px, py, prad)
+                    for px, py, prad, pn, _, _ in all_onboard_pads
+                    if pn and pn.lower() in sig_lower
+                ]
                 for v in board.get_vias():
                     if not v.net or v.net.name.lower() not in sig_lower:
                         continue
                     vn = v.net.name.lower()
                     vx, vy = to_mm(v.position.x), to_mm(v.position.y)
                     vr = to_mm(v.diameter) * 0.5 + 0.15
+                    if any(pn == vn and math.hypot(vx - px, vy - py) <= (prad + 0.15) for pn, px, py, prad in sig_pads_all):
+                        continue
                     layers_hit = {
                         lyr for sn, lyr, x1, y1, x2, y2 in sig_segs
                         if sn == vn and _pt_seg_dist(vx, vy, x1, y1, x2, y2) <= vr
@@ -1205,41 +2325,72 @@ def replicate_channel(
                 if dangling_vias:
                     with live_commit(board, f"KiCad Pilot: prune {len(dangling_vias)} dangling signal via(s)"):
                         board.remove_items(dangling_vias)
-                    # Second pass: prune any old traces that were only anchored by those orphaned vias!
                     _prune_dangling_track_stubs(board, signal_cleanup_nets)
             except Exception:
                 pass
             try:
                 if board.get_zones():
                     board.refill_zones()
+                    zones_refilled = True
             except Exception:
                 pass
             try:
-                _auto_stitch_isolated_gnd_pads(board)
+                _auto_stitch_isolated_gnd_pads(board, scope_refs=set(target_refs))
             except Exception:
                 pass
 
     drc_delta = None
+    drc_error_count_after: int | None = None
+    unrouted_airwire_count: int | None = None
+    unrouted_target_nets_after: list[str] = []
+    unrouted_diags: list[dict[str, Any]] = []
     if before_drc is not None:
         after_drc = snapshot_drc_signatures(board)
         drc_delta = compute_drc_delta(before_drc, after_drc)
+        drc_error_count_after = after_drc.get("error_count")
+        unrouted_airwire_count = int(after_drc.get("unconnected_count", 0))
+        for un in after_drc.get("unconnected_nets") or []:
+            if un in target_channel_nets:
+                unrouted_target_nets_after.append(un)
+        if unrouted_target_nets_after:
+            try:
+                diag_nets = {n for n in unrouted_target_nets_after if not _POWER_NET_RE.match(n)}
+                if diag_nets:
+                    unrouted_diags = _diagnose_unrouted_endpoints(board, target_nets=diag_nets)
+            except Exception:
+                unrouted_diags = []
 
-    unrouted_diags: list[dict[str, Any]] = []
-    if reroute:
-        try:
-            unrouted_diags = _diagnose_unrouted_endpoints(board, target_nets=target_channel_nets)
-        except Exception:
-            unrouted_diags = []
+    verification_complete = bool(
+        reroute
+        and unrouted_airwire_count == 0
+        and drc_delta is not None
+        and drc_delta.get("verdict") == "PASS"
+    )
 
     return json.dumps(
         {
             "status": "ok",
-            "replicated": [fp_to_dict(fp, board) for fp in updated],
+            "replicated": [fp_to_dict(by_ref_after[r], board) for r in target_refs if r in by_ref_after],
+            "anchor_offset_used_mm": [round(shift_x, 3), round(shift_y, 3)],
+            "auto_placed_anchor": auto_placed_anchor,
+            "auto_place_method": auto_place_method,
+            "pin_swapped_refs_flipped": sorted(pin_swapped_refs),
+            "member_collisions": member_collisions,
             "cloned_tracks": cloned_tracks_cnt,
             "cloned_vias": cloned_vias_cnt,
+            "spliced_internal_nets": spliced_internal_nets,
+            "skipped_cloned_items": skipped_cloned_items[:20],
+            "skipped_cloned_count": len(skipped_cloned_items),
             "vias_nudged": vias_nudged,
             "vias_removed": vias_removed,
+            "removed_vias": removed_vias_list,
+            "unrouted_power_pads": unrouted_power_pads,
             "collided_foreign_nets_rerouted": sorted(collided_foreign_nets),
+            "zones_refilled": zones_refilled,
+            "unrouted_airwire_count": unrouted_airwire_count,
+            "unrouted_target_nets_after": sorted(unrouted_target_nets_after),
+            "drc_error_count_after": drc_error_count_after,
+            "verification_complete": verification_complete,
             "reroute": reroute_report,
             "unrouted_diagnostics": unrouted_diags,
             "drc_delta": drc_delta,

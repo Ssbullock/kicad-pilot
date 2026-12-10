@@ -441,16 +441,23 @@ def verify_drc_and_erc(
     """
     _, board = connect()
     drc_snap = snapshot_drc_signatures(board)
-    f_refs = {r.lower() for r in (focus_refs or [])}
-    f_nets = {n.lower() for n in (focus_nets or [])}
+    f_refs = [r.strip().lower() for r in (focus_refs or []) if r and r.strip()]
+    f_nets = [n.strip().lower() for n in (focus_nets or []) if n and n.strip()]
+    f_ref_pats = [re.compile(rf"(?<![a-z0-9_]){re.escape(r)}(?![a-z0-9_])") for r in f_refs]
+    f_net_norms = {n.replace("{slash}", "/") for n in f_nets}
 
     def _matches_focus(entry: dict[str, Any]) -> bool:
-        if not f_refs and not f_nets:
+        if not f_ref_pats and not f_net_norms:
             return True
         blob = (str(entry.get("description", "")) + " " + " ".join(
             str(it.get("description", "")) for it in (entry.get("items") or [])
         )).lower()
-        return any(r in blob for r in f_refs) or any(n in blob for n in f_nets)
+        blob_norm = blob.replace("{slash}", "/")
+        if any(p.search(blob) for p in f_ref_pats):
+            return True
+        if any(f"[{n}]" in blob_norm or n in blob_norm for n in f_net_norms):
+            return True
+        return False
 
     matched_viols = [v for v in (drc_snap["violation_sigs"] or {}).values() if _matches_focus(v)]
     matched_unconn = [u for u in (drc_snap["unconnected_sigs"] or {}).values() if _matches_focus(u)]

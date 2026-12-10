@@ -659,13 +659,18 @@ def _diagnose_unrouted_endpoints(
                     if (zx0 - 0.5 <= px <= zx1 + 0.5 and zy0 - 0.5 <= py <= zy1 + 0.5)
                 ]
 
-                # 3) Find top 3 clear via-escape sites around (px, py) checking escape stub on ep_layer
+                # 3) Find top 3 clear via-escape sites around (px, py) strictly inside Edge.Cuts
+                from tools.placement import _get_board_edge_bbox
+                _eb = _get_board_edge_bbox(board)
                 open_sites: list[dict[str, Any]] = []
                 for rad in (0.95, 1.25, 1.6, 2.0, 2.4):
                     for k in range(16):
                         ang = k * (2.0 * math.pi / 16.0)
                         vx = round(px + rad * math.cos(ang), 3)
                         vy = round(py + rad * math.sin(ang), 3)
+                        if _eb is not None:
+                            if not (_eb[0] + 0.6 <= vx <= _eb[2] - 0.6 and _eb[1] + 0.6 <= vy <= _eb[3] - 0.6):
+                                continue
                         # Check via clearance against all foreign pads, vias, and ALL-layer tracks
                         ok = True
                         for pn, opx, opy, opr, _, _plyr, _plid in all_pads:
@@ -931,7 +936,7 @@ def autoroute_nets(
     layers: list[str] | None = None,
     rip_existing: bool = False,
     bus: bool = False,
-    via_cost: int = 250,
+    via_cost: int = 80,
     power_nets: list[str] | None = None,
     power_widths_mm: list[float] | None = None,
     allow_blocker_shove: bool = False,

@@ -20,20 +20,26 @@ def get_net_classes() -> str:
     _, board = connect()
     proj = board.get_project()
     out = []
-    for nc in proj.get_net_classes():
-        out.append(
-            {
-                "name": nc.name,
-                "track_width_mm": round(to_mm(nc.track_width), 4) if nc.track_width is not None else None,
-                "clearance_mm": round(to_mm(nc.clearance), 4) if nc.clearance is not None else None,
-                "via_diameter_mm": round(to_mm(nc.via_diameter), 4) if nc.via_diameter is not None else None,
-                "via_drill_mm": round(to_mm(nc.via_drill), 4) if nc.via_drill is not None else None,
-                "diff_pair_width_mm": round(to_mm(nc.diff_pair_track_width), 4) if nc.diff_pair_track_width is not None else None,
-                "diff_pair_gap_mm": round(to_mm(nc.diff_pair_gap), 4) if nc.diff_pair_gap is not None else None,
-                "diff_pair_via_gap_mm": round(to_mm(nc.diff_pair_via_gap), 4) if nc.diff_pair_via_gap is not None else None,
-                "priority": nc.priority,
-            }
-        )
+    if hasattr(proj, "get_net_classes"):
+        for nc in proj.get_net_classes():
+            out.append(
+                {
+                    "name": nc.name,
+                    "track_width_mm": round(to_mm(nc.track_width), 4) if nc.track_width is not None else None,
+                    "clearance_mm": round(to_mm(nc.clearance), 4) if nc.clearance is not None else None,
+                    "via_diameter_mm": round(to_mm(nc.via_diameter), 4) if nc.via_diameter is not None else None,
+                    "via_drill_mm": round(to_mm(nc.via_drill), 4) if nc.via_drill is not None else None,
+                    "diff_pair_width_mm": round(to_mm(nc.diff_pair_track_width), 4) if nc.diff_pair_track_width is not None else None,
+                    "diff_pair_gap_mm": round(to_mm(nc.diff_pair_gap), 4) if nc.diff_pair_gap is not None else None,
+                    "diff_pair_via_gap_mm": round(to_mm(nc.diff_pair_via_gap), 4) if nc.diff_pair_via_gap is not None else None,
+                    "priority": nc.priority,
+                }
+            )
+    else:
+        from tools.design_rules import load_project_rules_dict
+        bundle = load_project_rules_dict(board)
+        for nc_name, nc_data in (bundle.get("net_classes") or {}).items():
+            out.append({"name": nc_name, **nc_data})
     return json.dumps({"net_classes": out}, indent=2)
 
 

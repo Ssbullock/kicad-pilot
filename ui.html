@@ -1384,7 +1384,7 @@ const state = {
   confirmDeleteId: null,
   showArchived: false,
   agents: [],
-  selectedAgentId: localStorage.getItem('kicad_agent_profile') || 'agy:fast',
+  selectedAgentId: localStorage.getItem('kicad_agent_profile') || 'agy:smart',
   busy: false,
   abortCtrl: null,
   selectedRefs: [],
@@ -1967,7 +1967,7 @@ async function selectConvoById(localId) {
 // Custom Floating Agent / Tier Popover
 // ---------------------------------------------------------------------------
 function renderAgentSelector() {
-  const meta = AGENT_META[state.selectedAgentId] || AGENT_META['agy:fast'];
+  const meta = AGENT_META[state.selectedAgentId] || AGENT_META['agy:smart'];
   const dotEl = document.getElementById('agentDot');
   dotEl.className = `agent-dot ${meta.dot}`;
   document.getElementById('agentTriggerLabel').innerHTML =

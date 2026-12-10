@@ -348,33 +348,60 @@ def find_footprints(
     return json.dumps({"query": query, "references": references, "count": len(matches), "matches": matches[:50]}, indent=2)
 
 
-def get_net_connections(net_query: str) -> str:
-    """Find all footprints and pads connected to a net (case-insensitive substring match).
+def get_net_connections(
+    net_query: str = "",
+    references: list[str] | None = None,
+) -> str:
+    """Find all footprints and pads connected to matching nets or to a given list of footprint references.
 
     Args:
-        net_query: Substring of the net name (e.g. '3V3', 'GND', 'SDA', 'USB').
+        net_query: Optional substring of the net name (e.g. '3V3', 'GND', 'SDA', 'USB').
+        references: Optional list of footprint references (e.g. ['J2', 'D4', 'R3']). When provided,
+            returns all nets touching any of those footprints (and all pads on those nets).
     """
     _, board = connect()
     q = net_query.strip().lower()
+    ref_set = {r.strip().lower() for r in (references or []) if r and r.strip()}
+    fps = list(board.get_footprints())
+
+    target_nets: set[str] | None = None
+    if ref_set:
+        target_nets = set()
+        for fp in fps:
+            if not fp.definition:
+                continue
+            ref = (fp.reference_field.text.value if fp.reference_field else "").lower()
+            if ref in ref_set:
+                for p in fp.definition.pads:
+                    nn = p.net.name if p.net and p.net.name else ""
+                    if nn and (not q or q in nn.lower()):
+                        target_nets.add(nn)
+
     by_net: dict[str, list[dict[str, Any]]] = {}
-    for fp in board.get_footprints():
+    for fp in fps:
         if not fp.definition:
             continue
         ref = fp.reference_field.text.value if fp.reference_field else ""
         val = fp.value_field.text.value if fp.value_field else ""
         for p in fp.definition.pads:
             net_name = p.net.name if p.net and p.net.name else ""
-            if net_name and q in net_name.lower():
-                by_net.setdefault(net_name, []).append(
-                    {
-                        "reference": ref,
-                        "value": val,
-                        "pad": p.number,
-                        "x_mm": round(to_mm(p.position.x), 3),
-                        "y_mm": round(to_mm(p.position.y), 3),
-                    }
-                )
-    return json.dumps({"net_query": net_query, "nets": by_net}, indent=2)
+            if not net_name:
+                continue
+            if target_nets is not None:
+                if net_name not in target_nets:
+                    continue
+            elif q and q not in net_name.lower():
+                continue
+            by_net.setdefault(net_name, []).append(
+                {
+                    "reference": ref,
+                    "value": val,
+                    "pad": p.number,
+                    "x_mm": round(to_mm(p.position.x), 3),
+                    "y_mm": round(to_mm(p.position.y), 3),
+                }
+            )
+    return json.dumps({"net_query": net_query, "references": references, "nets": by_net}, indent=2)
 
 
 def select_footprints(references: list[str], clear_existing: bool = True) -> str:

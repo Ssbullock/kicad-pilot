@@ -326,9 +326,9 @@ AGENT_PROFILES = [
     {"id": "claude:haiku", "provider": "claude", "model": "haiku", "label": "◈ Claude Code · Haiku", "available": bool(CLAUDE_BIN)},
     {"id": "claude:opus", "provider": "claude", "model": "opus", "label": "◈ Claude Code · Opus", "available": bool(CLAUDE_BIN)},
     {"id": "codex:default", "provider": "codex", "model": "", "label": "◎ Codex CLI", "available": bool(CODEX_BIN)},
+    {"id": "agy:smart", "provider": "agy", "model": "gemini-4-neon-medium", "label": "✦ Antigravity · Balanced", "available": bool(AGY_BIN)},
+    {"id": "agy:deep", "provider": "agy", "model": "gemini-4-neon-high", "label": "✦ Antigravity · Deep", "available": bool(AGY_BIN)},
     {"id": "agy:fast", "provider": "agy", "model": "gemini-4-hydrogen-low", "label": "✦ Antigravity · Fast", "available": bool(AGY_BIN)},
-    {"id": "agy:smart", "provider": "agy", "model": "gemini-4-neon-low", "label": "✦ Antigravity · Smart", "available": bool(AGY_BIN)},
-    {"id": "agy:deep", "provider": "agy", "model": "gemini-4-neon-medium", "label": "✦ Antigravity · Deep", "available": bool(AGY_BIN)},
 ]
 PROFILE_BY_ID = {p["id"]: p for p in AGENT_PROFILES}
 DEFAULT_PROFILE_ID = next((p["id"] for p in AGENT_PROFILES if p["available"]), "claude:sonnet")

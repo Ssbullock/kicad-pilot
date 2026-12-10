@@ -680,7 +680,7 @@ def get_mcu_pin_constraints(reference: str, refresh: bool = False) -> str:
 
         reasons: list[str] = []
         bare_net = net.lstrip("/")
-        if prof.get("power") or re.search(r"^(GND|AGND|DGND|PGND|3V3|\+?3\.?3V|\+?5V|\+?12V|VBUS|VCC|VDD|VBAT|VCAP\d*)$", bare_net, re.IGNORECASE):
+        if prof.get("power") or re.search(r"^(GND|AGND|DGND|PGND|\+?3V3|\+?3\.?3V|\+?5V|\+?12V|\+?24V|VBUS|VCC|VDD|VBAT|VCAP\d*)$", bare_net, re.IGNORECASE):
             reasons.append("power_or_ground")
         if prof.get("en_reset") or (not is_nc and re.search(r"^(EN|NRST|RST|RESET|ESP_EN)$", bare_net, re.IGNORECASE)):
             reasons.append("chip_enable_or_reset")

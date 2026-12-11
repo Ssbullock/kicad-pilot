@@ -28,6 +28,11 @@ Select a routed channel and replicate its exact placement, trace widths, layers,
 
 ![Multi-channel PCB replication inside KiCad PCB Editor](docs/screenshots/pcb-channel-replication.png)
 
+### Interactive Plan Mode & Whole-Board Floorplanning (`save_board_plan` + `render_floorplan_plan`)
+Before moving a single footprint or laying copper, Plan Mode analyzes schematic connectivity and board geometry to produce a feasibility-checked floorplan with color-coded functional zones, RF/isolation keepout moats, edge-connector assignments, zone fill-density budgets, and ordered execution phases:
+
+![Plan Mode whole-board floorplan showing color-coded functional zones, RF and isolation keepouts, edge assignments, and zone density budgets](docs/screenshots/plan-mode-floorplan.png)
+
 ---
 
 ## Highlights

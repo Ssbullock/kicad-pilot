@@ -384,6 +384,7 @@ def _wrapped(mcp_server, monkeypatch, guard_env, fn):
     monkeypatch.setattr(mcp_server, "capture_schematic_snapshot", lambda: {
         p: Path(p).read_text(encoding="utf-8") for p in sheets
     })
+    monkeypatch.setenv("KICAD_PILOT_PLAN_STATE_FILE", str(guard_env.state_dir / "plan_state.json"))
     monkeypatch.setattr(mcp_server, "capture_board_snapshot", lambda: None)
     monkeypatch.setattr(mcp_server, "append_journal_entry", lambda name, rev: calls["journal"].append((name, rev)))
     return mcp_server._wrap_with_journal(tool), calls
@@ -541,6 +542,10 @@ def test_no_unguarded_schematic_writes_left() -> None:
         ("schematic_quality.py", "h_path.write_text("),
         ("snapshots.py", "JOURNAL_FILE.write_text("),
         ("design_rules.py", "tmp_c.write_text("),  # temp DRC JSON cache in /tmp
+        ("planning.py", "tmp.write_text("),  # atomic .plan_mode_state.json lock file
+        ("planning.py", "plan_json_path.write_text("),  # .kicad-pilot/board_plan.json
+        ("planning.py", "plan_md_path.write_text("),  # .kicad-pilot/BOARD_PLAN.md
+        ("planning.py", "overlay_meta_path.write_text("),  # .kicad-pilot/.overlay_boxes.json
         ("datasheets.py", "dest.write_bytes("),
         ("server.py", "fpath.write_bytes(raw)"),  # chat screenshot attachments
     }

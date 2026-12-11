@@ -52,8 +52,9 @@ def set_net_class(
     diff_pair_width_mm: float | None = None,
     diff_pair_gap_mm: float | None = None,
     diff_pair_via_gap_mm: float | None = None,
+    net_patterns: list[str] | None = None,
 ) -> str:
-    """Create or update a NetClass rule live on the open KiCad project (track widths, clearances, vias, diff pairs).
+    """Create or update a NetClass rule live on the open KiCad project (track widths, clearances, vias, diff pairs, patterns).
 
     Args:
         name: NetClass name (e.g. 'Default', 'Power', 'USB_DIFF', '12V Power').
@@ -64,12 +65,15 @@ def set_net_class(
         diff_pair_width_mm: Differential pair trace width in mm.
         diff_pair_gap_mm: Differential pair spacing/gap in mm.
         diff_pair_via_gap_mm: Differential pair via gap in mm.
+        net_patterns: Optional list of net names or wildcard patterns (e.g. ['+12V', 'Net-(F1-*)']) assigned to this NetClass.
     """
+    from tools.ipc_client import get_board_file_path
+
     _, board = connect()
     proj = board.get_project()
     existing = {nc.name: nc for nc in proj.get_net_classes()}
-    nc = existing.get(name) or NetClass()
-    nc.name = name
+    nc = existing.get(name) or NetClass(None)
+    nc._proto.name = name
     if track_width_mm is not None:
         nc.track_width = from_mm(float(track_width_mm))
     if clearance_mm is not None:
@@ -86,6 +90,34 @@ def set_net_class(
         nc.diff_pair_via_gap = from_mm(float(diff_pair_via_gap_mm))
 
     proj.set_net_classes([nc], merge_mode=MapMergeMode.MMM_MERGE)
+
+    assigned_patterns: list[str] = []
+    if net_patterns:
+        pcb_path = get_board_file_path(board)
+        if pcb_path is not None:
+            pro_path = pcb_path.with_suffix(".kicad_pro")
+            try:
+                pro_data = json.loads(pro_path.read_text(encoding="utf-8")) if pro_path.is_file() else {}
+            except Exception:
+                pro_data = {}
+            ns = pro_data.setdefault("net_settings", {})
+            pats = list(ns.get("netclass_patterns") or [])
+            assigns = dict(ns.get("netclass_assignments") or {})
+            for raw_p in net_patterns:
+                pat = str(raw_p or "").strip()
+                if not pat:
+                    continue
+                assigned_patterns.append(pat)
+                if any(ch in pat for ch in "*?["):
+                    pats = [x for x in pats if x.get("pattern") != pat]
+                    pats.append({"netclass": name, "pattern": pat})
+                else:
+                    assigns[pat] = name
+            ns["netclass_patterns"] = pats
+            ns["netclass_assignments"] = assigns
+            with open(pro_path, "w", encoding="utf-8") as fh:
+                json.dump(pro_data, fh, indent=2)
+
     return json.dumps(
         {
             "status": "ok",
@@ -96,6 +128,7 @@ def set_net_class(
             "via_drill_mm": via_drill_mm,
             "diff_pair_width_mm": diff_pair_width_mm,
             "diff_pair_gap_mm": diff_pair_gap_mm,
+            "net_patterns": assigned_patterns,
         },
         indent=2,
     )
@@ -1340,14 +1373,15 @@ def route_segments_batch(
         refill_zones: If True, refill copper pours after committing.
     """
     from tools.autoroute import _pt_seg_dist, _seg_seg_clearance_ok
-    from tools.design_rules import load_project_rules_dict
+    from tools.design_rules import load_project_rules_dict, resolve_net_rule
     from tools.ipc_client import normalize_net_name
 
     if not routes and not vias:
         return json.dumps({"status": "error", "error": "Provide at least one route in `routes` or via in `vias`."})
 
     _, board = connect()
-    proj_rules = load_project_rules_dict(board).get("rules", {})
+    full_proj_rules = load_project_rules_dict(board)
+    proj_rules = full_proj_rules.get("rules", {})
     eff_clr = float(clearance_mm) if clearance_mm is not None else max(float(proj_rules.get("min_clearance_mm", 0.2)), 0.15)
     eff_hole_clr = max(float(proj_rules.get("min_hole_clearance_mm", 0.25)), eff_clr)
 
@@ -1360,7 +1394,6 @@ def route_segments_batch(
         net_name = str(r.get("net_name", "")).strip()
         wpts = r.get("waypoints_mm") or []
         layer = str(r.get("layer") or "F.Cu")
-        width_mm = float(r.get("width_mm") or 0.25)
         if len(wpts) < 2:
             errors.append(f"route[{idx}]: needs >= 2 waypoints")
             continue
@@ -1368,6 +1401,12 @@ def route_segments_batch(
         if net is None:
             errors.append(f"route[{idx}]: Net '{net_name}' not found on board.")
             continue
+        raw_w = r.get("width_mm")
+        if raw_w is not None and float(raw_w) > 0:
+            width_mm = float(raw_w)
+        else:
+            # Inherit declared KiCad NetClass width automatically for consistent widths!
+            width_mm = max(float(resolve_net_rule(full_proj_rules, net.name).get("track_width_mm", 0.25)), 0.15)
         layer_id = resolve_layer(board, layer)
         w = from_mm(width_mm)
         hw = width_mm * 0.5
@@ -1487,7 +1526,24 @@ def route_segments_batch(
                     collisions.append({"kind": "track_vs_pad", "route_seg": t_idx, "net": nk, "blocker": f"{fref}.{pnum}[{pn}]"})
                     break
 
+            # Intra-batch cross-net track-vs-track and track-vs-via collision checks!
+            for o_idx in range(t_idx + 1, len(created_tracks)):
+                _otr, onk, olid, osx, osy, oex, oey, ohw = created_tracks[o_idx]
+                if olid == lid and onk != nk:
+                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (osx, osy), (oex, oey), hw + ohw + eff_clr):
+                        collisions.append({"kind": "intra_batch_track_vs_track", "route_seg": t_idx, "other_seg": o_idx, "net": nk, "blocker_net": onk})
+                        break
+            for v_idx2, (_ov, onk, ovx, ovy, ovr, _ovdr) in enumerate(created_vias):
+                if onk != nk and _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) < (hw + ovr + eff_clr):
+                    collisions.append({"kind": "intra_batch_track_vs_via", "route_seg": t_idx, "via": v_idx2, "net": nk, "blocker_net": onk})
+                    break
+
         for v_idx, (_v, nk, vx, vy, vr, vdr) in enumerate(created_vias):
+            for v_idx2 in range(v_idx + 1, len(created_vias)):
+                _ov, onk, ovx, ovy, ovr, _ovdr = created_vias[v_idx2]
+                if onk != nk and math.hypot(vx - ovx, vy - ovy) < (vr + ovr + eff_clr):
+                    collisions.append({"kind": "intra_batch_via_vs_via", "via": v_idx, "other_via": v_idx2, "net": nk, "blocker_net": onk})
+                    break
             for tn, _tlid, tsx, tsy, tex, tey, thw in ex_tracks:
                 if tn != nk and _pt_seg_dist(vx, vy, tsx, tsy, tex, tey) < (vr + thw + eff_clr):
                     collisions.append({"kind": "via_vs_track", "via": v_idx, "net": nk, "blocker_net": tn})

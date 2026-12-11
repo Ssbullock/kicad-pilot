@@ -131,7 +131,78 @@ class HeadlessBoard:
 
     # --- Board metadata & transactions ---
     def get_project(self):
-        return SimpleNamespace(path=str(self._path.parent), name=self._path.stem)
+        pcb_path = self._path
+
+        class _HeadlessProject:
+            def __init__(self, p: Path) -> None:
+                self.path = str(p.parent)
+                self.name = p.stem
+                self._pro_path = p.with_suffix(".kicad_pro")
+
+            def _load_pro(self) -> dict[str, Any]:
+                if self._pro_path.is_file():
+                    try:
+                        return json.loads(self._pro_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        pass
+                return {}
+
+            def get_net_classes(self) -> list[Any]:
+                from kipy.project import NetClass
+                from kipy.util.units import from_mm
+
+                pro = self._load_pro()
+                classes = ((pro.get("net_settings") or {}).get("classes")) or []
+                out = []
+                for c in classes:
+                    nc = NetClass(None)
+                    nc._proto.name = str(c.get("name") or "Default")
+                    if c.get("track_width") is not None:
+                        nc.track_width = from_mm(float(c["track_width"]))
+                    if c.get("clearance") is not None:
+                        nc.clearance = from_mm(float(c["clearance"]))
+                    if c.get("via_diameter") is not None:
+                        nc.via_diameter = from_mm(float(c["via_diameter"]))
+                    if c.get("via_drill") is not None:
+                        nc.via_drill = from_mm(float(c["via_drill"]))
+                    if c.get("diff_pair_width") is not None:
+                        nc.diff_pair_track_width = from_mm(float(c["diff_pair_width"]))
+                    if c.get("diff_pair_gap") is not None:
+                        nc.diff_pair_gap = from_mm(float(c["diff_pair_gap"]))
+                    if c.get("diff_pair_via_gap") is not None:
+                        nc.diff_pair_via_gap = from_mm(float(c["diff_pair_via_gap"]))
+                    out.append(nc)
+                return out
+
+            def set_net_classes(self, net_classes: list[Any], merge_mode: Any = None) -> None:
+                from kipy.util.units import to_mm
+
+                pro = self._load_pro()
+                ns = pro.setdefault("net_settings", {})
+                classes = list(ns.get("classes") or [])
+                by_name = {str(c.get("name")): c for c in classes if c.get("name")}
+                for nc in net_classes:
+                    entry = dict(by_name.get(nc.name) or {"name": nc.name})
+                    if nc.track_width is not None:
+                        entry["track_width"] = round(to_mm(nc.track_width), 4)
+                    if nc.clearance is not None:
+                        entry["clearance"] = round(to_mm(nc.clearance), 4)
+                    if nc.via_diameter is not None:
+                        entry["via_diameter"] = round(to_mm(nc.via_diameter), 4)
+                    if nc.via_drill is not None:
+                        entry["via_drill"] = round(to_mm(nc.via_drill), 4)
+                    if nc.diff_pair_track_width is not None:
+                        entry["diff_pair_width"] = round(to_mm(nc.diff_pair_track_width), 4)
+                    if nc.diff_pair_gap is not None:
+                        entry["diff_pair_gap"] = round(to_mm(nc.diff_pair_gap), 4)
+                    if nc.diff_pair_via_gap is not None:
+                        entry["diff_pair_via_gap"] = round(to_mm(nc.diff_pair_via_gap), 4)
+                    by_name[nc.name] = entry
+                ns["classes"] = list(by_name.values())
+                with open(self._pro_path, "w", encoding="utf-8") as fh:
+                    json.dump(pro, fh, indent=2)
+
+        return _HeadlessProject(pcb_path)
 
     def get_copper_layer_count(self) -> int:
         return int(self._state()["copper_layer_count"])

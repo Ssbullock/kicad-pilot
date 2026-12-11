@@ -136,6 +136,20 @@ def test_agy_mid_turn_result_error_and_no_duplicate_error_banner(tmp_path: Path)
     assert len(errs2) == 1 and errs2[0]["text"] == "Auth expired"
 
 
+def test_agy_auth_prompt_on_stderr_aborts_immediately_with_clear_error(tmp_path: Path) -> None:
+    """If agy CLI needs re-login and prompts for an OAuth code on stderr, abort fast instead of hanging 60s."""
+    script = (
+        "import sys, time\n"
+        'print("Authentication required. Please visit the URL to log in:", file=sys.stderr, flush=True)\n'
+        'print("Or, paste the authorization code here and press Enter:", file=sys.stderr, flush=True)\n'
+        "time.sleep(30)\n"
+    )
+    events, _ = _run_fake_cli_stream(tmp_path, script, "agy")
+    errs = [e for e in events if e.get("type") == "error"]
+    assert len(errs) == 1
+    assert "agy login" in errs[0]["text"]
+
+
 def test_codex_turn_failed_surfaces_error(tmp_path: Path) -> None:
     """_stream_codex must surface turn.failed / error events instead of silently dropping them."""
     script = (

@@ -98,11 +98,15 @@ def audit_decoupling(max_distance_mm: float = 8.0) -> str:
         ref = fp.reference_field.text.value
         val = fp.value_field.text.value if fp.value_field else ""
         p_map = pin_names.get(ref, {})
+        # Group pads sharing the same (pin_number, net) — e.g. SOT-223 pin 2 leg + thermal tab — so one cap satisfies the pin!
+        grouped_power_pads: dict[tuple[str, str], list[tuple[float, float]]] = {}
         for p in fp.definition.pads:
             net = p.net.name if p.net and p.net.name else ""
             if not _is_power_net(net):
                 continue
-            px, py = to_mm(p.position.x), to_mm(p.position.y)
+            grouped_power_pads.setdefault((str(p.number), net), []).append((to_mm(p.position.x), to_mm(p.position.y)))
+
+        for (pnum, net), pad_pts in grouped_power_pads.items():
             cands = caps_by_rail.get(net) or []
             if not cands:
                 fails += 1
@@ -111,8 +115,8 @@ def audit_decoupling(max_distance_mm: float = 8.0) -> str:
                         "verdict": "FAIL",
                         "ic": ref,
                         "value": val,
-                        "pin": p.number,
-                        "pin_name": p_map.get(str(p.number), ""),
+                        "pin": pnum,
+                        "pin_name": p_map.get(pnum, ""),
                         "rail": net,
                         "nearest_cap": None,
                         "distance_mm": None,
@@ -120,8 +124,14 @@ def audit_decoupling(max_distance_mm: float = 8.0) -> str:
                     }
                 )
                 continue
-            best = min(cands, key=lambda c: math.hypot(c["x"] - px, c["y"] - py))
-            dist = round(math.hypot(best["x"] - px, best["y"] - py), 2)
+            best_cap, best_dist = None, 1e9
+            for px, py in pad_pts:
+                c = min(cands, key=lambda cc: math.hypot(cc["x"] - px, cc["y"] - py))
+                d = math.hypot(c["x"] - px, c["y"] - py)
+                if d < best_dist:
+                    best_dist = d
+                    best_cap = c
+            dist = round(best_dist, 2)
             ok = dist <= max_distance_mm
             if ok:
                 passes += 1
@@ -132,12 +142,12 @@ def audit_decoupling(max_distance_mm: float = 8.0) -> str:
                         "verdict": "FAIL",
                         "ic": ref,
                         "value": val,
-                        "pin": p.number,
-                        "pin_name": p_map.get(str(p.number), ""),
+                        "pin": pnum,
+                        "pin_name": p_map.get(pnum, ""),
                         "rail": net,
-                        "nearest_cap": f"{best['ref']} ({best['value']})",
+                        "nearest_cap": f"{best_cap['ref']} ({best_cap['value']})" if best_cap else None,
                         "distance_mm": dist,
-                        "issue": f"Nearest cap {best['ref']} is {dist} mm away (> {max_distance_mm} mm limit).",
+                        "issue": f"Nearest cap {best_cap['ref'] if best_cap else '?'} is {dist} mm away (> {max_distance_mm} mm limit).",
                     }
                 )
 
@@ -254,6 +264,9 @@ def audit_power_rails() -> str:
                 if _is_power_net(n):
                     caps_by_rail.setdefault(n, []).append(f"{ref}:{val}")
 
+    from tools.design_rules import load_project_rules_dict, resolve_net_rule
+
+    proj_rules = load_project_rules_dict(board)
     rails: list[dict[str, Any]] = []
     warnings = 0
     for net in sorted(pads_by_net.keys()):
@@ -261,11 +274,21 @@ def audit_power_rails() -> str:
             continue
         widths = tracks_by_net.get(net) or []
         min_w = round(min(widths), 3) if widths else None
+        max_w = round(max(widths), 3) if widths else None
         med_w = round(statistics.median(widths), 3) if widths else None
+        distinct_ws = sorted({round(w, 3) for w in widths})
         has_zone = net in zone_nets
+        nc_rule = resolve_net_rule(proj_rules, net)
+        nc_width = round(float(nc_rule.get("track_width_mm", 0.2)), 3)
         flags = []
         if _is_power_net(net) and min_w is not None and (min_w < 0.25 or (min_w < 0.30 and not has_zone)):
             flags.append(f"Narrow power trace ({min_w} mm < 0.30 mm recommended for power rails)")
+            warnings += 1
+        if _is_power_net(net) and med_w is not None and nc_width > 0.25 and med_w < nc_width * 0.90:
+            flags.append(f"Below declared NetClass width ({med_w} mm < {nc_width} mm in '{nc_rule.get('netclass', 'Default')}')")
+            warnings += 1
+        if _is_power_net(net) and len(distinct_ws) > 2:
+            flags.append(f"Inconsistent trace widths on rail ({len(distinct_ws)} distinct widths: {distinct_ws})")
             warnings += 1
         if _is_power_net(net) and not caps_by_rail.get(net) and pads_by_net[net] >= 3:
             flags.append("No capacitors attached to this power rail")
@@ -278,12 +301,48 @@ def audit_power_rails() -> str:
                 "has_copper_pour": has_zone,
                 "track_segments": len(widths),
                 "min_width_mm": min_w,
+                "max_width_mm": max_w,
                 "median_width_mm": med_w,
+                "distinct_widths_mm": distinct_ws,
+                "netclass_width_mm": nc_width,
                 "via_count": vias_by_net.get(net, 0),
                 "capacitors": caps_by_rail.get(net, [])[:10],
                 "flags": flags,
             }
         )
+
+    # Also audit signal/power nets for mixed widths (>2 widths) & short-hop double-via pairs (<3.0 mm)
+    mixed_width_nets: list[dict[str, Any]] = []
+    for nname, ws in sorted(tracks_by_net.items()):
+        dws = sorted({round(w, 3) for w in ws})
+        if len(dws) > 2:
+            mixed_width_nets.append({"net": nname, "distinct_widths_mm": dws, "segments": len(ws)})
+
+    via_pts_by_net: dict[str, list[tuple[float, float]]] = {}
+    for v in board.get_vias():
+        if v.net and v.net.name:
+            via_pts_by_net.setdefault(v.net.name, []).append((to_mm(v.position.x), to_mm(v.position.y)))
+    short_hop_signal_vias: list[dict[str, Any]] = []
+    clustered_gnd_vias: list[dict[str, Any]] = []
+    for nname, pts in sorted(via_pts_by_net.items()):
+        if len(pts) < 2:
+            continue
+        close_pairs = 0
+        min_d = 999.0
+        thresh = 2.5 if _is_gnd_net(nname) else 3.0
+        for i, (x1, y1) in enumerate(pts):
+            for x2, y2 in pts[i + 1:]:
+                d = math.hypot(x1 - x2, y1 - y2)
+                if d < min_d:
+                    min_d = d
+                if d < thresh:
+                    close_pairs += 1
+        if close_pairs > 0:
+            if _is_gnd_net(nname):
+                if close_pairs >= 4:
+                    clustered_gnd_vias.append({"net": nname, "vias": len(pts), "pairs_under_2_5mm": close_pairs, "min_spacing_mm": round(min_d, 2)})
+            else:
+                short_hop_signal_vias.append({"net": nname, "vias": len(pts), "short_hop_pairs": close_pairs, "min_spacing_mm": round(min_d, 2)})
 
     gnd_domains = [r["net"] for r in rails if r["kind"] == "GND"]
     return json.dumps(
@@ -293,6 +352,9 @@ def audit_power_rails() -> str:
             "ground_domains": gnd_domains,
             "warning_count": warnings,
             "rails": rails,
+            "mixed_width_nets": mixed_width_nets[:15],
+            "short_hop_signal_vias": short_hop_signal_vias[:15],
+            "clustered_gnd_vias": clustered_gnd_vias,
         },
         indent=2,
     )

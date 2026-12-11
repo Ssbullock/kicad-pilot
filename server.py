@@ -52,6 +52,12 @@ from tools.snapshots import (
     refill_live_board_zones as _refill_live_board_zones,
     restore_discarded_schematic_if_unmodified as _restore_discarded_schematic_if_unmodified,
 )
+from tools.planning import (
+    get_plan_mode_state,
+    preview_floorplan_overlay,
+    render_floorplan_plan,
+    set_plan_mode_state,
+)
 from tools.sch_guard import SchematicGuardError, check_schematic_writable, restore_schematic_files
 
 from starlette.applications import Starlette
@@ -171,6 +177,137 @@ def _token_matches(candidate: str | None) -> bool:
     return hmac.compare_digest(candidate.strip(), SESSION_TOKEN)
 
 
+def _render_token_gate_html(theme: str = "dark", had_invalid_token: bool = False) -> str:
+    """Return a clean self-contained 401 HTML screen allowing the user to paste their session token.
+
+    Never embeds SESSION_TOKEN, sets zero cookies, and safely auto-recovers reloads inside the same
+    origin/tab via sessionStorage (which, unlike cookies, is strictly isolated per localhost port).
+    """
+    is_light = theme.strip().lower() == "light"
+    bg = "#ffffff" if is_light else "#18181b"
+    card = "#f6f8fa" if is_light else "#202124"
+    border = "#d0d7de" if is_light else "#34363c"
+    fg = "#1f2328" if is_light else "#e8eaed"
+    muted = "#656d76" if is_light else "#9aa0a6"
+    inp_bg = "#ffffff" if is_light else "#141518"
+    err_html = (
+        '<div class="err">Invalid or expired session token. Paste the current token below or reopen AI Chat from KiCad.</div>'
+        if had_invalid_token
+        else ""
+    )
+    tok_path = str(TOKEN_FILE).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    had_inv_js = "true" if had_invalid_token else "false"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>KiCad Pilot — Session Token</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: {bg}; color: {fg}; padding: 18px;
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }}
+  .card {{
+    width: 100%; max-width: 390px; background: {card}; border: 1px solid {border};
+    border-radius: 12px; padding: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.22);
+  }}
+  h1 {{ margin: 0 0 6px; font-size: 15px; font-weight: 600; }}
+  p {{ margin: 0 0 14px; color: {muted}; font-size: 12.5px; }}
+  .err {{
+    margin: 0 0 12px; padding: 8px 10px; border-radius: 8px; font-size: 12px;
+    background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.45); color: #f87171;
+  }}
+  .row {{ display: flex; gap: 6px; margin-bottom: 10px; }}
+  input {{
+    flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid {border}; background: {inp_bg}; color: {fg};
+    font: 12.5px ui-monospace, "SF Mono", Menlo, monospace; outline: none;
+  }}
+  input:focus {{ border-color: #3b82f6; }}
+  .btn {{
+    padding: 8px 12px; border-radius: 8px; border: 1px solid {border};
+    background: transparent; color: {fg}; cursor: pointer; font-size: 12px; font-weight: 500;
+  }}
+  .btn-primary {{
+    width: 100%; padding: 9px 14px; border: none; border-radius: 8px;
+    background: #2563eb; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer;
+  }}
+  .btn-primary:hover {{ background: #1d4ed8; }}
+  .hint {{
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid {border};
+    color: {muted}; font-size: 11.5px;
+  }}
+  code {{
+    display: inline-block; padding: 2px 5px; border-radius: 4px;
+    background: rgba(128,128,128,0.16); color: {fg};
+    font: 11px ui-monospace, "SF Mono", Menlo, monospace; word-break: break-all;
+  }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Session Token Required</h1>
+    <p>Open AI Chat from KiCad to unlock automatically, or paste your local session token below.</p>
+    {err_html}
+    <form id="tokForm">
+      <div class="row">
+        <input id="tokInput" type="password" placeholder="Paste session token..." autocomplete="off" spellcheck="false" autofocus />
+        <button type="button" id="toggleVis" class="btn">Show</button>
+      </div>
+      <button type="submit" class="btn-primary">Unlock AI Chat</button>
+    </form>
+    <div class="hint">
+      Token file:<br /><code>{tok_path}</code><br /><br />
+      Quick copy in terminal:<br /><code>pbcopy &lt; ~/.kicad-pilot/.session_token</code>
+    </div>
+  </div>
+<script>
+(function() {{
+  const hadInvalid = {had_inv_js};
+  function buildTargetUrl(tok) {{
+    const u = new URL('/ui', window.location.origin);
+    const cur = new URLSearchParams(window.location.search);
+    cur.forEach((v, k) => {{ if (k !== 'token') u.searchParams.set(k, v); }});
+    u.searchParams.set('token', tok);
+    return u.pathname + u.search;
+  }}
+  if (hadInvalid) {{
+    try {{ sessionStorage.removeItem('kp_session_token'); sessionStorage.removeItem('kp_token_retry'); }} catch (_) {{}}
+  }} else {{
+    try {{
+      const saved = (sessionStorage.getItem('kp_session_token') || '').trim();
+      if (saved && sessionStorage.getItem('kp_token_retry') !== '1') {{
+        sessionStorage.setItem('kp_token_retry', '1');
+        window.location.replace(buildTargetUrl(saved));
+        return;
+      }}
+      sessionStorage.removeItem('kp_token_retry');
+    }} catch (_) {{}}
+  }}
+  const inp = document.getElementById('tokInput');
+  const visBtn = document.getElementById('toggleVis');
+  visBtn.addEventListener('click', () => {{
+    const isPw = inp.type === 'password';
+    inp.type = isPw ? 'text' : 'password';
+    visBtn.textContent = isPw ? 'Hide' : 'Show';
+    inp.focus();
+  }});
+  document.getElementById('tokForm').addEventListener('submit', (e) => {{
+    e.preventDefault();
+    const tok = (inp.value || '').trim();
+    if (!tok) {{ inp.focus(); return; }}
+    try {{ sessionStorage.setItem('kp_session_token', tok); sessionStorage.removeItem('kp_token_retry'); }} catch (_) {{}}
+    window.location.assign(buildTargetUrl(tok));
+  }});
+}})();
+</script>
+</body>
+</html>"""
+
+
 class LocalSecurityMiddleware(BaseHTTPMiddleware):
     """Defense-in-depth protection against localhost CSRF, DNS rebinding, and unauthorized callers.
 
@@ -224,8 +361,23 @@ class LocalSecurityMiddleware(BaseHTTPMiddleware):
             clen = int(request.headers.get("content-length") or "0") if (request.headers.get("content-length") or "").isdigit() else 0
             if (ctype and ctype != "application/json") or (clen > 0 and ctype != "application/json"):
                 return JSONResponse({"ok": False, "error": "Unsupported Media Type: expected application/json."}, status_code=415)
-        elif path in ("/ui", "/events") or path.startswith("/attachments/"):
+        elif path in ("/", "/ui", "/events", "/plan/preview") or path.startswith("/attachments/"):
             if not (_token_matches(hdr_tok) or _token_matches(query_tok)):
+                accept = (request.headers.get("accept") or "").lower()
+                wants_json = "application/json" in accept and "text/html" not in accept
+                if path in ("/", "/ui") and not wants_json:
+                    resp = HTMLResponse(
+                        _render_token_gate_html(
+                            theme=request.query_params.get("theme", "dark"),
+                            had_invalid_token=bool(query_tok or hdr_tok),
+                        ),
+                        status_code=401,
+                    )
+                    resp.headers["X-Content-Type-Options"] = "nosniff"
+                    resp.headers["X-Frame-Options"] = "DENY"
+                    resp.headers["Cache-Control"] = "no-store"
+                    resp.headers["Referrer-Policy"] = "no-referrer"
+                    return resp
                 return JSONResponse({"ok": False, "error": "Unauthorized: open AI Chat from KiCad or provide session token."}, status_code=401)
         else:
             if not _token_matches(hdr_tok):
@@ -432,6 +584,15 @@ def _tool_verb_label(fn: str, args: dict[str, Any]) -> str:
         "get_net_connections": f"Tracing net {args.get('net_query', '')}",
         "select_footprints": f"Highlighting {', '.join((args.get('references') or [])[:4])}",
         "select_tracks": f"Highlighting tracks {args.get('net_query', '') or args.get('layer', '')}".strip(),
+        "analyze_board_for_planning": "Analyzing board for floorplan",
+        "save_board_plan": "Saving board floorplan",
+        "get_board_plan": "Reading saved board plan",
+        "update_plan_phase": f"Updating phase {args.get('phase_id', '')} ({args.get('status', 'done')})".strip(),
+        "render_floorplan_plan": "Rendering 2D floorplan mockup",
+        "preview_floorplan_overlay": (
+            f"{'Clearing' if str(args.get('action', 'draw')).lower() == 'clear' else 'Projecting'} "
+            f"floorplan overlay on {args.get('layer', 'User.Drawings')}"
+        ),
         "move_footprints": "Moving footprints",
         "move_with_connected_tracks": f"Moving {args.get('reference', 'part')} with tracks",
         "place_near_pin": f"Placing {args.get('target_ref', '')} near {args.get('anchor_ref', '')}",
@@ -1324,6 +1485,12 @@ KICAD_SYSTEM_PREAMBLE = (
     "(9) HIGHLIGHTING: whenever you point the user at specific copper or parts (a narrow/problem track, a stub, a part to move), "
     "highlight it live in KiCad: `select_tracks` (`net_query` / `near_mm`+`radius_mm` / `box_mm` / `layer` / `max_width_mm` / `min_width_mm` / `include_vias`) "
     "for tracks/vias, `select_footprints` for parts — do not only describe coordinates. "
+    "(10) FULL-BOARD QUALITY & SIGN-OFF DISCIPLINE: Before routing a multi-zone board, ALWAYS configure consistent KiCad NetClasses first via `set_net_class` "
+    "(e.g. power rails 0.5-1.5 mm, diff pairs, signals 0.2 mm) so `autoroute_nets` and `route_segments_batch` inherit uniform widths automatically. "
+    "After placement and BEFORE routing, ALWAYS run `audit_placement` + `audit_decoupling` to catch tall-THT DFA gaps (< 1.5 mm), LDO/buck cap distance (> 6 mm), "
+    "buck switch-node loops, M3 screw-head conflicts, and swapped passive order! "
+    "After routing, run `simplify_traces` (collapses short-hop double-via doglegs), `audit_power_rails` (verifies consistent trace widths & deduplicated stitching vias), "
+    "`fix_gnd_islands_and_thermals`, `tidy_silkscreen`, and resolve ALL `starved_thermal` / `items_not_allowed` / `unrouted` errors before finishing. "
     "Be fast, concise, and execute directly."
 )
 
@@ -1430,6 +1597,7 @@ async def _stream_agy(
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=work_cwd,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         limit=SUBPROCESS_STREAM_LIMIT,
@@ -1438,11 +1606,39 @@ async def _stream_agy(
     streamed_any = False
     result_error = ""
     emitted_error = False
+    auth_required = False
+    stderr_lines: list[str] = []
     step_slots: dict[int, int] = {}
     before_snaps: dict[int, dict[str, Any] | None] = {}
     turn_start_ts = time.time()
     rolling_snap = await asyncio.to_thread(_capture_board_snapshot)
     assert proc.stdout is not None
+
+    async def _watch_agy_stderr() -> None:
+        nonlocal auth_required
+        if not proc.stderr:
+            return
+        try:
+            async for raw_err in proc.stderr:
+                s = raw_err.decode("utf-8", errors="replace").strip()
+                if not s:
+                    continue
+                stderr_lines.append(s)
+                low = s.lower()
+                if (
+                    "authentication required" in low
+                    or "please sign in" in low
+                    or "paste the authorization code" in low
+                ):
+                    auth_required = True
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    stderr_task = asyncio.create_task(_watch_agy_stderr())
 
     async for raw_line in proc.stdout:
         line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1539,10 +1735,17 @@ async def _stream_agy(
             yield f"data: {json.dumps({'type': 'error', 'text': err_msg})}\n\n"
 
     await proc.wait()
+    await stderr_task
     if _active_proc is proc:
         _active_proc = None
-    if (proc.returncode != 0 or result_error) and not _cancel_requested and not emitted_error:
-        err = (await proc.stderr.read()).decode("utf-8", errors="replace").strip() if proc.stderr else ""
+    if auth_required and not _cancel_requested and not emitted_error:
+        msg = (
+            "Antigravity CLI (`agy`) needs to sign in again (its OAuth session expired). "
+            "Open Terminal and run `agy login` once — or switch the model dropdown below to Claude / Codex — then resend."
+        )
+        yield f"data: {json.dumps({'type': 'error', 'text': msg})}\n\n"
+    elif (proc.returncode != 0 or result_error) and not _cancel_requested and not emitted_error:
+        err = "\n".join(stderr_lines).strip()
         yield f"data: {json.dumps({'type': 'error', 'text': result_error or err or f'agy exited ({proc.returncode})'})}\n\n"
 
 
@@ -1591,6 +1794,7 @@ async def _stream_claude(
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=work_cwd,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         limit=SUBPROCESS_STREAM_LIMIT,
@@ -1700,6 +1904,7 @@ async def _stream_codex(
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=work_cwd,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         limit=SUBPROCESS_STREAM_LIMIT,
@@ -1940,6 +2145,7 @@ async def chat(request: Request) -> StreamingResponse:
                 attachments.append({**a, "path": str(safe_p), "url": f"/attachments/{safe_p.name}"})
     editor = (body.get("editor") or "pcb").strip().lower()
     client_id = str(body.get("client_id") or "")
+    req_mode = str(body.get("mode") or "").strip().lower()
     profile_id = (body.get("agent") or body.get("model") or DEFAULT_PROFILE_ID).strip()
     if profile_id in ("fast", "smart", "deep"):
         profile_id = f"agy:{profile_id}"
@@ -1953,8 +2159,16 @@ async def chat(request: Request) -> StreamingResponse:
     async def event_stream() -> AsyncIterator[str]:
         async with _turn_lock:
             convo = _ensure_active_convo()
+            chat_mode = req_mode if req_mode in ("plan", "agent") else str(convo.get("mode") or "agent").strip().lower()
+            if chat_mode not in ("plan", "agent"):
+                chat_mode = "agent"
+            convo["mode"] = chat_mode
             if not convo.get("messages"):
                 convo["title"] = (message[:34] + "...") if len(message) > 34 else message
+            work_cwd_turn = await asyncio.to_thread(_resolve_workspace_cwd)
+            set_plan_mode_state(active=(chat_mode == "plan"), project_dir=work_cwd_turn)
+            plan_file_turn = Path(work_cwd_turn) / ".kicad-pilot" / "board_plan.json"
+            plan_mtime_before = plan_file_turn.stat().st_mtime if plan_file_turn.is_file() else 0.0
             user_msg = {
                 "role": "user",
                 "text": message,
@@ -1983,6 +2197,21 @@ async def chat(request: Request) -> StreamingResponse:
             )
 
             sel_lines = []
+            if chat_mode == "plan":
+                sel_lines.append(
+                    "[MODE: BOARD PLANNING MODE (READ-ONLY LOCK ACTIVE) — All mutating PCB/schematic tools are blocked. "
+                    "Do NOT attempt to move parts or route copper. Instead: "
+                    "(1) Call `analyze_board_for_planning()` first (and `get_component_datasheet` for key ICs/RF modules) to inspect outline, area density, functional blocks, repeated channels, edge-bound parts, and `zone_hazards`; "
+                    "(2) If ANY core constraints are unstated (stackup 2L vs 4L, board WxH if missing, assembly side, connector edges, NetClass widths), ASK the user 1 crisp round of questions and STOP YOUR TURN — do NOT call `save_board_plan` in the same turn before the user replies! "
+                    "(3) Once the user answers (or explicitly says 'draft it now'), call `save_board_plan(...)` (including `routing_rules` NetClasses) to persist `.kicad-pilot/board_plan.json` + feasibility checks and call `render_floorplan_plan()` to show a 2D visual floorplan mockup in chat (optionally `preview_floorplan_overlay(action='draw')` if the user wants live `User.Drawings` boxes in KiCad). "
+                    "Wait for the user's feedback or Execute approval before any board edits.]"
+                )
+            elif plan_file_turn.is_file():
+                sel_lines.append(
+                    "[MODE: AGENT / EXECUTE — A saved board plan exists at `.kicad-pilot/board_plan.json`. "
+                    "If executing planned phases, call `get_board_plan()`, respect each zone's `box_mm` using `place_offboard_parts(references=..., region_box_mm=...)` / `pack_cluster` / `replicate_channel`, "
+                    "and call `update_plan_phase(phase_id, 'done', summary)` as each phase finishes.]"
+                )
             if editor == "schematic":
                 sel_lines.append("[Active window: KiCad Schematic Editor (cross-linked with live PCB Editor)]")
             if selected_refs:
@@ -2104,6 +2333,14 @@ async def chat(request: Request) -> StreamingResponse:
                     pass
                 convo["updated_at"] = time.time()
                 _save_history()
+                try:
+                    if plan_file_turn.is_file():
+                        new_mtime = plan_file_turn.stat().st_mtime
+                        if new_mtime > plan_mtime_before:
+                            latest_plan = json.loads(plan_file_turn.read_text(encoding="utf-8"))
+                            yield _emit({"type": "plan_updated", "plan": latest_plan, "mode": chat_mode})
+                except Exception:
+                    pass
                 yield _emit({"type": "done", "local_id": convo["local_id"], "title": convo["title"]})
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -2303,6 +2540,87 @@ async def dock_bridge_sch_reload_status(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+def _read_active_board_plan_sync() -> dict[str, Any] | None:
+    """Load `<project>/.kicad-pilot/board_plan.json` for the active workspace if present."""
+    work_cwd = _resolve_workspace_cwd()
+    p = Path(work_cwd) / ".kicad-pilot" / "board_plan.json"
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+async def get_plan_endpoint(_request: Request) -> JSONResponse:
+    """Return active chat mode (`plan` | `agent`) and saved board floorplan JSON (if any)."""
+    convo = _ensure_active_convo()
+    plan = await asyncio.to_thread(_read_active_board_plan_sync)
+    st = get_plan_mode_state()
+    mode = str(convo.get("mode") or ("plan" if st.get("active") else "agent")).strip().lower()
+    if mode not in ("plan", "agent"):
+        mode = "agent"
+    ver = plan.get("version") if isinstance(plan, dict) else None
+    return JSONResponse(
+        {
+            "ok": True,
+            "mode": mode,
+            "plan": plan,
+            "preview_url": f"/plan/preview?v={ver}" if ver is not None else None,
+        }
+    )
+
+
+async def set_plan_mode_endpoint(request: Request) -> JSONResponse:
+    """Toggle between `plan` (hard read-only lock) and `agent` (full editing) modes and sync all docked panes."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    mode = str(body.get("mode") or "agent").strip().lower()
+    if mode not in ("plan", "agent"):
+        return JSONResponse({"ok": False, "error": "mode must be 'plan' or 'agent'."}, status_code=400)
+    client_id = str(body.get("client_id") or "")
+    convo = _ensure_active_convo()
+    convo["mode"] = mode
+    _save_history()
+    work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
+    set_plan_mode_state(active=(mode == "plan"), project_dir=work_cwd)
+    _broadcast_event({"type": "mode_changed", "mode": mode, "sender_id": client_id, "local_id": convo["local_id"]})
+    return JSONResponse({"ok": True, "mode": mode})
+
+
+async def plan_overlay_endpoint(request: Request) -> JSONResponse:
+    """1-click toggle to draw or clear non-copper floorplan zone boxes on KiCad's User.Drawings layer."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    action = str(body.get("action") or "draw").strip().lower()
+    layer = str(body.get("layer") or "User.Drawings").strip()
+    try:
+        raw = await asyncio.to_thread(preview_floorplan_overlay, action=action, layer=layer)
+        res = json.loads(raw)
+        ok = res.get("status") == "ok"
+        return JSONResponse({"ok": ok, **res}, status_code=200 if ok else 400)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def plan_preview_image_endpoint(_request: Request) -> Response:
+    """Render and serve the saved board floorplan as a crisp 2D PNG for the UI Plan Card."""
+    try:
+        items = await asyncio.to_thread(render_floorplan_plan, 1000)
+        meta = json.loads(items[0].text)
+        img_path = Path(str(meta.get("image_path") or ""))
+        if meta.get("status") != "ok" or not img_path.is_file():
+            return JSONResponse({"ok": False, "error": meta.get("error", "No plan preview available")}, status_code=404)
+        return FileResponse(str(img_path), media_type="image/png")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
 async def dock_bridge_reload_schematic(_request: Request) -> JSONResponse:
     global _dock_reload_sch_seq
     alive = (time.time() - _dock_bridge_last_seen) < 4.5 and _dock_bridge_has_schematic
@@ -2314,6 +2632,7 @@ async def dock_bridge_reload_schematic(_request: Request) -> JSONResponse:
 app = Starlette(
     middleware=[Middleware(LocalSecurityMiddleware)],
     routes=[
+        Route("/", serve_ui, methods=["GET"]),
         Route("/ui", serve_ui, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
         Route("/events", events_stream, methods=["GET"]),
@@ -2345,6 +2664,10 @@ app = Starlette(
         Route("/board/lifecycle", board_lifecycle, methods=["POST"]),
         Route("/highlight", highlight_on_pcb, methods=["POST"]),
         Route("/reset", new_conversation, methods=["POST"]),
+        Route("/plan", get_plan_endpoint, methods=["GET"]),
+        Route("/plan/mode", set_plan_mode_endpoint, methods=["POST"]),
+        Route("/plan/overlay", plan_overlay_endpoint, methods=["POST"]),
+        Route("/plan/preview", plan_preview_image_endpoint, methods=["GET"]),
         Route("/chat", chat, methods=["POST"]),
         Route("/chat/cancel", cancel_chat, methods=["POST"]),
     ],

@@ -325,6 +325,7 @@ def find_footprints(
     query: str = "",
     include_pads: bool = False,
     references: list[str] | None = None,
+    limit: int = 200,
 ) -> str:
     """Search footprints on the open KiCad board by reference prefix, value substring, or exact reference list.
 
@@ -332,6 +333,7 @@ def find_footprints(
         query: Case-insensitive match against reference (e.g. 'U3', 'C', 'R') or value (e.g. '100nF', 'ESP32').
         include_pads: If True, include pad numbers, nets, and coordinates.
         references: Optional explicit list of exact reference designators (e.g. ['J2', 'D4', 'R3']).
+        limit: Maximum number of matched footprints to return (default 200).
     """
     _, board = connect()
     q = query.strip().lower()
@@ -345,7 +347,8 @@ def find_footprints(
                 matches.append(fp_to_dict(fp, board, include_pads=include_pads))
         elif not q or q in ref or q in val:
             matches.append(fp_to_dict(fp, board, include_pads=include_pads))
-    return json.dumps({"query": query, "references": references, "count": len(matches), "matches": matches[:50]}, indent=2)
+    cap = max(1, int(limit))
+    return json.dumps({"query": query, "references": references, "count": len(matches), "truncated": len(matches) > cap, "matches": matches[:cap]}, indent=2)
 
 
 def get_net_connections(
@@ -2684,19 +2687,22 @@ def place_offboard_parts(
     clearance_mm: float = 1.2,
     route_after: bool = False,
     refill_zones: bool = True,
+    region_box_mm: list[float] | None = None,
 ) -> str:
     """Automatically place off-board / ratsnest footprints onto open board space inside Edge.Cuts using ratsnest gravity.
 
     Finds footprints currently sitting outside the Edge.Cuts board outline (or the requested `references`),
     computes each part's optimal ratsnest attraction centroid from already-placed connected pads, and places
-    each part into the nearest collision-free open slot inside the board outline (avoiding existing footprints
-    and keepout zones).
+    each part into the nearest collision-free open slot inside the board outline (or inside `region_box_mm`
+    when executing a floorplan zone), avoiding existing footprints and keepout zones.
 
     Args:
         references: Optional list of specific references to place. If omitted, automatically finds all off-board parts.
-        margin_mm: Minimum inset margin from Edge.Cuts outline (default 2.5 mm).
+        margin_mm: Minimum inset margin from Edge.Cuts outline (default 2.5 mm; automatically relaxed inside tight region_box_mm).
         clearance_mm: Minimum gap between placed footprints and existing on-board footprints (default 1.2 mm).
         route_after: If True, runs `autoroute_nets` on the newly placed parts' non-power signal nets after placing.
+        refill_zones: If True, refills copper zones after placing/routing (default True).
+        region_box_mm: Optional [x0, y0, x1, y1] mm zone box constraining placement to a planned floorplan region.
     """
     import math
     import re
@@ -2707,6 +2713,30 @@ def place_offboard_parts(
     if board_bbox is None:
         return json.dumps({"status": "error", "error": "Could not determine Edge.Cuts board outline."})
     bx0, by0, bx1, by1 = board_bbox
+    # When executing a floorplan zone, intersect region_box_mm with Edge.Cuts to keep placed parts inside the zone!
+    if region_box_mm is not None:
+        if len(region_box_mm) != 4:
+            return json.dumps({"status": "error", "error": "region_box_mm must be a 4-element [x0, y0, x1, y1] list."})
+        rx0 = min(float(region_box_mm[0]), float(region_box_mm[2]))
+        ry0 = min(float(region_box_mm[1]), float(region_box_mm[3]))
+        rx1 = max(float(region_box_mm[0]), float(region_box_mm[2]))
+        ry1 = max(float(region_box_mm[1]), float(region_box_mm[3]))
+        px0 = max(bx0 + min(margin_mm, 1.0), rx0)
+        py0 = max(by0 + min(margin_mm, 1.0), ry0)
+        px1 = min(bx1 - min(margin_mm, 1.0), rx1)
+        py1 = min(by1 - min(margin_mm, 1.0), ry1)
+        if px1 <= px0 + 1.0 or py1 <= py0 + 1.0:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "error": f"region_box_mm {region_box_mm} has no valid interior overlap with Edge.Cuts {[round(bx0,2), round(by0,2), round(bx1,2), round(by1,2)]}.",
+                }
+            )
+        place_x0, place_y0, place_x1, place_y1 = px0, py0, px1, py1
+        eff_margin_mm = 0.25
+    else:
+        place_x0, place_y0, place_x1, place_y1 = bx0, by0, bx1, by1
+        eff_margin_mm = float(margin_mm)
     by_ref = fp_by_ref(board)
 
     # Identify off-board targets (origin OR footprint body center outside Edge.Cuts)
@@ -2825,7 +2855,7 @@ def place_offboard_parts(
         return (1 if n_pads >= 3 else 0, n_pads, area)
 
     targets.sort(key=_place_priority, reverse=True)
-    board_cx, board_cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+    board_cx, board_cy = 0.5 * (place_x0 + place_x1), 0.5 * (place_y0 + place_y1)
     placed_recs: list[dict[str, Any]] = []
     placed_nets: set[str] = set()
     updated_fps: list[Any] = []
@@ -2929,9 +2959,9 @@ def place_offboard_parts(
             ]
             rot_variants.append(((deg_orig + rel_d) % 360.0, rbb, rpads))
 
-        # Clamp gravity seed inside Edge.Cuts
-        gx = max(bx0 + margin_mm - dx0, min(bx1 - margin_mm - dx1, gx))
-        gy = max(by0 + margin_mm - dy0, min(by1 - margin_mm - dy1, gy))
+        # Clamp gravity seed inside placement region (Edge.Cuts or planned zone box)
+        gx = max(place_x0 + eff_margin_mm - dx0, min(place_x1 - eff_margin_mm - dx1, gx))
+        gy = max(place_y0 + eff_margin_mm - dy0, min(place_y1 - eff_margin_mm - dy1, gy))
 
         # Layer-filtered footprint/keepout obstacles
         rel_obs = [ob for ob in obstacle_boxes if (ob[4] & t_sides)]
@@ -2975,7 +3005,7 @@ def place_offboard_parts(
         best_clean: tuple[float, float, float, float, tuple[float, float, float, float], list[tuple[float, float, float, str]]] | None = None
         best_fallback: tuple[float, float, float, float, tuple[float, float, float, float], list[tuple[float, float, float, str]]] | None = None
         first_clean_ring: int | None = None
-        max_r = max(bx1 - bx0, by1 - by0)
+        max_r = max(place_x1 - place_x0, place_y1 - place_y0)
         radii: list[float] = [0.0]
         r_cur = 1.0
         while r_cur <= max_r + 2.0:
@@ -2994,9 +3024,9 @@ def place_offboard_parts(
                 cx, cy = round(raw_cx, 2), round(raw_cy, 2)
                 for cand_deg, rbb, rpads in rot_variants:
                     rdx0, rdy0, rdx1, rdy1 = rbb
-                    if cx + rdx0 < bx0 + margin_mm or cx + rdx1 > bx1 - margin_mm:
+                    if cx + rdx0 < place_x0 + eff_margin_mm or cx + rdx1 > place_x1 - eff_margin_mm:
                         continue
-                    if cy + rdy0 < by0 + margin_mm or cy + rdy1 > by1 - margin_mm:
+                    if cy + rdy0 < place_y0 + eff_margin_mm or cy + rdy1 > place_y1 - eff_margin_mm:
                         continue
                     tx0, ty0 = cx + rdx0 - clearance_mm, cy + rdy0 - clearance_mm
                     tx1, ty1 = cx + rdx1 + clearance_mm, cy + rdy1 + clearance_mm

@@ -169,6 +169,40 @@ def pack_cluster(
                 if n and "gnd" not in n.lower():
                     anchor_pads_by_net.setdefault(n, []).append((to_mm(p.position.x), to_mm(p.position.y)))
 
+    # Detect tall THT anchors (connectors, inductors, electrolytics, DC-DC SIPs) to enforce DFA clearance >= 1.5 mm
+    def _is_tall_tht(fp_obj) -> bool:
+        if not fp_obj or not fp_obj.definition:
+            return False
+        ref_s = fp_obj.reference_field.text.value.strip() if fp_obj.reference_field and fp_obj.reference_field.text else ""
+        fp_n = str(fp_obj.definition.id.name).lower() if fp_obj.definition.id else ""
+        has_tht = any("TH" in str(getattr(p, "pad_type", "")).upper() and "NPTH" not in str(getattr(p, "pad_type", "")).upper() for p in fp_obj.definition.pads)
+        if has_tht and (ref_s[:1].upper() in ("J", "P", "L") or ref_s.upper().startswith("PS")):
+            return True
+        if any(k in fp_n for k in ("cp_elec", "radial", "barrel", "pj-", "srr1260", "terminalblock", "bnc")):
+            return True
+        return False
+
+    anchor_is_tall = _is_tall_tht(anchor_fp)
+    tall_boxes: list[tuple[float, float, float, float]] = []
+    for ref, fp in by_ref.items():
+        if ref not in target_set and fp.layer == anchor_layer and _is_tall_tht(fp):
+            w_t, h_t = _fp_dims_mm(fp)
+            cx_t, cy_t = to_mm(fp.position.x), to_mm(fp.position.y)
+            tall_boxes.append((cx_t - w_t / 2.0, cy_t - h_t / 2.0, cx_t + w_t / 2.0, cy_t + h_t / 2.0))
+
+    # Build board-wide net-anchor pad lookup so rotations align pads toward actual connected pads (not just anchor center!)
+    all_net_pads: dict[str, list[tuple[float, float]]] = {}
+    for ref, fp in by_ref.items():
+        if ref in target_set or not fp.definition:
+            continue
+        for p in fp.definition.pads:
+            n = p.net.name if p.net and p.net.name else ""
+            if n and "gnd" not in n.lower():
+                all_net_pads.setdefault(n, []).append((to_mm(p.position.x), to_mm(p.position.y)))
+
+    from tools.placement import _rotate_offset_kicad, _get_board_edge_bbox
+    edge_bb = _get_board_edge_bbox(board)
+
     ax, ay = to_mm(anchor_fp.position.x), to_mm(anchor_fp.position.y)
     aw, ah = _fp_dims_mm(anchor_fp)
     packed_boxes: list[tuple[float, float, float, float]] = [(ax - aw / 2.0, ay - ah / 2.0, ax + aw / 2.0, ay + ah / 2.0)]
@@ -180,13 +214,32 @@ def pack_cluster(
         reverse=True,
     )
 
-    def _free(box: tuple[float, float, float, float]) -> bool:
+    def _free(box: tuple[float, float, float, float], is_part_tall: bool = False) -> bool:
         x0, y0, x1, y1 = box
+        if edge_bb is not None:
+            if x0 < edge_bb[0] + 0.5 or x1 > edge_bb[2] - 0.5 or y0 < edge_bb[1] + 0.5 or y1 > edge_bb[3] - 0.5:
+                return False
         for ox0, oy0, ox1, oy1 in occupied:
             if (x0 - gap_mm) < ox1 and (x1 + gap_mm) > ox0 and (y0 - gap_mm) < oy1 and (y1 + gap_mm) > oy0:
                 return False
+        # Enforce DFA rework/soldering gap >= 1.5mm next to tall THT connectors/electrolytics/inductors
+        tht_gap = max(gap_mm, 1.5)
+        if not is_part_tall:
+            for tx0, ty0, tx1, ty1 in tall_boxes:
+                if (x0 - tht_gap) < tx1 and (x1 + tht_gap) > tx0 and (y0 - tht_gap) < ty1 and (y1 + tht_gap) > ty0:
+                    return False
         return True
 
+    def _airwires_cross(p1, p2, q1, q2) -> bool:
+        def _ccw(a, b, c):
+            return (c[1] - a[1]) * (b[0] - a[0]) - (b[1] - a[1]) * (c[0] - a[0])
+        d1, d2 = _ccw(p1, p2, q1), _ccw(p1, p2, q2)
+        d3, d4 = _ccw(q1, q2, p1), _ccw(q1, q2, p2)
+        return ((d1 > 1e-4 and d2 < -1e-4) or (d1 < -1e-4 and d2 > 1e-4)) and (
+            (d3 > 1e-4 and d4 < -1e-4) or (d3 < -1e-4 and d4 > 1e-4)
+        )
+
+    committed_airwires: list[tuple[tuple[float, float], tuple[float, float]]] = []
     to_update = []
     placed_summary = []
 
@@ -194,47 +247,90 @@ def pack_cluster(
         fp = by_ref[ref]
         w0, h0 = _fp_dims_mm(fp)
         orig_rot = float(fp.orientation.degrees) % 360.0
-        # Compute desired target point from shared non-GND nets with anchor
-        goals = []
+        orig_x, orig_y = to_mm(fp.position.x), to_mm(fp.position.y)
+        part_is_tall = _is_tall_tht(fp)
+        # Capture exact local pad offsets at current orientation for true polarity-aware scoring
+        local_pads: list[tuple[float, float, str]] = []
         if fp.definition:
             for p in fp.definition.pads:
-                n = p.net.name if p.net and p.net.name else ""
-                if n in anchor_pads_by_net:
-                    goals.extend(anchor_pads_by_net[n])
+                pn = p.net.name if p.net and p.net.name else ""
+                local_pads.append((to_mm(p.position.x) - orig_x, to_mm(p.position.y) - orig_y, pn))
+
+        # Compute desired target point from shared non-GND nets with anchor
+        goals = []
+        for _, _, pn in local_pads:
+            if pn in anchor_pads_by_net:
+                goals.extend(anchor_pads_by_net[pn])
         gx = sum(pt[0] for pt in goals) / len(goals) if goals else ax
         gy = sum(pt[1] for pt in goals) / len(goals) if goals else ay
 
         rots = [0.0, 90.0, 180.0, 270.0] if try_rotations else [orig_rot]
-        best_cand = None  # (score, cx, cy, rot, box)
+        best_cand = None  # (score, cx, cy, rot, box, new_wires)
 
         for rot in rots:
+            rel_deg = (rot - orig_rot) % 360.0
             rotated = abs(((rot - orig_rot) % 180.0) - 90.0) < 45.0
             w, h = (h0, w0) if rotated else (w0, h0)
-            # Probe perimeter around every already-packed box
-            for bx0, by0, bx1, by1 in packed_boxes:
+            rot_pads = [
+                (_rotate_offset_kicad(dx, dy, rel_deg)[0], _rotate_offset_kicad(dx, dy, rel_deg)[1], pn)
+                for dx, dy, pn in local_pads
+            ]
+            # Probe perimeter around every already-packed box (respecting tall-THT gap when probing around anchor)
+            for b_idx, (bx0, by0, bx1, by1) in enumerate(packed_boxes):
+                eff_g = max(gap_mm, 1.5) if (b_idx == 0 and anchor_is_tall and not part_is_tall) else gap_mm
                 xs = [bx0 + (bx1 - bx0) * t for t in (0.0, 0.25, 0.5, 0.75, 1.0)]
                 ys = [by0 + (by1 - by0) * t for t in (0.0, 0.25, 0.5, 0.75, 1.0)]
                 probes = (
-                    [(px, by0 - gap_mm - h / 2.0) for px in xs]
-                    + [(px, by1 + gap_mm + h / 2.0) for px in xs]
-                    + [(bx0 - gap_mm - w / 2.0, py) for py in ys]
-                    + [(bx1 + gap_mm + w / 2.0, py) for py in ys]
+                    [(px, by0 - eff_g - h / 2.0) for px in xs]
+                    + [(px, by1 + eff_g + h / 2.0) for px in xs]
+                    + [(bx0 - eff_g - w / 2.0, py) for py in ys]
+                    + [(bx1 + eff_g + w / 2.0, py) for py in ys]
                 )
                 for cx, cy in probes:
                     box = (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
-                    if not _free(box):
+                    if not _free(box, part_is_tall):
                         continue
-                    dist = math.hypot(cx - gx, cy - gy) + 0.15 * math.hypot(cx - ax, cy - ay)
-                    if best_cand is None or dist < best_cand[0]:
-                        best_cand = (dist, cx, cy, rot, box)
+                    # True pad-to-pad HPWL + ratsnest crossing penalty (fixes backwards F1/C2 & swapped R20/R21, R17/R19!)
+                    pad_hpwl = 0.0
+                    cand_wires: list[tuple[tuple[float, float], tuple[float, float]]] = []
+                    for pdx, pdy, pn in rot_pads:
+                        if not pn or "gnd" in pn.lower():
+                            continue
+                        px, py = cx + pdx, cy + pdy
+                        ancs = anchor_pads_by_net.get(pn) or all_net_pads.get(pn)
+                        if ancs:
+                            best_anc = min(ancs, key=lambda pt: math.hypot(px - pt[0], py - pt[1]))
+                            d = math.hypot(px - best_anc[0], py - best_anc[1])
+                            pad_hpwl += d * (1.4 if pn in anchor_pads_by_net else 0.4)
+                            if pn in anchor_pads_by_net:
+                                cand_wires.append(((px, py), best_anc))
+                    crossings = 0
+                    for w1 in cand_wires:
+                        for w2 in committed_airwires:
+                            if _airwires_cross(w1[0], w1[1], w2[0], w2[1]):
+                                crossings += 1
+                    score = (
+                        (pad_hpwl if cand_wires or pad_hpwl > 0 else math.hypot(cx - gx, cy - gy))
+                        + 6.0 * crossings
+                        + 0.12 * math.hypot(cx - ax, cy - ay)
+                    )
+                    if best_cand is None or score < best_cand[0]:
+                        best_cand = (score, cx, cy, rot, box, cand_wires)
 
         if best_cand is not None:
-            _, cx, cy, rot, box = best_cand
+            _, cx, cy, rot, box, cand_wires = best_cand
+            rel_deg = (rot - orig_rot) % 360.0
             fp.position = Vector2.from_xy_mm(round(cx, 3), round(cy, 3))
             fp.orientation = Angle.from_degrees(rot)
             to_update.append(fp)
             occupied.append(box)
             packed_boxes.append(box)
+            committed_airwires.extend(cand_wires)
+            # Update all_net_pads with newly placed part's pads so subsequent parts chain cleanly!
+            for dx, dy, pn in local_pads:
+                if pn and "gnd" not in pn.lower():
+                    rdx, rdy = _rotate_offset_kicad(dx, dy, rel_deg)
+                    all_net_pads.setdefault(pn, []).append((cx + rdx, cy + rdy))
             placed_summary.append({"ref": ref, "x_mm": round(cx, 3), "y_mm": round(cy, 3), "rot_deg": rot})
 
     if to_update:
@@ -257,11 +353,15 @@ def pack_cluster(
 def simplify_traces(
     net_names: list[str] | None = None,
     min_jog_mm: float = 0.12,
+    collapse_short_vias: bool = True,
+    max_via_hop_mm: float = 3.5,
 ) -> str:
-    """Post-route trace simplification solver (TSCircuit AutoroutingPipelineSolver11_Simplification pattern).
+    """Post-route trace simplification solver (TSCircuit AutoroutingPipelineSolver11_Simplification + via collapse).
 
-    Merges back-to-back collinear track segments on the same net/layer/width into single clean segments
-    and collapses tiny zero-length / sub-`min_jog_mm` staircase slivers without altering electrical connectivity!
+    1. Merges back-to-back collinear track segments on the same net/layer/width into single clean segments.
+    2. Collapses tiny zero-length / sub-`min_jog_mm` staircase slivers.
+    3. When `collapse_short_vias=True`, detects unnecessary short-hop 2-via layer doglegs (< `max_via_hop_mm`)
+       and replaces them with a single clean same-layer segment whenever collision-free!
     """
     _, board = connect()
     filter_set = {n.lower() for n in (net_names or [])}
@@ -380,11 +480,157 @@ def simplify_traces(
             if to_create:
                 board.create_items(to_create)
 
+    # Pass 2: Collapse unnecessary short-hop 2-via layer jumps (< max_via_hop_mm) on non-GND nets when planar path is clear
+    vias_collapsed = 0
+    if collapse_short_vias and max_via_hop_mm > 0.2:
+        from tools.autoroute import _pt_seg_dist, _seg_seg_clearance_ok
+        from tools.design_rules import load_project_rules_dict
+        from tools.ipc_client import normalize_net_name
+
+        proj_clr = max(float(load_project_rules_dict(board).get("rules", {}).get("min_clearance_mm", 0.2)), 0.18) + 0.02
+        live_tracks = [tr for tr in board.get_tracks() if isinstance(tr, Track)]
+        live_vias = list(board.get_vias())
+
+        # Index foreign tracks, pads, and vias by layer
+        tracks_by_layer: dict[int, list[tuple[str, float, float, float, float, float]]] = {}
+        for tr in live_tracks:
+            tn = normalize_net_name(tr.net.name) if tr.net and tr.net.name else ""
+            tracks_by_layer.setdefault(int(tr.layer), []).append(
+                (tn, to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y), to_mm(tr.width) * 0.5)
+            )
+        pads_obs: list[tuple[str, float, float, float, set[int]]] = []
+        for fp in board.get_footprints():
+            if not fp.definition:
+                continue
+            for p in fp.definition.pads:
+                pn = normalize_net_name(p.net.name) if p.net and p.net.name else ""
+                px, py = to_mm(p.position.x), to_mm(p.position.y)
+                pr = 0.5
+                try:
+                    if hasattr(p, "size") and p.size:
+                        pr = max(to_mm(p.size.x), to_mm(p.size.y)) * 0.5
+                except Exception:
+                    pass
+                is_tht = "TH" in str(getattr(p, "pad_type", "")).upper()
+                plyrs = set(tracks_by_layer.keys()) if is_tht else {int(fp.layer)}
+                pads_obs.append((pn, px, py, pr, plyrs))
+
+        def _planar_clear(net_k: str, lyr_id: int, ax: float, ay: float, bx: float, by: float, hw: float, skip_vias: set[str]) -> bool:
+            for tn, sx, sy, ex, ey, ohw in tracks_by_layer.get(lyr_id, ()):
+                if tn == net_k:
+                    continue
+                if not _seg_seg_clearance_ok((ax, ay), (bx, by), (sx, sy), (ex, ey), hw + ohw + proj_clr):
+                    return False
+            for pn, px, py, pr, plyrs in pads_obs:
+                if pn == net_k or (lyr_id not in plyrs):
+                    continue
+                if _pt_seg_dist(px, py, ax, ay, bx, by) < hw + pr + proj_clr:
+                    return False
+            for vv in live_vias:
+                if vv.id.value in skip_vias:
+                    continue
+                vn = normalize_net_name(vv.net.name) if vv.net and vv.net.name else ""
+                if vn == net_k:
+                    continue
+                vr = (to_mm(vv.diameter) if hasattr(vv, "diameter") and vv.diameter else 0.6) * 0.5
+                if _pt_seg_dist(to_mm(vv.position.x), to_mm(vv.position.y), ax, ay, bx, by) < hw + vr + proj_clr:
+                    return False
+            return True
+
+        # Group non-GND vias and tracks by net
+        vias_by_net: dict[str, list[Any]] = {}
+        for vv in live_vias:
+            nn = vv.net.name if vv.net and vv.net.name else ""
+            if not nn or "gnd" in nn.lower():
+                continue
+            if filter_set and nn.lower() not in filter_set:
+                continue
+            vias_by_net.setdefault(nn, []).append(vv)
+
+        rm_items: list[Any] = []
+        add_items: list[Any] = []
+        used_via_ids: set[str] = set()
+        used_trk_ids: set[str] = set()
+
+        for nn, nvias in vias_by_net.items():
+            if len(nvias) < 2:
+                continue
+            nk = normalize_net_name(nn)
+            ntrks = [tr for tr in live_tracks if tr.net and tr.net.name == nn]
+            for i, v1 in enumerate(nvias):
+                if v1.id.value in used_via_ids:
+                    continue
+                v1x, v1y = to_mm(v1.position.x), to_mm(v1.position.y)
+                for v2 in nvias[i + 1:]:
+                    if v2.id.value in used_via_ids:
+                        continue
+                    v2x, v2y = to_mm(v2.position.x), to_mm(v2.position.y)
+                    if math.hypot(v2x - v1x, v2y - v1y) > max_via_hop_mm:
+                        continue
+                    # Find a single direct bridge segment connecting v1 <-> v2 on layer L_hop
+                    bridge = None
+                    for tr in ntrks:
+                        if tr.id.value in used_trk_ids:
+                            continue
+                        sx, sy, ex, ey = to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y)
+                        d_a = math.hypot(sx - v1x, sy - v1y) + math.hypot(ex - v2x, ey - v2y)
+                        d_b = math.hypot(sx - v2x, sy - v2y) + math.hypot(ex - v1x, ey - v1y)
+                        if min(d_a, d_b) < 0.12:
+                            bridge = tr
+                            break
+                    if bridge is None:
+                        continue
+                    hop_lyr = int(bridge.layer)
+                    # Find what other single layer connects to BOTH v1 and v2 (and verify neither via has other tracks on hop_lyr)
+                    v1_other_lyrs, v2_other_lyrs = set(), set()
+                    v1_hop_deg = v2_hop_deg = 0
+                    for tr in ntrks:
+                        if tr.id.value == bridge.id.value:
+                            continue
+                        sx, sy, ex, ey = to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y)
+                        at_v1 = min(math.hypot(sx - v1x, sy - v1y), math.hypot(ex - v1x, ey - v1y)) < 0.08
+                        at_v2 = min(math.hypot(sx - v2x, sy - v2y), math.hypot(ex - v2x, ey - v2y)) < 0.08
+                        if at_v1:
+                            if int(tr.layer) == hop_lyr:
+                                v1_hop_deg += 1
+                            else:
+                                v1_other_lyrs.add(int(tr.layer))
+                        if at_v2:
+                            if int(tr.layer) == hop_lyr:
+                                v2_hop_deg += 1
+                            else:
+                                v2_other_lyrs.add(int(tr.layer))
+                    common_main = v1_other_lyrs & v2_other_lyrs
+                    if v1_hop_deg > 0 or v2_hop_deg > 0 or len(common_main) != 1:
+                        continue
+                    main_lyr = next(iter(common_main))
+                    w_mm = to_mm(bridge.width)
+                    if _planar_clear(nk, main_lyr, v1x, v1y, v2x, v2y, w_mm * 0.5, {v1.id.value, v2.id.value}):
+                        nt = Track()
+                        nt.net = bridge.net
+                        nt.layer = main_lyr
+                        nt.width = bridge.width
+                        nt.start = Vector2.from_xy_mm(v1x, v1y)
+                        nt.end = Vector2.from_xy_mm(v2x, v2y)
+                        add_items.append(nt)
+                        rm_items.extend([bridge, v1, v2])
+                        used_via_ids.update({v1.id.value, v2.id.value})
+                        used_trk_ids.add(bridge.id.value)
+                        tracks_by_layer.setdefault(main_lyr, []).append((nk, v1x, v1y, v2x, v2y, w_mm * 0.5))
+                        vias_collapsed += 2
+                        break
+
+        if rm_items and add_items:
+            with live_commit(board, f"KiCad Pilot: collapse {vias_collapsed} short-hop vias"):
+                board.remove_items(rm_items)
+                board.create_items(add_items)
+
     return json.dumps(
         {
             "status": "ok",
             "collinear_merges": merged_count,
             "slivers_removed": zero_removed,
+            "short_hop_vias_collapsed": vias_collapsed,
             "segments_removed": len(to_remove),
             "segments_created": len(to_create),
             "net_reduction": len(to_remove) - len(to_create),

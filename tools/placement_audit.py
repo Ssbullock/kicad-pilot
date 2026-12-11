@@ -287,16 +287,101 @@ def audit_placement(
                     }
                 )
 
+    # 4) Tall-THT DFA clearance check (< 1.2 mm courtyard gap between SMT and tall THT connectors/inductors/electrolytics)
+    tall_tht_dfa_warnings: list[dict[str, Any]] = []
+    tall_refs: set[str] = set()
+    for ref, fp in by_ref.items():
+        if not fp.definition:
+            continue
+        fp_n = str(fp.definition.id.name).lower() if fp.definition.id else ""
+        has_tht = any("TH" in str(getattr(p, "pad_type", "")).upper() and "NPTH" not in str(getattr(p, "pad_type", "")).upper() for p in fp.definition.pads)
+        if (has_tht and (ref[:1].upper() in ("J", "P", "L") or ref.upper().startswith("PS"))) or any(
+            k in fp_n for k in ("cp_elec", "radial", "barrel", "pj-", "srr1260", "terminalblock", "bnc")
+        ):
+            tall_refs.add(ref)
+    for tref in sorted(tall_refs):
+        tb = bboxes[tref]
+        for oref in refs_list:
+            if oref == tref or oref in tall_refs or re.match(r"^(H|MH|FID|LOGO)", oref, re.IGNORECASE):
+                continue
+            if sides[oref] != sides[tref]:
+                continue
+            ob = bboxes[oref]
+            dx = max(0.0, max(tb[0] - ob[2], ob[0] - tb[2]))
+            dy = max(0.0, max(tb[1] - ob[3], ob[1] - tb[3]))
+            gap = round(math.hypot(dx, dy), 2)
+            if gap < 1.0:
+                tall_tht_dfa_warnings.append(
+                    {
+                        "smt_ref": oref,
+                        "tall_tht_ref": tref,
+                        "gap_mm": gap,
+                        "issue": f"{oref} is only {gap} mm from tall THT part {tref} (recommend >= 1.5 mm for DFA/rework)",
+                    }
+                )
+
+    # 5) Mounting-hole M3 screw-head clearance check (keep test points & SMT >= 3.2 mm from H*/MH* center)
+    screw_head_warnings: list[dict[str, Any]] = []
+    mh_pts = [
+        (ref, to_mm(by_ref[ref].position.x), to_mm(by_ref[ref].position.y))
+        for ref in refs_list
+        if re.match(r"^(H|MH)\d+$", ref, re.IGNORECASE)
+    ]
+    for href, hx, hy in mh_pts:
+        for oref in refs_list:
+            if oref == href or re.match(r"^(H|MH|FID|LOGO)", oref, re.IGNORECASE):
+                continue
+            ob = bboxes[oref]
+            dx = max(ob[0] - hx, 0.0, hx - ob[2])
+            dy = max(ob[1] - hy, 0.0, hy - ob[3])
+            d = round(math.hypot(dx, dy), 2)
+            if d < 3.2:
+                screw_head_warnings.append(
+                    {
+                        "ref": oref,
+                        "hole": href,
+                        "distance_mm": d,
+                        "issue": f"{oref} is {d} mm from {href} center (< 3.2 mm M3 screw-head keepout)",
+                    }
+                )
+
+    # 6) Buck / Switching-node compactness check (U* + L* + D* sharing a non-GND switching net)
+    switch_node_warnings: list[dict[str, Any]] = []
+    for net, plist in pads_by_net.items():
+        nl = net.lower()
+        if any(k in nl for k in ("gnd", "vcc", "vdd", "+3", "+5", "+12", "+24", "unconnected")):
+            continue
+        urefs = {r for r, _, _ in plist if re.match(r"^(U|IC|VR)\d+", r, re.IGNORECASE)}
+        lrefs = {r for r, _, _ in plist if re.match(r"^L\d+", r, re.IGNORECASE)}
+        drefs = {r for r, _, _ in plist if re.match(r"^D\d+", r, re.IGNORECASE)}
+        if urefs and lrefs and drefs:
+            xs = [x for _, x, _ in plist]
+            ys = [y for _, _, y in plist]
+            span = round(math.hypot(max(xs) - min(xs), max(ys) - min(ys)), 2)
+            if span > 14.0:
+                switch_node_warnings.append(
+                    {
+                        "net": net,
+                        "parts": sorted(urefs | lrefs | drefs),
+                        "span_mm": span,
+                        "issue": f"Switching node {net} spans {span} mm (> 14 mm — tighten U/L/D loop for EMI & efficiency)",
+                    }
+                )
+
     fails = sum(1 for c in crystal_findings if c["verdict"] == "FAIL") + sum(
         1 for e in edge_issues if e["margin_mm"] < 0
     )
-    verdict = "FAIL" if fails > 0 else ("UNDECIDED" if overlap_candidates else "PASS")
+    has_warns = bool(overlap_candidates or tall_tht_dfa_warnings or screw_head_warnings or switch_node_warnings)
+    verdict = "FAIL" if fails > 0 else ("UNDECIDED" if has_warns else "PASS")
     return json.dumps(
         {
             "verdict": verdict,
             "crystal_checks": crystal_findings,
             "edge_margin_issues": edge_issues[:20],
             "overlap_candidates": overlap_candidates[:20],
+            "tall_tht_dfa_warnings": tall_tht_dfa_warnings[:15],
+            "screw_head_warnings": screw_head_warnings[:15],
+            "switch_node_warnings": switch_node_warnings[:10],
         },
         indent=2,
     )

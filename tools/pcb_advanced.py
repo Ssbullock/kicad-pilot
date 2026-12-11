@@ -244,23 +244,60 @@ def tidy_silkscreen(
     _, board = connect()
     fps = board.get_footprints()
     ref_set = set(references) if references else None
+    from tools.placement import _get_board_edge_bbox
 
-    # Gather all pads & vias as silkscreen keep-off obstacles
-    obstacles: list[tuple[float, float]] = []
+    edge_bb = _get_board_edge_bbox(board)
+
+    # Gather all pads & vias with radii as silkscreen keep-off obstacles
+    obstacles: list[tuple[float, float, float]] = []
     for fp in fps:
         if fp.definition:
             for p in fp.definition.pads:
-                obstacles.append((to_mm(p.position.x), to_mm(p.position.y)))
+                pr = 0.45
+                try:
+                    if hasattr(p, "size") and p.size:
+                        pr = max(to_mm(p.size.x), to_mm(p.size.y)) * 0.5
+                except Exception:
+                    pass
+                obstacles.append((to_mm(p.position.x), to_mm(p.position.y), pr))
     for v in board.get_vias():
-        obstacles.append((to_mm(v.position.x), to_mm(v.position.y)))
+        vr = (to_mm(v.diameter) if hasattr(v, "diameter") and v.diameter else 0.6) * 0.5
+        obstacles.append((to_mm(v.position.x), to_mm(v.position.y), vr))
+
+    # Gather keepout zone bboxes so labels don't overlap RF keepouts / isolation borders
+    keepout_boxes: list[tuple[float, float, float, float]] = []
+    for z in board.get_zones():
+        if getattr(z, "is_rule_area", False) or (z.net is None):
+            try:
+                zbb = board.get_item_bounding_box(z)
+                if zbb:
+                    zx0, zy0 = to_mm(zbb.pos.x), to_mm(zbb.pos.y)
+                    keepout_boxes.append((zx0, zy0, zx0 + to_mm(zbb.size.x), zy0 + to_mm(zbb.size.y)))
+            except Exception:
+                pass
+
+    def _box_overlaps(a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float = 0.0) -> bool:
+        return (a[0] - pad) < b[2] and (a[2] + pad) > b[0] and (a[1] - pad) < b[3] and (a[3] + pad) > b[1]
+
+    def _box_pt_dist(box: tuple[float, float, float, float], ox: float, oy: float) -> float:
+        dx = max(box[0] - ox, 0.0, ox - box[2])
+        dy = max(box[1] - oy, 0.0, oy - box[3])
+        return math.hypot(dx, dy)
 
     sz = from_mm(float(font_size_mm))
     sw = from_mm(float(stroke_width_mm))
     updated = []
     repositioned = 0
     values_hidden = 0
+    placed_label_boxes: list[tuple[float, float, float, float]] = []
 
-    for fp in fps:
+    # Sort deterministically by position so neighboring labels resolve cleanly without collisions
+    sorted_fps = sorted(
+        fps,
+        key=lambda f: (round(to_mm(f.position.y), 1), round(to_mm(f.position.x), 1), f.reference_field.text.value if f.reference_field else ""),
+    )
+
+    for fp in sorted_fps:
         ref = fp.reference_field.text.value if fp.reference_field else ""
         if not ref or (ref_set is not None and ref not in ref_set):
             continue
@@ -268,36 +305,69 @@ def tidy_silkscreen(
         if rf is None:
             continue
 
-        # Normalize font size, stroke, and readable angle (0° or 90°)
+        # Normalize font size and stroke width
         rf.text.attributes.size = Vector2.from_xy(sz, sz)
         rf.text.attributes.stroke_width = sw
-        cur_ang = _read_text_angle_deg(rf.text.attributes) % 180.0
-        _write_text_angle_deg(rf.text.attributes, 90.0 if 45.0 <= cur_ang <= 135.0 else 0.0)
 
-        # Pick best N/S/W/E candidate just outside the footprint bbox clear of pads/vias
         bb = board.get_item_bounding_box(fp)
         fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
         hw = (to_mm(bb.size.x) / 2.0) if bb else 1.2
         hh = (to_mm(bb.size.y) / 2.0) if bb else 0.8
-        margin = font_size_mm * 0.75 + 0.35
+        txt_w = max(len(ref) * font_size_mm * 0.78, font_size_mm)
+        txt_h = font_size_mm * 1.18
 
-        candidates = [
-            (fx, fy - hh - margin),  # North (preferred)
-            (fx, fy + hh + margin),  # South
-            (fx - hw - margin, fy),  # West
-            (fx + hw + margin, fy),  # East
-        ]
-        best_pt = candidates[0]
-        best_score = -1.0
-        for cx, cy in candidates:
-            min_d = min((math.hypot(cx - ox, cy - oy) for ox, oy in obstacles), default=10.0)
-            if min_d > best_score:
-                best_score = min_d
-                best_pt = (cx, cy)
-            if min_d >= clearance_mm + 0.5:
+        # Probe N/S/W/E at both 0° and 90° and 2 margin rings so adjacent tight parts (R20/R21, C9/R1) never stack!
+        candidates: list[tuple[float, float, float, int]] = []
+        for ring_i, extra in enumerate((0.0, 0.9)):
+            m_y = txt_h * 0.5 + 0.35 + extra
+            m_x = txt_w * 0.5 + 0.35 + extra
+            m_y90 = txt_w * 0.5 + 0.35 + extra
+            m_x90 = txt_h * 0.5 + 0.35 + extra
+            candidates.extend([
+                (fx, fy - hh - m_y, 0.0, ring_i),       # North horizontal
+                (fx, fy + hh + m_y, 0.0, ring_i),       # South horizontal
+                (fx - hw - m_x, fy, 0.0, ring_i),       # West horizontal
+                (fx + hw + m_x, fy, 0.0, ring_i),       # East horizontal
+                (fx - hw - m_x90, fy, 90.0, ring_i),    # West vertical
+                (fx + hw + m_x90, fy, 90.0, ring_i),    # East vertical
+                (fx, fy - hh - m_y90, 90.0, ring_i),    # North vertical
+                (fx, fy + hh + m_y90, 90.0, ring_i),    # South vertical
+            ])
+
+        best_choice = (fx, fy - hh - txt_h * 0.5 - 0.35, 0.0, (fx - txt_w * 0.5, fy - hh - txt_h - 0.35, fx + txt_w * 0.5, fy - hh - 0.35))
+        best_score = -1e9
+        for cx, cy, ang, ring_i in candidates:
+            bw_t = txt_h if ang == 90.0 else txt_w
+            bh_t = txt_w if ang == 90.0 else txt_h
+            lbox = (cx - bw_t * 0.5, cy - bh_t * 0.5, cx + bw_t * 0.5, cy + bh_t * 0.5)
+
+            lbl_hits = sum(1 for pb in placed_label_boxes if _box_overlaps(lbox, pb, pad=0.18))
+            ko_hits = sum(1 for kb in keepout_boxes if _box_overlaps(lbox, kb, pad=0.1))
+            out_of_board = 0
+            if edge_bb is not None:
+                if lbox[0] < edge_bb[0] + 0.25 or lbox[2] > edge_bb[2] - 0.25 or lbox[1] < edge_bb[1] + 0.25 or lbox[3] > edge_bb[3] - 0.25:
+                    out_of_board = 1
+            min_pad_d = min((_box_pt_dist(lbox, ox, oy) - orad for ox, oy, orad in obstacles), default=5.0)
+            pad_pen = 0.0 if min_pad_d >= clearance_mm * 0.5 else (clearance_mm * 0.5 - min_pad_d) * 25.0
+            score = (
+                -100.0 * lbl_hits
+                - 40.0 * out_of_board
+                - 18.0 * ko_hits
+                - pad_pen
+                - 1.8 * ring_i
+                - (0.4 if ang == 90.0 else 0.0)
+                + min(min_pad_d, 2.0)
+            )
+            if score > best_score:
+                best_score = score
+                best_choice = (cx, cy, ang, lbox)
+            if lbl_hits == 0 and ko_hits == 0 and out_of_board == 0 and min_pad_d >= clearance_mm * 0.5 and ring_i == 0:
                 break
 
-        rf.text.position = Vector2.from_xy_mm(*best_pt)
+        best_x, best_y, best_ang, best_box = best_choice
+        _write_text_angle_deg(rf.text.attributes, best_ang)
+        rf.text.position = Vector2.from_xy_mm(round(best_x, 3), round(best_y, 3))
+        placed_label_boxes.append(best_box)
         repositioned += 1
 
         if hide_values and fp.value_field and fp.value_field.visible:

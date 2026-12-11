@@ -1010,6 +1010,173 @@
     transition: border-color 0.15s ease;
   }
   .composer:focus-within { border-color: var(--accent); }
+  .composer.plan-mode {
+    border-color: rgba(245, 158, 11, 0.72);
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.22);
+  }
+  .composer-left {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .mode-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.14s ease;
+    flex-shrink: 0;
+  }
+  .mode-toggle:hover { background: var(--surface-hover); color: var(--text); }
+  .mode-toggle.plan-active {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.55);
+    color: #fbbf24;
+  }
+  body.light .mode-toggle.plan-active {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(217, 119, 6, 0.45);
+    color: #b45309;
+  }
+  .mode-toggle .mode-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .mode-toggle.plan-active .mode-dot { background: #f59e0b; }
+
+  .plan-card {
+    display: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    margin-bottom: 6px;
+    overflow: hidden;
+    font-size: 11.5px;
+  }
+  .plan-card.visible { display: block; }
+  .plan-card-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 7px 10px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .plan-card-hdr:hover { background: var(--surface-hover); }
+  .plan-card-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    color: var(--text);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .plan-pill {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    flex-shrink: 0;
+  }
+  .plan-pill.ok { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+  .plan-pill.warnings { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+  .plan-pill.errors { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+  body.light .plan-pill.ok { color: #047857; }
+  body.light .plan-pill.warnings { color: #b45309; }
+  body.light .plan-pill.errors { color: #b91c1c; }
+  .plan-card-body {
+    display: none;
+    border-top: 1px solid var(--border);
+    padding: 8px 10px;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .plan-card.expanded .plan-card-body { display: flex; }
+  .plan-preview-wrap {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: #0e1118;
+    cursor: zoom-in;
+    max-height: 165px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .plan-preview-wrap img {
+    width: 100%;
+    max-height: 165px;
+    object-fit: contain;
+    display: block;
+  }
+  .plan-phases {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 115px;
+    overflow-y: auto;
+  }
+  .plan-phase-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text);
+  }
+  .plan-phase-row.done { color: var(--muted); text-decoration: line-through; }
+  .plan-phase-mark { width: 13px; text-align: center; font-weight: 700; flex-shrink: 0; }
+  .plan-phase-mark.done { color: #34d399; }
+  .plan-phase-mark.in_progress { color: #fbbf24; }
+  .plan-phase-mark.pending { color: var(--muted); }
+  .plan-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding-top: 2px;
+  }
+  .plan-btn {
+    flex: 1;
+    min-width: 72px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--composer-bg);
+    color: var(--text);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+    white-space: nowrap;
+  }
+  .plan-btn:hover { background: var(--surface-hover); }
+  .plan-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .plan-btn.primary:hover { background: var(--accent-hover); }
+  .plan-btn.active {
+    border-color: rgba(245, 158, 11, 0.55);
+    color: #fbbf24;
+  }
   .selection-tray {
     display: none;
     flex-wrap: wrap;
@@ -1275,6 +1442,7 @@
       <div class="popover-section-hdr"><span>Routing Agent</span></div>
       <div id="agentPopList" class="agent-pop-list"></div>
     </div>
+    <div id="planCard" class="plan-card"></div>
     <div id="composerBox" class="composer">
       <div id="selectionTray" class="selection-tray"></div>
       <div id="attachmentTray" class="attachment-tray"></div>
@@ -1282,6 +1450,9 @@
       <input id="fileInput" type="file" accept="image/*" multiple style="display:none;" />
       <div class="composer-bar">
         <div class="composer-left">
+          <button id="modeToggleBtn" class="mode-toggle" title="Toggle Plan Mode (Shift+Tab) — read-only board planning">
+            <span class="mode-dot"></span><span id="modeToggleLabel">Agent</span>
+          </button>
           <button id="agentTrigger" class="agent-trigger" title="Switch agent or speed tier">
             <span id="agentDot" class="agent-dot dot-agy"></span>
             <span id="agentTriggerLabel" class="agent-trigger-label">Claude Code<span class="agent-trigger-tier">Sonnet</span></span>
@@ -1319,6 +1490,12 @@
 
 <script>
 const KP_TOKEN = (document.querySelector('meta[name="kicad-pilot-token"]') || {}).content || '';
+if (KP_TOKEN) {
+  try {
+    sessionStorage.setItem('kp_session_token', KP_TOKEN);
+    sessionStorage.removeItem('kp_token_retry');
+  } catch (_) {}
+}
 const params = new URLSearchParams(window.location.search);
 if (params.has('token')) {
   const _cleanUrl = new URL(window.location.href);
@@ -1381,6 +1558,10 @@ const state = {
   changes: [],
   conversations: [],
   activeLocalId: null,
+  mode: 'agent',
+  boardPlan: null,
+  planExpanded: false,
+  planOverlayOn: false,
   confirmDeleteId: null,
   showArchived: false,
   agents: [],
@@ -2614,6 +2795,10 @@ function applyStreamEvent(ev) {
   } else if (ev.type === 'error') {
     state.messages.push({ role: 'error', text: ev.text || 'Error' });
     renderMessages();
+  } else if (ev.type === 'plan_updated' && ev.plan) {
+    state.boardPlan = ev.plan;
+    state.planExpanded = true;
+    renderPlanCard();
   } else if (ev.type === 'done' || ev.type === 'cancelled') {
     state.busy = false;
     state.liveActivity = null;
@@ -2645,6 +2830,16 @@ function connectLiveBus() {
       }
       if (ev.type === 'convo_changed') {
         if (!state.busy) refreshHistory(true);
+        return;
+      }
+      if (ev.type === 'mode_changed' && ev.mode) {
+        if (ev.sender_id !== CLIENT_ID) setChatMode(ev.mode, false);
+        return;
+      }
+      if (ev.type === 'plan_updated' && ev.plan) {
+        state.boardPlan = ev.plan;
+        state.planExpanded = true;
+        renderPlanCard();
         return;
       }
       if (ev.type === 'notice' && ev.text) {
@@ -2753,6 +2948,7 @@ async function sendPrompt() {
         editor: activeEditor,
         client_id: CLIENT_ID,
         agent: state.selectedAgentId,
+        mode: state.mode,
       }),
     });
     const reader = resp.body.getReader();
@@ -2798,6 +2994,11 @@ promptEl.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowUp') { e.preventDefault(); state.mentionIndex = (state.mentionIndex - 1 + state.mentionMatches.length) % state.mentionMatches.length; renderMentionMenu(); return; }
     if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); insertMention(state.mentionMatches[state.mentionIndex]); return; }
     if (e.key === 'Escape') { e.preventDefault(); closeMentionMenu(); return; }
+  }
+  if (e.key === 'Tab' && e.shiftKey) {
+    e.preventDefault();
+    setChatMode(state.mode === 'plan' ? 'agent' : 'plan', true);
+    return;
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
@@ -2884,10 +3085,153 @@ composerBox.addEventListener('drop', async (e) => {
   }
 });
 
+async function setChatMode(mode, notifyServer = true) {
+  const m = mode === 'plan' ? 'plan' : 'agent';
+  state.mode = m;
+  const isPlan = m === 'plan';
+  const btn = document.getElementById('modeToggleBtn');
+  const lbl = document.getElementById('modeToggleLabel');
+  const box = document.getElementById('composerBox');
+  const inp = document.getElementById('promptInput');
+  if (btn) btn.classList.toggle('plan-active', isPlan);
+  if (lbl) lbl.textContent = isPlan ? 'Plan' : 'Agent';
+  if (box) box.classList.toggle('plan-mode', isPlan);
+  if (inp) {
+    inp.placeholder = isPlan
+      ? 'Plan board layout, define zones, ask questions (read-only)...'
+      : 'Ask anything, @ to mention, or paste screenshot...';
+  }
+  if (notifyServer) {
+    try {
+      await fetch('/plan/mode', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ mode: m, client_id: CLIENT_ID }),
+      });
+    } catch (_) {}
+  }
+}
+
+async function loadBoardPlan() {
+  try {
+    const res = await (await fetch('/plan')).json();
+    if (res && res.ok) {
+      if (res.mode) setChatMode(res.mode, false);
+      state.boardPlan = res.plan || null;
+      renderPlanCard();
+    }
+  } catch (_) {}
+}
+
+async function togglePlanOverlay() {
+  const nextAct = state.planOverlayOn ? 'clear' : 'draw';
+  try {
+    const res = await (await fetch('/plan/overlay', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ action: nextAct, layer: 'User.Drawings' }),
+    })).json();
+    if (res && res.ok) {
+      state.planOverlayOn = nextAct === 'draw';
+      renderPlanCard();
+    } else if (res && res.error) {
+      state.messages.push({ role: 'error', text: res.error });
+      renderMessages();
+    }
+  } catch (err) {
+    state.messages.push({ role: 'error', text: String(err) });
+    renderMessages();
+  }
+}
+
+async function executeBoardPlan(singlePhase) {
+  if (state.busy || !state.boardPlan) return;
+  const phases = state.boardPlan.phases || [];
+  const nextPh = phases.find(p => (p.status || 'pending') !== 'done' && (p.status || 'pending') !== 'skipped');
+  if (!nextPh) return;
+  await setChatMode('agent', true);
+  const inp = document.getElementById('promptInput');
+  if (singlePhase) {
+    inp.value = `Execute the next phase of our saved board plan: "${nextPh.id}" (${nextPh.title}). Call get_board_plan(), execute ONLY this phase cleanly inside its planned box_mm, call update_plan_phase("${nextPh.id}", "done", summary), render a cropped visual check, and stop for my review before the next phase.`;
+  } else {
+    inp.value = `Execute all remaining pending phases of our saved board plan (starting at "${nextPh.id}"). Call get_board_plan(), follow each zone's box_mm and edge assignments in order, call update_plan_phase(phase_id, "done", summary) after each phase, and visually verify the final board.`;
+  }
+  sendPrompt();
+}
+
+function renderPlanCard() {
+  const el = document.getElementById('planCard');
+  if (!el) return;
+  const plan = state.boardPlan;
+  if (!plan) {
+    el.className = 'plan-card';
+    el.innerHTML = '';
+    return;
+  }
+  const phases = plan.phases || [];
+  const doneCnt = phases.filter(p => p.status === 'done' || p.status === 'skipped').length;
+  const nextPh = phases.find(p => p.status !== 'done' && p.status !== 'skipped');
+  const feas = plan.feasibility || {};
+  const fStatus = (feas.status || 'ok').toLowerCase();
+  const fLabel = fStatus === 'ok' ? 'OK' : (fStatus === 'warnings' ? 'WARN' : 'ERR');
+  const bsize = plan.board_size_mm || [0, 0];
+  const ver = plan.version || 1;
+  const previewSrc = authAssetUrl(`/plan/preview?v=${encodeURIComponent(ver + '_' + (plan.updated_at || ''))}`);
+
+  const phaseRows = phases.map(p => {
+    const st = (p.status || 'pending').toLowerCase();
+    const mark = st === 'done' ? '✓' : (st === 'in_progress' ? '●' : (st === 'skipped' ? '–' : '○'));
+    return `<div class="plan-phase-row ${st === 'done' ? 'done' : ''}"><span class="plan-phase-mark ${esc(st)}">${mark}</span><span>${esc(p.title || p.id)}</span></div>`;
+  }).join('');
+
+  el.className = 'plan-card visible' + (state.planExpanded ? ' expanded' : '');
+  el.innerHTML = `
+    <div class="plan-card-hdr" id="planCardHdr">
+      <div class="plan-card-title">
+        <span>Board Plan v${esc(String(ver))}</span>
+        <span style="color:var(--muted);font-weight:500;">${esc(String(bsize[0]))}×${esc(String(bsize[1]))}mm · ${doneCnt}/${phases.length}</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span class="plan-pill ${esc(fStatus)}">${fLabel}</span>
+        <span style="color:var(--muted);font-size:10px;">${state.planExpanded ? '▾' : '▸'}</span>
+      </div>
+    </div>
+    <div class="plan-card-body">
+      <div class="plan-preview-wrap" id="planPreviewWrap" title="Click to zoom floorplan mockup">
+        <img src="${esc(previewSrc)}" alt="Floorplan Preview" />
+      </div>
+      <div class="plan-phases">${phaseRows}</div>
+      <div class="plan-actions">
+        <button class="plan-btn ${state.planOverlayOn ? 'active' : ''}" id="planOverlayBtn" title="Draw/clear zone rectangles on User.Drawings in KiCad">${state.planOverlayOn ? 'Clear Overlay' : 'KiCad Overlay'}</button>
+        ${nextPh ? `<button class="plan-btn" id="planExecNextBtn" title="Switch to Agent mode and run ${esc(nextPh.title)}">Next Phase</button>` : ''}
+        ${nextPh ? `<button class="plan-btn primary" id="planExecAllBtn" title="Switch to Agent mode and run all remaining phases">Execute All</button>` : ''}
+      </div>
+    </div>
+  `;
+  const hdr = document.getElementById('planCardHdr');
+  if (hdr) hdr.onclick = () => { state.planExpanded = !state.planExpanded; renderPlanCard(); };
+  const pw = document.getElementById('planPreviewWrap');
+  if (pw) pw.onclick = () => {
+    const lb = document.getElementById('imgLightbox');
+    const lbImg = document.getElementById('imgLightboxImg');
+    if (lb && lbImg) { lbImg.src = previewSrc; lb.classList.add('visible'); }
+  };
+  const ovBtn = document.getElementById('planOverlayBtn');
+  if (ovBtn) ovBtn.onclick = (e) => { e.stopPropagation(); togglePlanOverlay(); };
+  const nextBtn = document.getElementById('planExecNextBtn');
+  if (nextBtn) nextBtn.onclick = (e) => { e.stopPropagation(); executeBoardPlan(true); };
+  const allBtn = document.getElementById('planExecAllBtn');
+  if (allBtn) allBtn.onclick = (e) => { e.stopPropagation(); executeBoardPlan(false); };
+}
+
+document.getElementById('modeToggleBtn').onclick = () => {
+  setChatMode(state.mode === 'plan' ? 'agent' : 'plan', true);
+};
 document.getElementById('topNewBtn').onclick = startNewChat;
 
 loadAgents();
 loadMentions();
+loadBoardPlan();
 refreshHistory(true);
 connectLiveBus();
 </script>

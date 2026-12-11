@@ -12,6 +12,8 @@ build/
 .conversations.json
 .change_journal.jsonl
 .mcp_runtime_config.json
+.plan_mode_state.json
+.kicad-pilot/
 .session_token
 .attachments/
 .renders/

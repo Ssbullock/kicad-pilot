@@ -320,7 +320,7 @@ def delete_zones(name_query: str = "", net_name: str = "", keepouts_only: bool =
 
 def stitch_gnd_vias(
     net_name: str = "GND",
-    grid_pitch_mm: float = 5.0,
+    grid_pitch_mm: float = 6.0,
     clearance_mm: float = 0.35,
     via_diameter_mm: float = 0.6,
     via_drill_mm: float = 0.3,
@@ -425,11 +425,17 @@ def stitch_gnd_vias(
             is_npth = "NPTH" in str(getattr(p, "pad_type", "")).upper()
             all_pads.append((cx, cy, max(pw, 0.3) * 0.5, max(ph, 0.3) * 0.5, p_deg, max(drill_r, max(pw, ph) * 0.5 if is_npth else 0.0)))
 
-    # 3. Collect ALL existing vias
-    existing_vias: list[tuple[float, float, float]] = []
+    # 3. Collect ALL existing vias (track same-net vs foreign separately so small domains never get over-stitched!)
+    existing_same_vias: list[tuple[float, float, float]] = []
+    existing_foreign_vias: list[tuple[float, float, float]] = []
     for v in board.get_vias():
         vr = (to_mm(v.diameter) if hasattr(v, "diameter") and v.diameter else 0.6) * 0.5
-        existing_vias.append((to_mm(v.position.x), to_mm(v.position.y), vr))
+        vn = normalize_net_name(v.net.name) if v.net and v.net.name else ""
+        rec = (to_mm(v.position.x), to_mm(v.position.y), vr)
+        if vn == target_norm:
+            existing_same_vias.append(rec)
+        else:
+            existing_foreign_vias.append(rec)
 
     # 4. Collect ALL keepout / rule-area polygons (board-level AND footprint-embedded) + foreign zone polygons
     keepout_polys: list[tuple[tuple[float, float, float, float], list[tuple[float, float]]]] = []
@@ -527,9 +533,13 @@ def stitch_gnd_vias(
                 for a, b in zip(kpts, kpts[1:] + kpts[:1]):
                     if _pt_seg_dist(x, y, a[0], a[1], b[0], b[1]) < v_rad + 0.25:
                         return False
-        # Existing vias
-        for vx, vy, vr in existing_vias:
-            if math.hypot(x - vx, y - vy) < max(v_rad + vr + eff_clr, min(grid_pitch_mm * 0.45, 1.2)):
+        # Existing vias: enforce full grid deduplication spacing against same-net vias, DRC floor against foreign vias
+        same_via_min_sep = max(v_rad * 2.0 + eff_clr, grid_pitch_mm * 0.72)
+        for vx, vy, vr in existing_same_vias:
+            if math.hypot(x - vx, y - vy) < same_via_min_sep:
+                return False
+        for vx, vy, vr in existing_foreign_vias:
+            if math.hypot(x - vx, y - vy) < (v_rad + vr + eff_clr):
                 return False
         # Foreign tracks on ALL layers
         for sx, sy, ex, ey, hw in foreign_tracks:
@@ -565,6 +575,23 @@ def stitch_gnd_vias(
             if hit_layers < need_layers:
                 return False
         return True
+
+    # Guard against dropping dangling vias when the target net only has a copper pour on 1 layer (e.g. 4L with only In1.Cu GND!)
+    if target_pour_by_layer and len(target_pour_by_layer) < 2:
+        only_lyr = next(iter(target_pour_by_layer.keys()))
+        return json.dumps(
+            {
+                "status": "skipped",
+                "net": net.name,
+                "vias_added": 0,
+                "reason": (
+                    f"Net '{net.name}' only has a filled copper pour on 1 layer ({only_lyr}). "
+                    f"Stitching vias require >= 2 poured layers for '{net.name}' (otherwise KiCad flags via_dangling). "
+                    f"Add a second '{net.name}' pour (e.g. on B.Cu) with `add_copper_pour` before stitching."
+                ),
+            },
+            indent=2,
+        )
 
     # Scan full grid first, then subsample evenly if len(valid_pts) > max_vias (no top-heavy bias!)
     valid_pts: list[tuple[float, float]] = []
@@ -1087,14 +1114,60 @@ def fix_gnd_islands_and_thermals(
         vn = normalize_net_name(v.net.name) if v.net and v.net.name else ""
         all_vias.append((vn, to_mm(v.position.x), to_mm(v.position.y), to_mm(v.diameter) * 0.5))
 
-    def _inside_board(x: float, y: float, margin: float = 0.65) -> bool:
+    from tools.codesign import _point_in_poly
+    # Extract board/footprint keepout polygons so fix_gnd_islands_and_thermals never drops vias inside keepouts
+    ko_polys: list[tuple[tuple[float, float, float, float], list[tuple[float, float]]]] = []
+    try:
+        with temp_board_snapshot(board) as ko_snap:
+            pcb_txt = ko_snap.read_text(encoding="utf-8", errors="replace")
+        xy_re_ko = re.compile(r"\(xy\s+([-\d.]+)\s+([-\d.]+)\)")
+        idx_k = 0
+        while True:
+            pos_k = pcb_txt.find("(zone", idx_k)
+            if pos_k < 0:
+                break
+            d_k = 0
+            end_k = pos_k
+            for kk in range(pos_k, len(pcb_txt)):
+                ch = pcb_txt[kk]
+                if ch == "(":
+                    d_k += 1
+                elif ch == ")":
+                    d_k -= 1
+                    if d_k == 0:
+                        end_k = kk + 1
+                        break
+            blk_k = pcb_txt[pos_k:end_k]
+            idx_k = end_k
+            if "(keepout" in blk_k and ("(vias not_allowed)" in blk_k or "(copperpour not_allowed)" in blk_k):
+                ps_k = blk_k.find("(polygon")
+                if ps_k >= 0:
+                    pts_k = [(float(mx), float(my)) for mx, my in xy_re_ko.findall(blk_k[ps_k:])]
+                    if len(pts_k) >= 3:
+                        xs_k = [q[0] for q in pts_k]
+                        ys_k = [q[1] for q in pts_k]
+                        ko_polys.append(((min(xs_k), min(ys_k), max(xs_k), max(ys_k)), pts_k))
+    except Exception:
+        pass
+
+    edge_safe_margin = max(0.85, float(proj_rules.get("min_copper_edge_clearance_mm", 0.5)) + v_rad + 0.15)
+
+    def _inside_board(x: float, y: float, margin: float | None = None) -> bool:
         if edge_bb is None:
             return True
-        return (edge_bb[0] + margin <= x <= edge_bb[2] - margin) and (edge_bb[1] + margin <= y <= edge_bb[3] - margin)
+        m = edge_safe_margin if margin is None else margin
+        return (edge_bb[0] + m <= x <= edge_bb[2] - m) and (edge_bb[1] + m <= y <= edge_bb[3] - m)
 
     def _via_ok(x: float, y: float, net_norm: str) -> bool:
         if not _inside_board(x, y):
             return False
+        for (kx0, ky0, kx1, ky1), kpts in ko_polys:
+            if (kx0 - v_rad - 0.25) <= x <= (kx1 + v_rad + 0.25) and (ky0 - v_rad - 0.25) <= y <= (ky1 + v_rad + 0.25):
+                if _point_in_poly(x, y, kpts):
+                    return False
+                for a, b in zip(kpts, kpts[1:] + kpts[:1]):
+                    if _pt_seg_dist(x, y, a[0], a[1], b[0], b[1]) < v_rad + 0.25:
+                        return False
         for pn, _r, _pnum, opx, opy, ohx, ohy, odr, odeg, is_npth in all_pads:
             if is_npth:
                 if math.hypot(x - opx, y - opy) < (odr + v_rad + eff_hole_clr + 0.06):
@@ -1109,7 +1182,7 @@ def fix_gnd_islands_and_thermals(
             d = math.hypot(x - ovx, y - ovy)
             if vn != net_norm and d < (ovr + v_rad + eff_clr + 0.06):
                 return False
-            if vn == net_norm and d < (eff_dia + 0.2):
+            if vn == net_norm and d < max(eff_dia + 0.4, 2.0):
                 return False
         for tn, _lid, sx, sy, ex, ey, hw in all_tracks:
             if tn != net_norm and _pt_seg_dist(x, y, sx, sy, ex, ey) < (hw + v_rad + eff_clr + 0.06):

@@ -127,10 +127,19 @@ def _run_with_live_server() -> None:
         )
         assert st == 415, f"Expected 415 on text/plain POST, got {st}"
 
-        # 10. Unauthenticated GET /ui, /agents, /conversations, /mentions -> 401
-        for path in ("/ui", "/agents", "/conversations", "/mentions"):
-            st, _, _, _ = _req(port, "GET", path, {"Host": host_hdr})
+        # 10. Unauthenticated GET /, /ui, /agents, /conversations, /mentions -> 401
+        for path in ("/", "/ui", "/agents", "/conversations", "/mentions"):
+            st, hdrs, cookies, raw = _req(port, "GET", path, {"Host": host_hdr})
             assert st == 401, f"Expected 401 on unauthenticated GET {path}, got {st}"
+            assert tok not in raw, f"Session token leaked in 401 body for {path}"
+            assert not cookies, f"Expected zero cookies on 401 for {path}"
+            if path in ("/", "/ui"):
+                assert 'id="tokInput"' in raw, f"Expected token paste input in 401 HTML for {path}"
+                assert hdrs.get("x-frame-options") == "DENY"
+                assert hdrs.get("cache-control") == "no-store"
+        # JSON clients asking for /ui still get JSON 401
+        st, _, _, raw = _req(port, "GET", "/ui", {"Host": host_hdr, "Accept": "application/json"})
+        assert st == 401 and json.loads(raw).get("ok") is False
 
         # 11. GET /health returns ONLY minimal liveness payload
         st, _, _, raw = _req(port, "GET", "/health", {"Host": host_hdr})

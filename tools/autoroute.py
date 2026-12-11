@@ -963,7 +963,7 @@ def autoroute_nets(
     layers: list[str] | None = None,
     rip_existing: bool = False,
     bus: bool = False,
-    via_cost: int = 80,
+    via_cost: int = 140,
     power_nets: list[str] | None = None,
     power_widths_mm: list[float] | None = None,
     allow_blocker_shove: bool = False,
@@ -1073,16 +1073,35 @@ def autoroute_nets(
 
     eff_layers = list(layers) if layers else _auto_signal_layers(board)
     poured_plane_layers = _detect_poured_plane_layers(board)
+    is_two_layer = int(board.get_copper_layer_count()) <= 2
     layer_costs: list[float] | None = None
     if any(lyr in poured_plane_layers for lyr in eff_layers) and any(lyr not in poured_plane_layers for lyr in eff_layers):
         # Strongly penalize routing signals through poured inner power/GND planes (e.g. cogless In1.Cu +BATT)
         layer_costs = [6.0 if lyr in poured_plane_layers else 1.0 for lyr in eff_layers]
+    elif is_two_layer and "B.Cu" in poured_plane_layers and eff_layers == ["F.Cu", "B.Cu"]:
+        # On 2-layer boards with a B.Cu ground plane, keep traces predominantly on F.Cu so B.Cu stays continuous
+        layer_costs = [1.0, 2.2]
+
+    # Auto-inherit declared KiCad NetClass track widths for every target net (enforces consistent net widths!)
+    eff_power_nets: list[str] = list(power_nets or [])
+    eff_power_widths: list[float] = [float(w) for w in (power_widths_mm or [])]
+    if len(eff_power_nets) != len(eff_power_widths):
+        eff_power_nets, eff_power_widths = [], []
+    explicit_pwr_lower = {p.lower() for p in eff_power_nets}
+    inherited_netclass_widths: dict[str, float] = {}
+    for target_n in sorted(allowed_nets):
+        if target_n.lower() in explicit_pwr_lower:
+            continue
+        nc_w = round(float(resolve_net_rule(proj_rules, target_n).get("track_width_mm", eff_width)), 4)
+        if nc_w > eff_width + 0.01:
+            eff_power_nets.append(target_n)
+            eff_power_widths.append(nc_w)
+            inherited_netclass_widths[target_n] = nc_w
 
     min_pad_pitch = _min_target_pad_pitch_mm(board, allowed_nets)
     grid_step_mm = 0.05 if (min_pad_pitch is not None and min_pad_pitch < 0.75) else 0.1
     same_net_pad_clr = 0.15 if grid_step_mm <= 0.05 else 0.25
 
-    is_two_layer = int(board.get_copper_layer_count()) <= 2
     # Add 0.015 mm smoothing/45°-diagonal grid-quantization clearance guardband so 0.05 mm grids never fall 4 µm short of DRC
     guardband_mm = 0.015
     route_clearance = round(eff_clearance + guardband_mm, 4)
@@ -1145,6 +1164,8 @@ def autoroute_nets(
             "--escalation",
             "board" if (allow_escalation or grid_step_mm <= 0.05) else "off",
             "--no-fix-drc-settings",
+            "--neckdown-taper-length",
+            "0",
             "--layers",
             *eff_layers,
         ]
@@ -1154,9 +1175,9 @@ def autoroute_nets(
             cmd.extend(["--rip-existing-nets", *net_names, "--force-reroute"])
         if bus:
             cmd.extend(["--bus", "--bus-attraction-bonus", "3000"])
-        if power_nets and power_widths_mm and len(power_nets) == len(power_widths_mm):
-            cmd.extend(["--power-nets", *power_nets])
-            cmd.extend(["--power-nets-widths", *[str(w) for w in power_widths_mm]])
+        if eff_power_nets and eff_power_widths and len(eff_power_nets) == len(eff_power_widths):
+            cmd.extend(["--power-nets", *eff_power_nets])
+            cmd.extend(["--power-nets-widths", *[str(w) for w in eff_power_widths]])
 
         # Strictly prevent route.py from silently ripping/regrading unrelated pre-existing board nets
         # and disable slow multi-lap rescue/escalation/improvement-gate DRC overhead (we run our own post-merge DRC gate!).
@@ -1596,6 +1617,84 @@ def autoroute_nets(
     )
 
 
+def _build_body_avoidance_pcb_copy(
+    in_pcb: Path,
+    board: Any,
+    target_nets_lower: set[str],
+    out_path: Path,
+) -> int:
+    """Create a temp copy of `in_pcb` with temporary keepout zones inside unrelated 2-pad/power/magnetics bodies.
+
+    Prevents differential pairs (e.g. USBD+/USBD-) from tunneling straight through the belly of unrelated
+    power diodes (D3), fuses (F1), inductors (L1), or crystals (Y*) on their component layer.
+    """
+    import uuid as _uuid
+    from tools.placement import _fp_bbox_mm
+
+    keepout_blocks: list[str] = []
+    body_ref_re = re.compile(r"^(D|F|L|Y|X|PS|VR|FB)\d+", re.IGNORECASE)
+    for fp in board.get_footprints():
+        ref = fp.reference_field.text.value.strip() if fp.reference_field and fp.reference_field.text else ""
+        if not ref or not body_ref_re.match(ref) or not fp.definition:
+            continue
+        fp_nets = {
+            p.net.name.strip().lower()
+            for p in fp.definition.pads
+            if p.net and p.net.name
+        }
+        if fp_nets & target_nets_lower:
+            continue
+        try:
+            x0, y0, x1, y1 = _fp_bbox_mm(board, fp)
+        except Exception:
+            continue
+        # Only guard components with a meaningful interior body span (>= 2.4 mm)
+        if (x1 - x0) < 2.2 or (y1 - y0) < 1.6:
+            continue
+        try:
+            lyr = board.get_layer_name(int(fp.layer))
+        except Exception:
+            lyr = "F.Cu"
+        if lyr not in ("F.Cu", "B.Cu"):
+            lyr = "F.Cu"
+        # Shrink slightly so adjacent corridors remain fully routable while interior pad-to-pad belly is blocked
+        ins = 0.25
+        kx0, ky0, kx1, ky1 = x0 + ins, y0 + ins, x1 - ins, y1 - ins
+        if kx1 - kx0 < 0.8 or ky1 - ky0 < 0.6:
+            continue
+        keepout_blocks.append(
+            f'\t(zone\n'
+            f'\t\t(net 0)\n'
+            f'\t\t(net_name "")\n'
+            f'\t\t(layer "{lyr}")\n'
+            f'\t\t(uuid "{_uuid.uuid4()}")\n'
+            f'\t\t(name "_kp_body_avoid_{ref}")\n'
+            f'\t\t(hatch edge 0.5)\n'
+            f'\t\t(connect_pads (clearance 0))\n'
+            f'\t\t(min_thickness 0.25)\n'
+            f'\t\t(keepout\n'
+            f'\t\t\t(tracks not_allowed)\n'
+            f'\t\t\t(vias not_allowed)\n'
+            f'\t\t\t(pads allowed)\n'
+            f'\t\t\t(copperpour allowed)\n'
+            f'\t\t\t(footprints allowed)\n'
+            f'\t\t)\n'
+            f'\t\t(polygon (pts (xy {kx0:.3f} {ky0:.3f}) (xy {kx1:.3f} {ky0:.3f}) '
+            f'(xy {kx1:.3f} {ky1:.3f}) (xy {kx0:.3f} {ky1:.3f})))\n'
+            f'\t)\n'
+        )
+    if not keepout_blocks:
+        return 0
+    raw = in_pcb.read_text(encoding="utf-8", errors="replace")
+    end_idx = raw.rfind(")")
+    if end_idx <= 0:
+        return 0
+    patched = raw[:end_idx] + "\n" + "".join(keepout_blocks) + "\n)\n"
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(patched)
+    return len(keepout_blocks)
+
+
 def autoroute_diff_pairs(
     net_patterns: list[str],
     track_width_mm: float = 0.2,
@@ -1654,11 +1753,16 @@ def autoroute_diff_pairs(
     with temp_board_snapshot(board) as in_pcb:
         out_pcb = in_pcb.parent / f"diff_{in_pcb.name}"
         before_segs, before_vias = _parse_pcb_segments_and_vias(in_pcb)
+        body_in_pcb = in_pcb.parent / f"body_guarded_{in_pcb.name}"
+        body_keepouts_cnt = _build_body_avoidance_pcb_copy(
+            in_pcb, board, {n.lower() for n in matched_diff_nets}, body_in_pcb
+        )
+        route_in_pcb = body_in_pcb if body_keepouts_cnt > 0 and body_in_pcb.exists() else in_pcb
 
         cmd = [
             sys.executable,
             str(KRT_PY_ROUTER / "route_diff.py"),
-            str(in_pcb),
+            str(route_in_pcb),
             "--output",
             str(out_pcb),
             "--nets",
@@ -1700,12 +1804,23 @@ def autoroute_diff_pairs(
             retry_env = route_env.copy()
             retry_env["KICAD_IMPROVEMENT_GATE"] = "0"
             proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=retry_env, capture_output=True, text=True, timeout=120)
-        # If fine-pitch/rotated pads choked on the +0.015 mm smoothing guardband, retry once at exact eff_clearance
+        # If component-body avoidance caused a failure, retry cleanly without temporary body keepouts
         stdout_s = proc.stdout or ""
         has_any_failure = any(
             (f'"{k}": [' in stdout_s and f'"{k}": []' not in stdout_s)
             for k in ("failed_single", "failed_diff_pairs", "member_incomplete_pairs")
         )
+        if route_in_pcb != in_pcb and (not out_pcb.exists() or has_any_failure):
+            fallback_cmd = list(cmd)
+            fallback_cmd[2] = str(in_pcb)
+            proc = subprocess.run(fallback_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+            stdout_s = proc.stdout or ""
+            has_any_failure = any(
+                (f'"{k}": [' in stdout_s and f'"{k}": []' not in stdout_s)
+                for k in ("failed_single", "failed_diff_pairs", "member_incomplete_pairs")
+            )
+            cmd = fallback_cmd
+        # If fine-pitch/rotated pads choked on the +0.015 mm smoothing guardband, retry once at exact eff_clearance
         if out_pcb.exists() and route_clearance > eff_clearance and has_any_failure:
             exact_cmd = list(cmd)
             c_idx = exact_cmd.index("--clearance") + 1

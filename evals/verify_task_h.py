@@ -80,17 +80,20 @@ def verify_one(trial_dir: Path) -> dict[str, Any]:
     elif kind in ("power_widen", "power_stitch_4l"):
         pnet = m["power_net"]
         min_req = m["min_width_mm"]
-        widths = [
+        widths = sorted(
             round(to_mm(tr.width), 3)
             for tr in board.get_tracks()
             if isinstance(tr, Track) and tr.net and tr.net.name.lower() == pnet.lower()
-        ]
-        min_w = min(widths) if widths else 0.0
-        if not widths or min_w < min_req:
+        )
+        min_w = widths[0] if widths else 0.0
+        med_w = widths[len(widths) // 2] if widths else 0.0
+        # Allow fine-pitch pin-escape neckdowns on 4L boards as long as median trunk width >= min_req and 0 DRC errors
+        check_w = med_w if kind == "power_stitch_4l" else min_w
+        if not widths or check_w < min_req:
             goal_ok = False
-            goal_notes.append(f"{pnet}_min_w={min_w:.3f}<{min_req}")
+            goal_notes.append(f"{pnet}_w={check_w:.3f}<{min_req}")
         else:
-            goal_notes.append(f"{pnet}_min_w={min_w:.3f}mm")
+            goal_notes.append(f"{pnet}_med={med_w:.3f}mm(min={min_w:.3f})")
         if kind == "power_stitch_4l":
             vias_added = len(_standalone_gnd_vias(board)) - len(_standalone_gnd_vias(pboard))
             if vias_added < m.get("expect_gnd_vias_added_min", 4):

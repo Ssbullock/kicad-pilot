@@ -12,6 +12,7 @@ from tools.parametric_solver import PARAMETRIC_SOLVER_TOOLS
 from tools.pcb_advanced import PCB_ADVANCED_TOOLS
 from tools.placement import PLACEMENT_TOOLS
 from tools.placement_audit import PLACEMENT_AUDIT_TOOLS
+from tools.planning import PLANNING_TOOLS
 from tools.routing_and_rules import ROUTING_AND_RULES_TOOLS
 from tools.schematic import SCHEMATIC_TOOLS
 from tools.schematic_edit import SCHEMATIC_EDIT_TOOLS
@@ -37,6 +38,7 @@ ALL_TOOLS = (
     + PARAMETRIC_SOLVER_TOOLS
     + SPATIAL_SOLVER_TOOLS
     + SPATIAL_AND_VISION_TOOLS
+    + PLANNING_TOOLS
 )
 
 __all__ = ["ALL_TOOLS", "connect"]

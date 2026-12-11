@@ -60,7 +60,7 @@ PLANNING_SAFE_TOOLS: frozenset[str] = frozenset(
 )
 
 _GLOBAL_POWER_RE = re.compile(
-    r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|\+?1\.?8v|\+?2\.?5v|\+?batt|vcc|vdd|vss|vbat|vbus|vin|vout|"
+    r"^/?(\+?3\.?3v|\+?3v3|\+?5v|\+?12v|\+?24v|\+?1\.?8v|\+?2\.?5v|\+?batt|vcc|vdd\d*|vss|vbat|vbus|vsys|vin|vout|ext_5v|"
     r"gnd.*|agnd|dgnd|pgnd|earth|pwr_.*|unconnected-.*)$",
     re.IGNORECASE,
 )
@@ -68,7 +68,7 @@ _DIFF_PAIR_RE = re.compile(
     r"(usb.*[\+\-]|d[\+\-]$|dp$|dm$|can[_]?[hl]$|eth.*[\+\-]|lvds|mipi|hdmi|pcie|_[pn]$|[\+\-]$)",
     re.IGNORECASE,
 )
-_MOUNTING_RE = re.compile(r"^(H|MH|FID|TP)\d*$", re.IGNORECASE)
+_MOUNTING_RE = re.compile(r"^(H|MH|FID)\d*$", re.IGNORECASE)
 _EDGE_REF_RE = re.compile(r"^(J|P|CN|CON|USB|SW|BTN|KEY|LED|DISP|OLED|LCD|ANT|SMA|UFL)\d*", re.IGNORECASE)
 _EDGE_VAL_RE = re.compile(
     r"(usb|type-?c|rj45|ethernet|hdmi|barrel|jack|header|conn|terminal|screw|switch|button|tact|"
@@ -292,7 +292,11 @@ def analyze_board_for_planning() -> str:
             edge_bound_parts.append({"ref": ref, "value": val, "footprint": fp_name, "size_mm": [w_mm, h_mm], "locked": locked})
         if _IC_REF_RE.match(ref) and n_pads >= 4:
             active_ics.append({"ref": ref, "value": val, "footprint": fp_name, "pads": n_pads, "size_mm": [w_mm, h_mm]})
-        if re.match(r"^(Y|X)\d+$", ref, re.IGNORECASE) or "crystal" in val.lower() or "mhz" in val.lower():
+        if (
+            (re.match(r"^(Y|X)\d+$", ref, re.IGNORECASE) and not re.search(r"(fuse|holder|conn|blade|jack|term|header)", f"{val} {fp_name}", re.IGNORECASE))
+            or "crystal" in val.lower()
+            or "mhz" in val.lower()
+        ):
             crystals.append(ref)
         if re.match(r"^L\d+$", ref, re.IGNORECASE):
             inductors.append(ref)
@@ -430,21 +434,65 @@ def analyze_board_for_planning() -> str:
         )
 
     # 3) Repeated isomorphic channel detection (for replicate_channel!)
-    sig_groups: dict[tuple[tuple[str, int, str], ...], list[list[str]]] = defaultdict(list)
-    for blk in functional_blocks:
-        refs_b = blk["refs"]
-        if 2 <= len(refs_b) <= 10:
-            sig = tuple(
-                sorted(
-                    (
-                        re.sub(r"\d+$", "", r),
-                        fp_records[r]["pads"],
-                        fp_records[r]["value"].upper()[:16],
-                    )
-                    for r in refs_b
+    # Check both block-level clusters AND hub-stripped signal sub-components (so identical peripheral
+    # channels wired into a shared MCU like 4x pump/motor/relay drivers are cleanly discovered!).
+    def _channel_sig(refs_c: list[str]) -> tuple[tuple[str, int, str], ...]:
+        return tuple(
+            sorted(
+                (
+                    re.sub(r"\d+$", "", r),
+                    fp_records[r]["pads"],
+                    re.sub(r"\d+", "#", fp_records[r]["value"].upper())[:16],
                 )
+                for r in refs_c
             )
-            sig_groups[sig].append(refs_b)
+        )
+
+    candidate_subclusters: list[list[str]] = []
+    seen_cluster_keys: set[tuple[str, ...]] = set()
+
+    def _add_candidate(refs_c: list[str]) -> None:
+        if not (2 <= len(refs_c) <= 10):
+            return
+        key = tuple(sorted(refs_c))
+        if key not in seen_cluster_keys:
+            seen_cluster_keys.add(key)
+            candidate_subclusters.append(list(key))
+
+    for blk in functional_blocks:
+        _add_candidate(blk["refs"])
+
+    # Also strip high-pin hub ICs (>=12 pads) from non-power signal graph to expose repeated channels
+    major_hubs = {r for r, rec in fp_records.items() if rec["pads"] >= 12 and not rec["is_mechanical"]}
+    hub_adj: dict[str, set[str]] = defaultdict(set)
+    for net_name, refs_on_net in net_to_refs.items():
+        if _GLOBAL_POWER_RE.match(normalize_net_name(net_name)):
+            continue
+        valid_r = [r for r in refs_on_net if r in fp_records and not fp_records[r]["is_mechanical"] and r not in major_hubs]
+        if 2 <= len(valid_r) <= 10:
+            for i, ra in enumerate(valid_r):
+                for rb in valid_r[i + 1:]:
+                    hub_adj[ra].add(rb)
+                    hub_adj[rb].add(ra)
+    h_vis: set[str] = set()
+    for r in sorted(hub_adj.keys()):
+        if r in h_vis:
+            continue
+        comp: list[str] = []
+        st = [r]
+        h_vis.add(r)
+        while st:
+            cur = st.pop()
+            comp.append(cur)
+            for nb in sorted(hub_adj.get(cur, ())):
+                if nb not in h_vis:
+                    h_vis.add(nb)
+                    st.append(nb)
+        _add_candidate(comp)
+
+    sig_groups: dict[tuple[tuple[str, int, str], ...], list[list[str]]] = defaultdict(list)
+    for refs_c in candidate_subclusters:
+        sig_groups[_channel_sig(refs_c)].append(refs_c)
     repeated_channels = [
         {
             "channel_count": len(ch_list),
@@ -492,8 +540,30 @@ def analyze_board_for_planning() -> str:
         )
 
     zones_count = 0
+    zone_hazards: list[str] = []
     try:
-        zones_count = len(board.get_zones())
+        z_list = list(board.get_zones())
+        zones_count = len(z_list)
+        gnd_pri: list[int] = []
+        iso_gnd_pri: list[tuple[str, int]] = []
+        for z in z_list:
+            zlyrs = [board.get_layer_name(int(l)) for l in (getattr(z, "layers", None) or [])]
+            znet = z.net.name if z.net and z.net.name else ""
+            is_ko = bool(getattr(z, "is_rule_area", False)) or not znet
+            zpri = int(getattr(z, "priority", 0) or 0)
+            if is_ko and "Edge.Cuts" in zlyrs:
+                zone_hazards.append(f"Keepout zone '{getattr(z, 'name', '') or 'unnamed'}' is on Edge.Cuts instead of copper layers (F.Cu/B.Cu)!")
+            if znet.upper() == "GND":
+                gnd_pri.append(zpri)
+            elif "gnd" in znet.lower() and "iso" in znet.lower():
+                iso_gnd_pri.append((znet, zpri))
+        if gnd_pri and iso_gnd_pri:
+            max_gnd = max(gnd_pri)
+            for iname, ipri in iso_gnd_pri:
+                if ipri < max_gnd:
+                    zone_hazards.append(
+                        f"Isolated ground zone '{iname}' has lower priority ({ipri}) than main GND ({max_gnd}) — raise its priority or keep GND polygon strictly outside the moat!"
+                    )
     except Exception:
         pass
 
@@ -506,6 +576,7 @@ def analyze_board_for_planning() -> str:
             "recommended_min_board_mm": [rec_w, rec_h],
             "copper_layers": copper_layers,
             "existing_zones_count": zones_count,
+            "zone_hazards": zone_hazards,
             "total_footprints": len(fp_records),
             "offboard_footprints": offboard_count,
             "total_component_area_mm2": round(total_fp_area, 2),
@@ -748,6 +819,13 @@ def _default_phases(plan: dict[str, Any]) -> list[dict[str, Any]]:
     edge_refs = [ea.get("ref") for ea in (plan.get("edge_assignments") or []) if ea.get("ref")]
     phases: list[dict[str, Any]] = [
         {
+            "id": "p0_rules",
+            "title": "Configure NetClasses & Design Rules",
+            "goal": "Call set_net_class for power rails, diff pairs, and default signals before placing/routing so trace widths stay 100% consistent.",
+            "refs": [],
+            "status": "pending",
+        },
+        {
             "id": "p1_mechanical",
             "title": "Outline, Mounting & Edge Connectors",
             "goal": "Confirm/create Edge.Cuts outline, place & lock mounting holes and edge-bound connectors on assigned edges.",
@@ -788,6 +866,30 @@ def _default_phases(plan: dict[str, Any]) -> list[dict[str, Any]]:
         }
     )
     return phases
+
+
+def _norm_edge(edge: Any) -> str:
+    """Normalize edge aliases (north/top/N, south/bottom/S, east/right/E, west/left/W) -> 'N'|'S'|'E'|'W'|''."""
+    s = str(edge or "").strip().lower()
+    if s in ("n", "north", "top", "up"):
+        return "N"
+    if s in ("s", "south", "bottom", "bot", "down"):
+        return "S"
+    if s in ("e", "east", "right"):
+        return "E"
+    if s in ("w", "west", "left"):
+        return "W"
+    return ""
+
+
+def _load_plan_font(size: int):
+    """Load a crisp scalable font (Pillow 10+ load_default(size=...) or fallback)."""
+    from PIL import ImageFont
+
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def save_board_plan(
@@ -848,6 +950,30 @@ def save_board_plan(
         except Exception:
             pass
 
+    norm_zones: list[dict[str, Any]] = []
+    for idx, z in enumerate(zones or [], 1):
+        zd = dict(z)
+        zd["name"] = str(zd.get("name") or zd.get("label") or zd.get("id") or f"Zone {idx}").strip()
+        if zd.get("edge"):
+            ne = _norm_edge(zd["edge"])
+            if ne:
+                zd["edge"] = ne
+        norm_zones.append(zd)
+
+    norm_keepouts: list[dict[str, Any]] = []
+    for idx, ko in enumerate(keepouts or [], 1):
+        kd = dict(ko)
+        kd["name"] = str(kd.get("name") or kd.get("label") or kd.get("reason") or f"Keepout {idx}").strip()
+        norm_keepouts.append(kd)
+
+    norm_edges: list[dict[str, Any]] = []
+    for ea in edge_assignments or []:
+        ed = dict(ea)
+        ne = _norm_edge(ed.get("edge"))
+        if ne:
+            ed["edge"] = ne
+        norm_edges.append(ed)
+
     plan: dict[str, Any] = {
         "version": prev_version + 1,
         "updated_at": round(time.time(), 2),
@@ -857,9 +983,9 @@ def save_board_plan(
         "board_bbox_mm": [ox, oy, round(ox + bw, 2), round(oy + bh, 2)],
         "stackup": stackup,
         "assembly_side": assembly_side,
-        "edge_assignments": list(edge_assignments or []),
-        "keepouts": list(keepouts or []),
-        "zones": list(zones or []),
+        "edge_assignments": norm_edges,
+        "keepouts": norm_keepouts,
+        "zones": norm_zones,
         "routing_rules": dict(routing_rules or {}),
         "notes": notes,
     }
@@ -1004,42 +1130,47 @@ def render_floorplan_plan(max_size: int = 1200) -> list[Any]:
     bw, bh = [max(float(v), 5.0) for v in (plan.get("board_size_mm") or [100.0, 80.0])]
     bx0, by0, bx1, by1 = ox, oy, ox + bw, oy + bh
 
-    margin = 72
-    footer_h = 46
+    margin = 84
+    footer_h = 52
     avail = max(480, int(max_size) - 2 * margin)
     scale = avail / max(bw, bh)
     img_w = int(round(bw * scale)) + 2 * margin
     img_h = int(round(bh * scale)) + 2 * margin + footer_h
 
-    img = Image.new("RGBA", (img_w, img_h), (14, 17, 24, 255))
+    # RGB base + RGBA ImageDraw guarantees true alpha-blending over dark substrate (opaque PNG, no washed-out boxes!)
+    img = Image.new("RGB", (img_w, img_h), (14, 17, 24))
     draw = ImageDraw.Draw(img, "RGBA")
+    f_hdr = _load_plan_font(18)
+    f_title = _load_plan_font(15)
+    f_body = _load_plan_font(13)
+    f_small = _load_plan_font(11)
 
     def to_px(x_mm: float, y_mm: float) -> tuple[int, int]:
         return (int(round(margin + (x_mm - bx0) * scale)), int(round(margin + (y_mm - by0) * scale)))
 
     # Board substrate fill + crisp Edge.Cuts outline
     p_tl, p_br = to_px(bx0, by0), to_px(bx1, by1)
-    draw.rectangle([p_tl[0], p_tl[1], p_br[0], p_br[1]], fill=(22, 27, 38, 255), outline=(148, 163, 184, 255), width=2)
+    draw.rectangle([p_tl[0], p_tl[1], p_br[0], p_br[1]], fill=(22, 28, 40, 255), outline=(148, 163, 184, 255), width=2)
 
-    # Subtle 10% UV / mm grid
+    # Subtle 10% ruler grid
     for step in range(10, 100, 10):
         gx = int(round(p_tl[0] + (p_br[0] - p_tl[0]) * (step / 100.0)))
         gy = int(round(p_tl[1] + (p_br[1] - p_tl[1]) * (step / 100.0)))
-        draw.line([(gx, p_tl[1]), (gx, p_br[1])], fill=(45, 55, 72, 95), width=1)
-        draw.line([(p_tl[0], gy), (p_br[0], gy)], fill=(45, 55, 72, 95), width=1)
-        draw.text((gx - 8, p_tl[1] - 16), f"{step}", fill=(100, 116, 139, 220))
-        draw.text((p_tl[0] - 24, gy - 6), f"{step}", fill=(100, 116, 139, 220))
+        draw.line([(gx, p_tl[1]), (gx, p_br[1])], fill=(51, 65, 85, 90), width=1)
+        draw.line([(p_tl[0], gy), (p_br[0], gy)], fill=(51, 65, 85, 90), width=1)
+        draw.text((gx - 8, p_tl[1] - 18), f"{step}", fill=(100, 116, 139, 230), font=f_small)
+        draw.text((p_tl[0] - 26, gy - 6), f"{step}", fill=(100, 116, 139, 230), font=f_small)
 
     # Color palette for functional zones
     palette = [
-        ((56, 189, 248, 42), (56, 189, 248, 230)),   # sky
-        ((167, 139, 250, 42), (167, 139, 250, 230)), # violet
-        ((52, 211, 153, 42), (52, 211, 153, 230)),   # emerald
-        ((251, 191, 36, 42), (251, 191, 36, 230)),   # amber
-        ((244, 114, 182, 42), (244, 114, 182, 230)), # pink
-        ((96, 165, 250, 42), (96, 165, 250, 230)),   # blue
-        ((251, 146, 60, 42), (251, 146, 60, 230)),   # orange
-        ((45, 212, 191, 42), (45, 212, 191, 230)),   # teal
+        ((56, 189, 248, 42), (56, 189, 248, 235)),   # sky
+        ((167, 139, 250, 42), (167, 139, 250, 235)), # violet
+        ((52, 211, 153, 42), (52, 211, 153, 235)),   # emerald
+        ((251, 191, 36, 42), (251, 191, 36, 235)),   # amber
+        ((244, 114, 182, 42), (244, 114, 182, 235)), # pink
+        ((96, 165, 250, 42), (96, 165, 250, 235)),   # blue
+        ((251, 146, 60, 42), (251, 146, 60, 235)),   # orange
+        ((45, 212, 191, 42), (45, 212, 191, 235)),   # teal
     ]
     feas = plan.get("feasibility") or {}
     util_by_name = {u["zone"]: u for u in (feas.get("zone_utilization") or [])}
@@ -1052,19 +1183,20 @@ def render_floorplan_plan(max_size: int = 1200) -> list[Any]:
         x1, y1 = max(float(box[0]), float(box[2])), max(float(box[1]), float(box[3]))
         z_tl, z_br = to_px(x0, y0), to_px(x1, y1)
         fill_c, stroke_c = palette[idx % len(palette)]
-        u = util_by_name.get(z.get("name", ""), {})
+        zname = str(z.get("name") or z.get("label") or z.get("id") or f"Zone {idx + 1}")
+        u = util_by_name.get(zname, {})
         dens = u.get("density_pct")
         if dens is not None and dens > 90.0:
             stroke_c = (248, 113, 113, 255)
         draw.rectangle([z_tl[0], z_tl[1], z_br[0], z_br[1]], fill=fill_c, outline=stroke_c, width=2)
-        title = f"{idx + 1}. {z.get('name', 'Zone')}"
+        title = f"{idx + 1}. {zname}"
         if dens is not None:
             title += f" ({dens}%)"
-        draw.text((z_tl[0] + 6, z_tl[1] + 5), title, fill=stroke_c)
+        draw.text((z_tl[0] + 8, z_tl[1] + 6), title, fill=stroke_c, font=f_title)
         refs = z.get("refs") or []
         if refs:
             refs_line = ", ".join(refs[:8]) + (f" +{len(refs) - 8}" if len(refs) > 8 else "")
-            draw.text((z_tl[0] + 6, z_tl[1] + 20), refs_line, fill=(226, 232, 240, 215))
+            draw.text((z_tl[0] + 8, z_tl[1] + 26), refs_line, fill=(226, 232, 240, 225), font=f_body)
 
     # Hatched keepout zones
     for ko in plan.get("keepouts") or []:
@@ -1074,7 +1206,7 @@ def render_floorplan_plan(max_size: int = 1200) -> list[Any]:
         x0, y0 = min(float(box[0]), float(box[2])), min(float(box[1]), float(box[3]))
         x1, y1 = max(float(box[0]), float(box[2])), max(float(box[1]), float(box[3]))
         k_tl, k_br = to_px(x0, y0), to_px(x1, y1)
-        draw.rectangle([k_tl[0], k_tl[1], k_br[0], k_br[1]], fill=(239, 68, 68, 38), outline=(248, 113, 113, 235), width=2)
+        draw.rectangle([k_tl[0], k_tl[1], k_br[0], k_br[1]], fill=(239, 68, 68, 44), outline=(248, 113, 113, 240), width=2)
         # Diagonal hatch
         span = (k_br[0] - k_tl[0]) + (k_br[1] - k_tl[1])
         for d in range(12, span, 14):
@@ -1082,27 +1214,50 @@ def render_floorplan_plan(max_size: int = 1200) -> list[Any]:
             sy = k_tl[1] + max(0, d - (k_br[0] - k_tl[0]))
             ex = k_tl[0] + max(0, d - (k_br[1] - k_tl[1]))
             ey = k_tl[1] + min(d, k_br[1] - k_tl[1])
-            draw.line([(sx, sy), (ex, ey)], fill=(248, 113, 113, 95), width=1)
-        draw.text((k_tl[0] + 6, k_tl[1] + 5), f"KEEPOUT: {ko.get('name', '')}", fill=(252, 165, 165, 255))
+            draw.line([(sx, sy), (ex, ey)], fill=(248, 113, 113, 100), width=1)
+        kname = str(ko.get("name") or ko.get("label") or "Keepout")
+        draw.text((k_tl[0] + 8, k_tl[1] + 6), f"KEEPOUT: {kname}", fill=(252, 165, 165, 255), font=f_title)
 
-    # Edge assignment callout pills along N/S/E/W perimeter
+    # Edge assignment markers (pinned if position_mm given, plus clean perimeter edge pills)
     edge_buckets: dict[str, list[str]] = defaultdict(list)
     for ea in plan.get("edge_assignments") or []:
-        e = str(ea.get("edge") or "").strip().upper()[:1]
+        e = _norm_edge(ea.get("edge"))
         r = str(ea.get("ref") or "").strip()
-        if e in ("N", "S", "E", "W") and r:
+        if not r:
+            continue
+        if e:
             edge_buckets[e].append(r)
+        pos_mm = ea.get("position_mm")
+        if isinstance(pos_mm, (list, tuple)) and len(pos_mm) == 2:
+            ex_px, ey_px = to_px(float(pos_mm[0]), float(pos_mm[1]))
+            # Draw amber edge connector pin marker
+            draw.rounded_rectangle(
+                [ex_px - 18, ey_px - 10, ex_px + 18, ey_px + 10],
+                radius=4,
+                fill=(245, 158, 11, 220),
+                outline=(254, 243, 199, 255),
+                width=1,
+            )
+            draw.text((ex_px - 12, ey_px - 7), r[:4], fill=(15, 23, 42, 255), font=f_small)
     for e, rlist in edge_buckets.items():
-        lbl = f"{e} EDGE: {', '.join(rlist[:6])}"
+        lbl = f"{e}: {', '.join(rlist[:6])}" + (f" +{len(rlist) - 6}" if len(rlist) > 6 else "")
         if e == "N":
-            pos = (p_tl[0] + 10, max(24, p_tl[1] - 34))
+            pos = (p_tl[0] + 10, max(36, p_tl[1] - 40))
         elif e == "S":
             pos = (p_tl[0] + 10, p_br[1] + 12)
         elif e == "W":
-            pos = (8, (p_tl[1] + p_br[1]) // 2 - 8)
+            pos = (8, p_tl[1] - 40 if p_tl[1] >= 54 else p_tl[1] + 8)
+            # Place stacked cleanly along left margin
+            draw.text((6, (p_tl[1] + p_br[1]) // 2 - 22), "W EDGE", fill=(251, 191, 36, 240), font=f_small)
+            for li, rname in enumerate(rlist[:6]):
+                draw.text((10, (p_tl[1] + p_br[1]) // 2 - 6 + li * 15), rname, fill=(253, 224, 71, 240), font=f_small)
+            continue
         else:
-            pos = (max(p_br[0] + 6, img_w - 150), (p_tl[1] + p_br[1]) // 2 - 8)
-        draw.text(pos, lbl, fill=(251, 191, 36, 240))
+            draw.text((p_br[0] + 8, (p_tl[1] + p_br[1]) // 2 - 22), "E EDGE", fill=(251, 191, 36, 240), font=f_small)
+            for li, rname in enumerate(rlist[:6]):
+                draw.text((p_br[0] + 10, (p_tl[1] + p_br[1]) // 2 - 6 + li * 15), rname, fill=(253, 224, 71, 240), font=f_small)
+            continue
+        draw.text(pos, lbl, fill=(251, 191, 36, 245), font=f_body)
 
     # Overlay already-locked footprints & mounting holes inside board outline
     for fp in board.get_footprints():
@@ -1115,24 +1270,26 @@ def render_floorplan_plan(max_size: int = 1200) -> list[Any]:
             continue
         cx, cy = to_px(px, py)
         if is_mh:
-            draw.ellipse([cx - 8, cy - 8, cx + 8, cy + 8], outline=(56, 224, 255, 240), width=2)
-            draw.text((cx + 10, cy - 5), ref, fill=(125, 211, 252, 235))
+            draw.ellipse([cx - 9, cy - 9, cx + 9, cy + 9], fill=(14, 116, 144, 90), outline=(56, 224, 255, 245), width=2)
+            draw.text((cx + 12, cy - 7), ref, fill=(125, 211, 252, 245), font=f_body)
         else:
-            draw.rectangle([cx - 6, cy - 6, cx + 6, cy + 6], fill=(250, 204, 21, 190), outline=(254, 240, 138, 255), width=1)
-            draw.text((cx + 8, cy - 5), f"{ref}*", fill=(254, 240, 138, 240))
+            draw.rectangle([cx - 6, cy - 6, cx + 6, cy + 6], fill=(250, 204, 21, 210), outline=(254, 240, 138, 255), width=1)
+            draw.text((cx + 9, cy - 7), f"{ref}*", fill=(254, 240, 138, 245), font=f_body)
 
     # Header & Footer status bar
     f_status = str(feas.get("status", "ok")).upper()
     s_col = (52, 211, 153, 255) if f_status == "OK" else ((251, 191, 36, 255) if f_status == "WARNINGS" else (248, 113, 113, 255))
     draw.text(
-        (margin, 10),
-        f"FLOORPLAN v{plan.get('version', 1)} — {plan.get('board', 'PCB')} ({bw}x{bh} mm, {plan.get('stackup', '2L')})",
+        (margin, 14),
+        f"FLOORPLAN v{plan.get('version', 1)} - {plan.get('board', 'PCB')} ({bw}x{bh} mm, {plan.get('stackup', '2L')})",
         fill=(241, 245, 249, 255),
+        font=f_hdr,
     )
     draw.text(
-        (margin, img_h - footer_h + 14),
+        (margin, img_h - footer_h + 16),
         f"Feasibility: {f_status} | Coverage: {feas.get('coverage_pct', 0)}% | Zones: {len(plan.get('zones') or [])} | Phases: {len(plan.get('phases') or [])} | * = locked anchor",
         fill=s_col,
+        font=f_body,
     )
 
     renders_dir = REPO_ROOT / ".renders"

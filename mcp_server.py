@@ -21,6 +21,7 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer
 
 from tools import ALL_TOOLS
+from tools.planning import PLANNING_SAFE_TOOLS, get_plan_mode_state
 from tools.sch_guard import SchematicGuardError, check_schematic_writable, guard_error_payload
 from tools.snapshots import (
     MUTATING_KICAD_TOOLS,
@@ -108,6 +109,21 @@ def _wrap_with_journal(fn: Callable) -> Callable:
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        # Hard read-only lock when Board Planning Mode is active (prevents accidental copper/footprint/schematic edits).
+        if fn.__name__ not in PLANNING_SAFE_TOOLS and get_plan_mode_state().get("active"):
+            return json.dumps(
+                {
+                    "status": "blocked_in_plan_mode",
+                    "tool": fn.__name__,
+                    "error": (
+                        f"Board Planning Mode is active (read-only): `{fn.__name__}` cannot modify the board or schematic "
+                        f"until the user approves and switches out of Plan Mode. Use `analyze_board_for_planning`, "
+                        f"`save_board_plan`, `render_floorplan_plan`, `preview_floorplan_overlay`, or read-only inspection/"
+                        f"highlighting tools while planning."
+                    ),
+                },
+                indent=2,
+            )
         before_sch = capture_schematic_snapshot() if is_sch else {}
         sch_notes: list[str] = []
         if is_sch and _writes_schematic_now(fn, args, kwargs):

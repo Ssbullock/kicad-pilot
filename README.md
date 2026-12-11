@@ -1,6 +1,6 @@
 # KiCad Pilot
 
-**An 87-tool KiCad 9/10 MCP Engineering Harness + Native Docked `AI Chat` Plugin for PCB & Schematic Editors.**
+**A 99-tool KiCad 9/10 MCP Engineering Harness + Native Docked `AI Chat` Plugin for PCB & Schematic Editors.**
 
 Plug KiCad directly into **Claude Code**, **Cursor**, **OpenAI Codex**, **Antigravity**, or any MCP-compatible AI workflow — or use the built-in native docked **AI Chat** panel right inside KiCad's PCB Editor and Schematic Editor with Cursor-style **Accept / Reject** review diffs.
 
@@ -32,7 +32,7 @@ Select a routed channel and replicate its exact placement, trace widths, layers,
 
 ## Highlights
 
-- **Pure KiCad IPC MCP Server (`--mcp-only` = Zero SWIG):** `mcp_server.py` and all 87 tools run purely over the KiCad 9/10 IPC API (`kicad-python`) + `kicad-cli` with **zero `pcbnew` / SWIG dependency**. *(See [Architecture & KiCad API Notes](#architecture--kicad-api-notes) below regarding the optional docked UI plugin.)*
+- **Pure KiCad IPC MCP Server (`--mcp-only` = Zero SWIG):** `mcp_server.py` and all 99 tools run purely over the KiCad 9/10 IPC API (`kicad-python`) + `kicad-cli` with **zero `pcbnew` / SWIG dependency**, compatible with both `mcp` 1.x and 2.x. *(See [Architecture & KiCad API Notes](#architecture--kicad-api-notes) below regarding the optional docked UI plugin.)*
 - **Non-Destructive Live IPC Editing:** Every PCB edit happens live in KiCad RAM via the KiCad 9/10 IPC API (`kicad-python`). Tools never overwrite your saved `.kicad_pcb` on disk — `Cmd+Z` / `Ctrl+Z` and **Discard Changes** always work cleanly.
 - **Hardened Local Backend & Least-Privilege Agent Execution:** Strict `Host` allowlist (anti-DNS-rebinding), `Origin`/`Referer`/`Sec-Fetch-Site` enforcement (anti-CSRF), race-safe `0600` session token (`X-KiCad-Pilot-Token`, zero cookies on `127.0.0.1`), attachment path confinement + upload size caps, and sandboxed least-privilege CLI flags (no `--dangerously-skip-permissions` by default).
 - **Native Docked `AI Chat` Panel (PCB + Schematic):** Embeds a native WebView dock pane inside KiCad's `wxAuiManager` that auto-docks in both **PCB Editor** and **Schematic Editor**, syncs live selection pills, supports `@mentions` (footprints, nets, `@DRC`, `@unrouted`), screenshot capture/paste, Stop/Cancel generation (`■`), and dark/light theme matching.
@@ -42,12 +42,15 @@ Select a routed channel and replicate its exact placement, trace widths, layers,
   - **Accept / Reject / Accept All / Reject All** with atomic pre-turn snapshots.
   - Color-coded MCU pin-swap diffs with staged `.kicad_sch` writes (zero schematic disk writes until **Accept**) and an inline cropped vector **SVG** before/after preview lightbox.
   - Automatic **Discard Changes** reconciliation when closing a board without saving.
-- **Closed-Loop Human-Style Routing & Channel Replication:**
-  - **3-Stage `move_group_and_reroute`:** Slides/extends traces planarly first, locally rips only collided windows, preserves original track widths and coupled differential pairs, and reports live `drc_delta`.
+- **Closed-Loop Human-Style Routing, Tuning & Channel Replication:**
+  - **High-Speed Atomic Batch & Context Tools:** `inspect_subcircuit_context` gathers footprint, pad, net, and corridor context in 1 call; `route_segments_batch` and `add_schematic_wires_batch` commit multi-net routes/wires atomically with exact rotated pad OBB collision checking.
+  - **3-Stage `move_group_and_reroute`:** Slides/extends traces planarly first, locally rips only collided windows, preserves original track widths, stationary vias, and coupled differential pairs, and reports live `drc_delta`.
   - **True Copper-Cloning `replicate_channel`:** Clones exact internal channel tracks, widths, layers, and vias, automatically stacks off-board target channels inside `Edge.Cuts`, taps power buses locally at exact bus width, and routes remaining signal nets.
   - **Off-Board Ratsnest Placement (`place_offboard_parts`):** Pulls off-board footprints inside `Edge.Cuts` near their ratsnest gravity centers while avoiding existing courtyards and keepout zones.
-  - **Obstacle X-Ray & Blocker Shove (`diagnose_unrouted_net` + `autoroute_nets`):** Inspects blocking traces/vias and open 2-layer via-escape sites, automatically shoves blocking traces or inserts short escape stubs + vias to reach zero airwires.
-- **Datasheet-First Co-Design:** Automatically fetches and caches official component PDF datasheets (`<project>/datasheets/` + `~/.kicad-mcp/datasheets/`), extracts strapping/ADC/USB/keepout constraints, and protects critical MCU pins during scoped pin-swapping.
+  - **Obstacle X-Ray, Blocker Shove & Diff-Pair Tuning (`diagnose_unrouted_net`, `autoroute_nets`, `autoroute_diff_pairs`, `tune_trace_length`):** Inspects blocking traces/vias and open 2-layer via-escape sites, shoves blocking traces or inserts clean escape stubs + vias, routes Dubins coupled diff pairs, and inserts obstacle-/pair-aware single-sided length-matching meanders.
+  - **Collision- & Keepout-Safe Power Integrity (`add_copper_pour`, `add_keepout_zone`, `stitch_gnd_vias`, `fix_gnd_islands_and_thermals`, `resize_net_tracks_and_vias`):** Multi-layer track/pad/NPTH/keepout-aware GND stitching with automatic board-rule via clamping, uniform board distribution, thermal/island repair, and automatic zone refills.
+- **Datasheet-First Co-Design:** Automatically fetches and caches official component PDF datasheets (`<project>/datasheets/` + `~/.kicad-mcp/datasheets/`), extracts strapping/ADC1/USB/keepout constraints (with net-name lock fallback on PCB-only boards), and scopes schematic sync strictly to the active board's `.kicad_sch` and hierarchical sub-sheets.
+- **Interactive Floorplanning & Plan Mode:** `analyze_board_for_planning`, `save_board_plan`, `render_floorplan_plan`, and `preview_floorplan_overlay` support structured multi-phase board planning before copper edits.
 - **Built-In Spatial Vision & 3D Rendering:** Renders `[0..100]` UV-gridded board views with DRC hotspots directly from live IPC (pure Pillow, zero external dependencies) plus photorealistic 3D views via `kicad-cli`.
 
 ---
@@ -104,7 +107,7 @@ cd kicad-pilot
 
 ## Plug `kicad-pilot` MCP into Your Own Workflow
 
-You can use the 87-tool MCP server directly inside any MCP client — with or without the docked KiCad plugin.
+You can use the 99-tool MCP server directly inside any MCP client — with or without the docked KiCad plugin.
 
 ### Claude Code
 
@@ -137,18 +140,19 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 
 ---
 
-## Tool Suite (87 MCP Tools)
+## Tool Suite (99 MCP Tools)
 
 | Category | Count | Tools |
 | --- | :---: | --- |
-| **Placement & Channel Replication** | 13 | `get_board_summary`, `get_selected_footprints`, `find_footprints`, `get_net_connections`, `select_footprints`, `lock_footprints`, `move_footprints`, `move_with_connected_tracks`, `place_near_pin`, `place_offboard_parts`, `replicate_channel`, `align_and_distribute`, `snap_components_near` |
-| **Routing & Rules** | 12 | `get_net_classes`, `set_net_class`, `get_tracks_and_vias`, `resize_net_tracks_and_vias`, `route_net_segments`, `add_vias`, `push_tracks_and_vias`, `delete_tracks_and_vias`, `measure_net_length`, `check_diff_pair_skew`, `apply_teardrops`, `round_tracks` |
+| **Placement & Channel Replication** | 15 | `get_board_summary`, `get_selected_footprints`, `find_footprints`, `get_net_connections`, `inspect_subcircuit_context`, `select_footprints`, `select_tracks`, `lock_footprints`, `move_footprints`, `move_with_connected_tracks`, `place_near_pin`, `place_offboard_parts`, `replicate_channel`, `align_and_distribute`, `snap_components_near` |
+| **Routing & Rules** | 13 | `get_net_classes`, `set_net_class`, `get_tracks_and_vias`, `resize_net_tracks_and_vias`, `route_net_segments`, `route_segments_batch`, `add_vias`, `push_tracks_and_vias`, `delete_tracks_and_vias`, `measure_net_length`, `check_diff_pair_skew`, `apply_teardrops`, `round_tracks` |
 | **Rust A\* & Diff-Pair Autorouting** | 5 | `get_unrouted_nets`, `diagnose_unrouted_net`, `autoroute_nets`, `autoroute_diff_pairs`, `move_group_and_reroute` |
-| **Zones, Keepouts, Edge.Cuts & 3D** | 11 | `get_board_outline`, `set_board_outline`, `add_board_cutout`, `add_keepout_zone`, `add_copper_pour`, `refill_zones`, `delete_zones`, `stitch_gnd_vias`, `inspect_3d_models`, `find_missing_3d_models`, `set_3d_model` |
+| **Zones, Keepouts, Edge.Cuts & 3D** | 13 | `get_board_outline`, `get_zones`, `set_board_outline`, `add_board_cutout`, `add_keepout_zone`, `add_copper_pour`, `refill_zones`, `fix_gnd_islands_and_thermals`, `delete_zones`, `stitch_gnd_vias`, `inspect_3d_models`, `find_missing_3d_models`, `set_3d_model` |
 | **PCB Polish & Fabrication** | 8 | `flip_footprints`, `swap_tracks_layer_with_vias`, `set_values_visibility`, `move_reference_text`, `tidy_silkscreen`, `tune_trace_length`, `fanout_ic`, `export_jlcpcb_fab` |
-| **Schematic Authoring & Duplication** | 6 | `duplicate_schematic_circuit`, `move_schematic_circuit`, `delete_schematic_items`, `add_schematic_symbol`, `add_schematic_wire_and_label`, `rename_schematic_net_labels` |
+| **Schematic Authoring & Duplication** | 7 | `duplicate_schematic_circuit`, `move_schematic_circuit`, `delete_schematic_items`, `add_schematic_symbol`, `add_schematic_wire_and_label`, `add_schematic_wires_batch`, `rename_schematic_net_labels` |
 | **Schematic Inspection & ERC** | 5 | `get_schematic_summary`, `inspect_schematic_part`, `find_schematic_pcb_mismatches`, `update_schematic_symbol_property`, `run_schematic_erc` |
 | **Spatial Vision & 3D Rendering** | 6 | `inspect_spatial_map`, `inspect_region`, `propose_sections`, `run_live_drc`, `render_board_view`, `render_3d_view` |
+| **Board Floorplanning & Plan Mode** | 6 | `analyze_board_for_planning`, `save_board_plan`, `get_board_plan`, `update_plan_phase`, `render_floorplan_plan`, `preview_floorplan_overlay` |
 | **Design Review Audits** | 5 | `audit_decoupling`, `audit_pullups_and_buses`, `audit_power_rails`, `audit_bom_health`, `inspect_pin_sides` |
 | **Datasheet Discovery & Constraints** | 3 | `get_component_datasheet`, `get_mcu_pin_constraints`, `sync_project_datasheets` |
 | **Spatial Congestion & Packing** | 3 | `check_routing_congestion`, `pack_cluster`, `simplify_traces` |
@@ -174,7 +178,7 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 ┌───────────────▼──────────────┐   ┌───────────▼───────────┐
 │ server.py + ui.html          │   │ mcp_server.py         │
 │ • BYO Agent Switcher         ├──►│ (kicad-pilot, stdio)  │
-│ • Least-Privilege CLI Mode   │   │ • 87 Engineering Tools│
+│ • Least-Privilege CLI Mode   │   │ • 99 Engineering Tools│
 │ • Review Changes + SVG Diff  │   │ • Atomic Snapshots    │
 │ • Live @mentions & Stop (■)  │   │ • Rust A* Autorouter  │
 └──────────────────────────────┘   │ • kicad-cli DRC/ERC   │
@@ -182,7 +186,7 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 ```
 
 ### Pure IPC vs. SWIG (`pcbnew`) Separation
-- **`mcp_server.py` + all 87 tools (`tools/*.py`):** 100% pure KiCad 9/10 **IPC API** (`kicad-python` / `kipy`) + `kicad-cli` — **completely free of SWIG (`pcbnew`)**. If you want a strictly SWIG-free setup, install with `./install.sh --mcp-only` and connect `kicad-pilot` directly to Claude Code, Cursor, or Codex.
+- **`mcp_server.py` + all 99 tools (`tools/*.py`):** 100% pure KiCad 9/10 **IPC API** (`kicad-python` / `kipy`) + `kicad-cli` — **completely free of SWIG (`pcbnew`)**. If you want a strictly SWIG-free setup, install with `./install.sh --mcp-only` and connect `kicad-pilot` directly to Claude Code, Cursor, or Codex.
 - **`plugin/kicad_ai_chat_plugin.py` (optional docked UI):** Imports `pcbnew` (`pcbnew.ActionPlugin`, `pcbnew.GetBoard()`) solely because KiCad 9/10's IPC plugin API does not yet expose an in-process `wxAuiManager` dockable WebView pane hook. Once KiCad IPC adds native UI docking panes, this bridge can drop `pcbnew` completely.
 
 ---
@@ -234,8 +238,7 @@ Schematic tools edit `.kicad_sch` on disk, while KiCad's Schematic Editor keeps 
 ## Running Tests
 
 ```bash
-.venv/bin/python tests/test_crash_and_discard.py
-.venv/bin/python tests/test_security.py
+.venv/bin/python -m pytest -q tests/
 ```
 
 ---

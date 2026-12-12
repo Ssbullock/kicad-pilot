@@ -1368,12 +1368,12 @@ def route_segments_batch(
             - `diameter_mm` (float, optional): Outer diameter in mm (default `0.6`).
             - `drill_mm` (float, optional): Drill diameter in mm (default `0.3`).
         check_collisions: Verify every segment & via against foreign copper on live board (default True).
-        clearance_mm: Optional clearance override in mm (default: project DRC floor).
+        clearance_mm: Optional minimum clearance in mm; per-net-pair net class and `.kicad_dru` clearances still apply.
         abort_on_collision: If True (default), refuse the entire batch if any collision is found.
         refill_zones: If True, refill copper pours after committing.
     """
     from tools.autoroute import _pt_seg_dist, _seg_seg_clearance_ok
-    from tools.design_rules import load_project_rules_dict, resolve_net_rule
+    from tools.design_rules import load_project_rules_dict, net_pair_clearance_mm, resolve_net_rule
     from tools.ipc_client import normalize_net_name
 
     if not routes and not vias:
@@ -1384,6 +1384,14 @@ def route_segments_batch(
     proj_rules = full_proj_rules.get("rules", {})
     eff_clr = float(clearance_mm) if clearance_mm is not None else max(float(proj_rules.get("min_clearance_mm", 0.2)), 0.15)
     eff_hole_clr = max(float(proj_rules.get("min_hole_clearance_mm", 0.25)), eff_clr)
+    pair_clr: dict[tuple[str, str], float] = {}
+
+    def _clr(na: str, nb: str) -> float:
+        """Per-pair clearance (net classes + .kicad_dru rules); an explicit `clearance_mm` still acts as a minimum."""
+        key = (na, nb) if na <= nb else (nb, na)
+        if key not in pair_clr:
+            pair_clr[key] = max(float(clearance_mm or 0.0), net_pair_clearance_mm(full_proj_rules, na, nb))
+        return pair_clr[key]
 
     # Pre-resolve all nets & build track/via items
     created_tracks: list[tuple[Track, str, int, float, float, float, float, float]] = []
@@ -1508,11 +1516,11 @@ def route_segments_batch(
         for t_idx, (_tr, nk, lid, sx, sy, ex, ey, hw) in enumerate(created_tracks):
             for tn, tlid, tsx, tsy, tex, tey, thw in ex_tracks:
                 if tlid == lid and tn != nk:
-                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (tsx, tsy), (tex, tey), hw + thw + eff_clr):
+                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (tsx, tsy), (tex, tey), hw + thw + _clr(nk, tn)):
                         collisions.append({"kind": "track_vs_track", "route_seg": t_idx, "net": nk, "blocker_net": tn})
                         break
             for vn, ovx, ovy, ovr in ex_vias:
-                if vn != nk and _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) < (hw + ovr + eff_clr):
+                if vn != nk and _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) < (hw + ovr + _clr(nk, vn)):
                     collisions.append({"kind": "track_vs_via", "route_seg": t_idx, "net": nk, "blocker_net": vn})
                     break
             for pn, fref, pnum, plid, px, py, hx, hy, dr, p_deg, is_npth in ex_pads:
@@ -1522,7 +1530,7 @@ def route_segments_batch(
                     if _pt_seg_dist(px, py, sx, sy, ex, ey) < (hw + dr + eff_hole_clr):
                         collisions.append({"kind": "track_vs_npth", "route_seg": t_idx, "net": nk, "blocker": f"{fref}.{pnum}"})
                         break
-                elif pn != nk and (seg_to_obb_dist(sx, sy, ex, ey, px, py, hx, hy, p_deg) - hw) < eff_clr:
+                elif pn != nk and (seg_to_obb_dist(sx, sy, ex, ey, px, py, hx, hy, p_deg) - hw) < _clr(nk, pn):
                     collisions.append({"kind": "track_vs_pad", "route_seg": t_idx, "net": nk, "blocker": f"{fref}.{pnum}[{pn}]"})
                     break
 
@@ -1530,26 +1538,26 @@ def route_segments_batch(
             for o_idx in range(t_idx + 1, len(created_tracks)):
                 _otr, onk, olid, osx, osy, oex, oey, ohw = created_tracks[o_idx]
                 if olid == lid and onk != nk:
-                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (osx, osy), (oex, oey), hw + ohw + eff_clr):
+                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (osx, osy), (oex, oey), hw + ohw + _clr(nk, onk)):
                         collisions.append({"kind": "intra_batch_track_vs_track", "route_seg": t_idx, "other_seg": o_idx, "net": nk, "blocker_net": onk})
                         break
             for v_idx2, (_ov, onk, ovx, ovy, ovr, _ovdr) in enumerate(created_vias):
-                if onk != nk and _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) < (hw + ovr + eff_clr):
+                if onk != nk and _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) < (hw + ovr + _clr(nk, onk)):
                     collisions.append({"kind": "intra_batch_track_vs_via", "route_seg": t_idx, "via": v_idx2, "net": nk, "blocker_net": onk})
                     break
 
         for v_idx, (_v, nk, vx, vy, vr, vdr) in enumerate(created_vias):
             for v_idx2 in range(v_idx + 1, len(created_vias)):
                 _ov, onk, ovx, ovy, ovr, _ovdr = created_vias[v_idx2]
-                if onk != nk and math.hypot(vx - ovx, vy - ovy) < (vr + ovr + eff_clr):
+                if onk != nk and math.hypot(vx - ovx, vy - ovy) < (vr + ovr + _clr(nk, onk)):
                     collisions.append({"kind": "intra_batch_via_vs_via", "via": v_idx, "other_via": v_idx2, "net": nk, "blocker_net": onk})
                     break
             for tn, _tlid, tsx, tsy, tex, tey, thw in ex_tracks:
-                if tn != nk and _pt_seg_dist(vx, vy, tsx, tsy, tex, tey) < (vr + thw + eff_clr):
+                if tn != nk and _pt_seg_dist(vx, vy, tsx, tsy, tex, tey) < (vr + thw + _clr(nk, tn)):
                     collisions.append({"kind": "via_vs_track", "via": v_idx, "net": nk, "blocker_net": tn})
                     break
             for vn, ovx, ovy, ovr in ex_vias:
-                if vn != nk and math.hypot(vx - ovx, vy - ovy) < (vr + ovr + eff_clr):
+                if vn != nk and math.hypot(vx - ovx, vy - ovy) < (vr + ovr + _clr(nk, vn)):
                     collisions.append({"kind": "via_vs_via", "via": v_idx, "net": nk, "blocker_net": vn})
                     break
             for pn, fref, pnum, _plid, px, py, hx, hy, dr, p_deg, is_npth in ex_pads:
@@ -1557,7 +1565,7 @@ def route_segments_batch(
                     if math.hypot(vx - px, vy - py) < (vr + dr + eff_hole_clr):
                         collisions.append({"kind": "via_vs_npth", "via": v_idx, "net": nk, "blocker": f"{fref}.{pnum}"})
                         break
-                elif pn != nk and (pt_to_obb_dist(vx, vy, px, py, hx, hy, p_deg) - vr) < eff_clr:
+                elif pn != nk and (pt_to_obb_dist(vx, vy, px, py, hx, hy, p_deg) - vr) < _clr(nk, pn):
                     collisions.append({"kind": "via_vs_pad", "via": v_idx, "net": nk, "blocker": f"{fref}.{pnum}[{pn}]"})
                     break
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import heapq
 import json
 import math
+import re
+import time
 from typing import Any
 
 from kipy.board_types import ArcTrack, FootprintInstance, LockedState, Track
@@ -2688,6 +2690,8 @@ def place_offboard_parts(
     route_after: bool = False,
     refill_zones: bool = True,
     region_box_mm: list[float] | None = None,
+    optimize_rotation: bool = True,
+    defer_test_points: bool = True,
 ) -> str:
     """Automatically place off-board / ratsnest footprints onto open board space inside Edge.Cuts using ratsnest gravity.
 
@@ -2703,6 +2707,10 @@ def place_offboard_parts(
         route_after: If True, runs `autoroute_nets` on the newly placed parts' non-power signal nets after placing.
         refill_zones: If True, refills copper zones after placing/routing (default True).
         region_box_mm: Optional [x0, y0, x1, y1] mm zone box constraining placement to a planned floorplan region.
+        optimize_rotation: After placing, run `optimize_orientations` on the just-placed parts (fixes backwards
+            2-pin parts and swapped pull-up pairs) and include its summary (default True).
+        defer_test_points: Skip TP* footprints (reported as `deferred_test_points`); place them after routing
+            with `place_test_points` so they don't block routing corridors (default True).
     """
     import math
     import re
@@ -2755,11 +2763,28 @@ def place_offboard_parts(
             if not (pos_in and ctr_in):
                 targets.append(fp)
 
+    deferred_tps: list[str] = []
+    if defer_test_points:
+        kept = []
+        for fp in targets:
+            r_ = fp.reference_field.text.value if fp.reference_field else ""
+            if _is_test_point_ref(r_):
+                deferred_tps.append(r_)
+            else:
+                kept.append(fp)
+        targets = kept
+    tp_hint = (
+        "Test points deferred: route the board first, then call place_test_points() to drop them into open "
+        "space next to their net's copper with a short stub."
+    ) if deferred_tps else None
+
     if not targets:
         return json.dumps({
             "status": "ok",
             "placed": [],
-            "note": "No off-board footprints found.",
+            "note": "No off-board footprints found." if not deferred_tps else "Only test points were off-board; deferred.",
+            "deferred_test_points": deferred_tps,
+            "deferred_hint": tp_hint,
             "missing": missing,
             "board_edge_bbox_mm": [round(bx0, 3), round(by0, 3), round(bx1, 3), round(by1, 3)],
         })
@@ -3063,9 +3088,28 @@ def place_offboard_parts(
             placed_recs.append(rec)
 
     zones_refilled = False
+    orient_rep: dict[str, Any] | None = None
     if updated_fps:
         with live_commit(board, f"KiCad Pilot: place {len(updated_fps)} off-board ratsnest part(s)"):
             board.update_items(updated_fps)
+        if optimize_rotation:
+            try:
+                full = _optimize_orientations_core(
+                    board,
+                    refs=[r["ref"] for r in placed_recs],
+                    include_swaps=True,
+                    commit_message="KiCad Pilot: optimize orientations of placed parts",
+                )
+                orient_rep = _orientation_summary(full)
+                rot_by_ref = {c["ref"]: c for c in full.get("changes", [])}
+                for rec in placed_recs:
+                    ch = rot_by_ref.get(rec["ref"])
+                    if ch:
+                        rec["rotation_deg"] = ch.get("new_rot", rec["rotation_deg"])
+                        if ch.get("new_pos_mm"):
+                            rec["pos_mm"] = ch["new_pos_mm"]
+            except Exception as exc:  # never fail placement because of the optimizer
+                orient_rep = {"error": f"optimize_orientations failed: {exc}"}
         if refill_zones:
             try:
                 if board.get_zones():
@@ -3084,6 +3128,9 @@ def place_offboard_parts(
             "placed_count": len(placed_recs),
             "placed": placed_recs,
             "missing": missing,
+            "orientation_optimization": orient_rep,
+            "deferred_test_points": deferred_tps,
+            "deferred_hint": tp_hint,
             "zones_refilled": zones_refilled,
             "route_after": route_rep,
             "undoable": True,
@@ -3281,6 +3328,1107 @@ def inspect_subcircuit_context(
     )
 
 
+# ---------------------------------------------------------------------------
+# Orientation / pair-swap optimizer + deferred test-point placement
+# ---------------------------------------------------------------------------
+
+try:  # numpy is optional: every hot loop has a pure-Python fallback
+    import numpy as _np  # type: ignore
+except Exception:  # pragma: no cover - numpy is a hard dep in practice
+    _np = None
+
+_TP_REF_RE = re.compile(r"^TP\d*$|^TP\d", re.IGNORECASE)
+_REF_PREFIX_RE = re.compile(r"^[A-Za-z_]+")
+# Ref prefixes that are safe to auto-rotate (passives, discretes, small regulators). Connectors,
+# switches, mounting holes etc. carry mechanical intent and are only rotated when explicitly listed.
+_ORIENT_PREFIXES = {"R", "C", "D", "F", "L", "FB", "Q", "U", "Y", "LED", "Z", "ZD", "TVS", "RN", "VR", "RV", "X"}
+_ORIENT_CROSS_PENALTY_MM = 5.0
+_ORIENT_PLANE_NET_WEIGHT = 0.25
+
+
+def _is_test_point_ref(ref: str) -> bool:
+    return bool(ref) and bool(_TP_REF_RE.match(ref.strip()))
+
+
+def _fp_is_locked(fp) -> bool:
+    lk = getattr(fp, "locked", False)
+    if isinstance(lk, bool):
+        return lk
+    try:
+        return int(lk) == int(LockedState.LS_LOCKED)
+    except Exception:
+        return bool(lk)
+
+
+def _segments_properly_cross(
+    p1: tuple[float, float], p2: tuple[float, float], q1: tuple[float, float], q2: tuple[float, float], eps: float = 1e-6
+) -> bool:
+    """True when two segments cross at an interior point (touching / shared endpoints / colinear do NOT count)."""
+
+    def _ccw(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    d1, d2 = _ccw(p1, p2, q1), _ccw(p1, p2, q2)
+    d3, d4 = _ccw(q1, q2, p1), _ccw(q1, q2, p2)
+    return ((d1 > eps and d2 < -eps) or (d1 < -eps and d2 > eps)) and ((d3 > eps and d4 < -eps) or (d3 < -eps and d4 > eps))
+
+
+def _count_airwire_crossings(wires: list[tuple[str, tuple[float, float], tuple[float, float]]]) -> int:
+    """Count crossings between airwires of *different* nets. wires: [(net, (x1, y1), (x2, y2)), ...]."""
+    n = 0
+    for i in range(len(wires)):
+        ni, a1, a2 = wires[i]
+        for j in range(i + 1, len(wires)):
+            nj, b1, b2 = wires[j]
+            if ni == nj:
+                continue
+            if max(a1[0], a2[0]) < min(b1[0], b2[0]) or max(b1[0], b2[0]) < min(a1[0], a2[0]):
+                continue
+            if max(a1[1], a2[1]) < min(b1[1], b2[1]) or max(b1[1], b2[1]) < min(a1[1], a2[1]):
+                continue
+            if _segments_properly_cross(a1, a2, b1, b2):
+                n += 1
+    return n
+
+
+def _cross_count_vs_arrays(x1, y1, x2, y2, net_id, OX1, OY1, OX2, OY2, ONET) -> int:
+    """Count proper crossings of segment (x1,y1)-(x2,y2) against an array bundle of other segments (diff nets only)."""
+    if OX1 is None or len(OX1) == 0:
+        return 0
+    eps = 1e-6
+    if _np is not None:
+        d1 = (x2 - x1) * (OY1 - y1) - (y2 - y1) * (OX1 - x1)
+        d2 = (x2 - x1) * (OY2 - y1) - (y2 - y1) * (OX2 - x1)
+        d3 = (OX2 - OX1) * (y1 - OY1) - (OY2 - OY1) * (x1 - OX1)
+        d4 = (OX2 - OX1) * (y2 - OY1) - (OY2 - OY1) * (x2 - OX1)
+        m = (((d1 > eps) & (d2 < -eps)) | ((d1 < -eps) & (d2 > eps))) & (
+            ((d3 > eps) & (d4 < -eps)) | ((d3 < -eps) & (d4 > eps))
+        )
+        m &= ONET != net_id
+        return int(m.sum())
+    n = 0
+    for k in range(len(OX1)):
+        if ONET[k] == net_id:
+            continue
+        if _segments_properly_cross((x1, y1), (x2, y2), (OX1[k], OY1[k]), (OX2[k], OY2[k])):
+            n += 1
+    return n
+
+
+def _pt_seg_dist_vec(px: float, py: float, SX, SY, EX, EY):
+    """Vectorized point->segment distances (numpy) or list fallback."""
+    if _np is not None:
+        vx, vy = EX - SX, EY - SY
+        l2 = vx * vx + vy * vy
+        with _np.errstate(divide="ignore", invalid="ignore"):
+            t = _np.where(l2 > 1e-12, ((px - SX) * vx + (py - SY) * vy) / _np.where(l2 > 1e-12, l2, 1.0), 0.0)
+        t = _np.clip(t, 0.0, 1.0)
+        return _np.hypot(px - (SX + t * vx), py - (SY + t * vy))
+    return [_pt_seg_dist_mm(px, py, SX[i], SY[i], EX[i], EY[i]) for i in range(len(SX))]
+
+
+def _arr(vals: list[float]):
+    return _np.asarray(vals, dtype=float) if _np is not None else list(vals)
+
+
+def _side_bits(sides: set[str]) -> int:
+    return (1 if "F.Cu" in sides else 0) | (2 if "B.Cu" in sides else 0)
+
+
+def _optimize_orientations_core(
+    board,
+    refs: list[str] | None = None,
+    region_box_mm: list[float] | None = None,
+    include_swaps: bool = True,
+    dry_run: bool = False,
+    max_parts: int = 200,
+    max_pads: int = 3,
+    any_prefix: bool = False,
+    commit_message: str = "KiCad Pilot: optimize orientations",
+) -> dict[str, Any]:
+    """Greedy 0/90/180/270 rotation + same-type pair-swap optimizer (see `optimize_orientations`)."""
+    t_start = time.perf_counter()
+    edge_bb = _get_board_edge_bbox(board)
+    max_pads = max(2, min(int(max_pads), 8))
+    refs_set = {r.strip() for r in refs} if refs else None
+    region = None
+    if region_box_mm is not None and len(region_box_mm) == 4:
+        region = (
+            min(region_box_mm[0], region_box_mm[2]),
+            min(region_box_mm[1], region_box_mm[3]),
+            max(region_box_mm[0], region_box_mm[2]),
+            max(region_box_mm[1], region_box_mm[3]),
+        )
+
+    # --- Net registry -----------------------------------------------------------------------
+    net_ids: dict[str, int] = {}
+
+    def _nid(name: str, empty_id: int) -> int:
+        if not name:
+            return empty_id
+        if name not in net_ids:
+            net_ids[name] = len(net_ids)
+        return net_ids[name]
+
+    plane_nets: set[str] = set()
+    try:
+        for z in board.get_zones():
+            try:
+                if hasattr(z, "is_rule_area") and z.is_rule_area():
+                    continue
+            except Exception:
+                pass
+            zn = z.net.name if getattr(z, "net", None) and z.net.name else ""
+            if zn:
+                plane_nets.add(zn)
+    except Exception:
+        pass
+
+    # --- Tracks / vias (fixed copper) ---------------------------------------------------------
+    trk_sx: list[float] = []
+    trk_sy: list[float] = []
+    trk_ex: list[float] = []
+    trk_ey: list[float] = []
+    trk_hw: list[float] = []
+    trk_net: list[int] = []
+    trk_side: list[int] = []
+    endpoints_by_net: dict[str, list[tuple[float, float]]] = {}
+    try:
+        tracks = list(board.get_tracks())
+    except Exception:
+        tracks = []
+    for tr in tracks:
+        if not isinstance(tr, Track) and not hasattr(tr, "start"):
+            continue
+        if isinstance(tr, ArcTrack):
+            continue
+        tn = tr.net.name if getattr(tr, "net", None) and tr.net.name else ""
+        try:
+            lname = board.get_layer_name(int(tr.layer))
+        except Exception:
+            lname = "F.Cu"
+        sx, sy, ex, ey = to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y)
+        trk_sx.append(sx)
+        trk_sy.append(sy)
+        trk_ex.append(ex)
+        trk_ey.append(ey)
+        trk_hw.append(to_mm(tr.width) * 0.5)
+        trk_net.append(_nid(tn, -3))
+        trk_side.append(1 if lname == "F.Cu" else (2 if lname == "B.Cu" else 0))
+        if tn:
+            endpoints_by_net.setdefault(tn, []).extend([(sx, sy), (ex, ey)])
+    via_x: list[float] = []
+    via_y: list[float] = []
+    via_r: list[float] = []
+    via_net: list[int] = []
+    try:
+        vias = list(board.get_vias())
+    except Exception:
+        vias = []
+    for v in vias:
+        vn = v.net.name if getattr(v, "net", None) and v.net.name else ""
+        via_x.append(to_mm(v.position.x))
+        via_y.append(to_mm(v.position.y))
+        try:
+            via_r.append(to_mm(v.diameter) * 0.5)
+        except Exception:
+            via_r.append(0.3)
+        via_net.append(_nid(vn, -3))
+        if vn:
+            endpoints_by_net.setdefault(vn, []).append((via_x[-1], via_y[-1]))
+    TSX, TSY, TEX, TEY = _arr(trk_sx), _arr(trk_sy), _arr(trk_ex), _arr(trk_ey)
+    THW, TNET, TSIDE = _arr(trk_hw), _arr(trk_net), _arr(trk_side)
+    VX, VY, VR, VNET = _arr(via_x), _arr(via_y), _arr(via_r), _arr(via_net)
+
+    # --- Parts ---------------------------------------------------------------------------------
+    parts: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for fp in board.get_footprints():
+        ref = fp.reference_field.text.value if fp.reference_field else ""
+        if not ref:
+            continue
+        px, py = to_mm(fp.position.x), to_mm(fp.position.y)
+        try:
+            bb = _fp_bbox_mm(board, fp)
+        except Exception:
+            bb = (px - 1.0, py - 1.0, px + 1.0, py + 1.0)
+        sides = _fp_copper_sides(board, fp)
+        pads: list[list[Any]] = []
+        for p in (fp.definition.pads if fp.definition else []):
+            pn = p.net.name if getattr(p, "net", None) and p.net.name else ""
+            try:
+                sz = p.padstack.copper_layers[0].size
+                pr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+            except Exception:
+                pr = 0.45
+            pads.append([to_mm(p.position.x), to_mm(p.position.y), max(pr, 0.2), pn])
+        if pads:
+            cx = 0.5 * (min(q[0] for q in pads) + max(q[0] for q in pads))
+            cy = 0.5 * (min(q[1] for q in pads) + max(q[1] for q in pads))
+        else:
+            cx, cy = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+        onboard = edge_bb is None or (edge_bb[0] <= cx <= edge_bb[2] and edge_bb[1] <= cy <= edge_bb[3])
+        try:
+            fp_name = str(fp.definition.id.name) if fp.definition and fp.definition.id else ""
+        except Exception:
+            fp_name = ""
+        prefix_m = _REF_PREFIX_RE.match(ref)
+        prefix = prefix_m.group(0).upper() if prefix_m else ""
+        parts.append(
+            {
+                "ref": ref,
+                "fp": fp,
+                "pos": (px, py),
+                "rot": float(fp.orientation.degrees),
+                "c": (cx, cy),
+                "pads": pads,
+                "bb": bb,
+                "sides": sides,
+                "sbits": _side_bits(sides),
+                "fp_name": fp_name,
+                "prefix": prefix,
+                "onboard": onboard,
+                "movable": False,
+            }
+        )
+
+    by_idx_ref = {p["ref"]: i for i, p in enumerate(parts)}
+    movable_idx: list[int] = []
+    for i, p in enumerate(parts):
+        ref = p["ref"]
+        if refs_set is not None and ref not in refs_set:
+            continue
+        reason = ""
+        n_pads = len([q for q in p["pads"]])
+        if _fp_is_locked(p["fp"]):
+            reason = "locked"
+        elif _is_test_point_ref(ref):
+            reason = "test_point"
+        elif not p["onboard"]:
+            reason = "off_board"
+        elif n_pads < 2 or n_pads > max_pads:
+            reason = f"pad_count_{n_pads}"
+        elif not any_prefix and p["prefix"] not in _ORIENT_PREFIXES:
+            reason = f"prefix_{p['prefix'] or '?'}"
+        elif (
+            refs_set is None
+            and p["prefix"] in ("L", "T")
+            and (p["bb"][2] - p["bb"][0]) * (p["bb"][3] - p["bb"][1]) >= 25.0
+        ):
+            reason = "large_magnetic"
+        elif region is not None and not (region[0] <= p["c"][0] <= region[2] and region[1] <= p["c"][1] <= region[3]):
+            reason = "outside_region"
+        else:
+            for x, y, r, pn in p["pads"]:
+                if any(math.hypot(x - ex, y - ey) <= r + 0.05 for ex, ey in endpoints_by_net.get(pn, ()) if pn):
+                    reason = "routed"
+                    break
+        if reason:
+            if refs_set is not None:
+                skipped.append({"ref": ref, "reason": reason})
+            continue
+        if len(movable_idx) >= max_parts:
+            skipped.append({"ref": ref, "reason": "max_parts"})
+            continue
+        p["movable"] = True
+        movable_idx.append(i)
+    if refs_set is not None:
+        for r in sorted(refs_set):
+            if r not in by_idx_ref:
+                skipped.append({"ref": r, "reason": "not_found"})
+
+    # --- Pads registry (onboard parts only) ----------------------------------------------------
+    PX: list[float] = []
+    PY: list[float] = []
+    P_part: list[int] = []
+    P_net: list[str] = []
+    part_pids: list[list[int]] = [[] for _ in parts]
+    net_pads: dict[str, list[int]] = {}
+    for k, p in enumerate(parts):
+        if not p["onboard"]:
+            continue
+        for q_i, (x, y, r, pn) in enumerate(p["pads"]):
+            gid = len(PX)
+            PX.append(x)
+            PY.append(y)
+            P_part.append(k)
+            P_net.append(pn)
+            part_pids[k].append(gid)
+            if pn and not pn.lower().startswith("unconnected-"):
+                net_pads.setdefault(pn, []).append(gid)
+    routable_nets = {n for n, ids in net_pads.items() if len({P_part[g] for g in ids}) >= 2}
+    _supply_re = re.compile(r"^(\+?\d+(\.\d+)?v.*|vcc.*|vdd.*|vin.*|vbus|gnd.*|vss)$", re.IGNORECASE)
+    for _n, _gids in net_pads.items():
+        if len(_gids) >= 6 or _supply_re.match(_n.strip()):
+            plane_nets.add(_n)
+    routable_pids = [g for n in routable_nets for g in net_pads[n]]
+
+    def _nearest(gid: int, override: dict[int, tuple[float, float]]) -> int | None:
+        net = P_net[gid]
+        if net not in routable_nets:
+            return None
+        x, y = override.get(gid, (PX[gid], PY[gid]))
+        me = P_part[gid]
+        best, best_d = None, float("inf")
+        for j in net_pads[net]:
+            if P_part[j] == me:
+                continue
+            jx, jy = override.get(j, (PX[j], PY[j]))
+            d = (jx - x) * (jx - x) + (jy - y) * (jy - y)
+            if d < best_d:
+                best_d, best = d, j
+        return best
+
+    target: dict[int, int] = {}
+    wires: dict[tuple[int, int], str] = {}
+
+    def _recompute_wires() -> None:
+        target.clear()
+        wires.clear()
+        for g in routable_pids:
+            j = _nearest(g, {})
+            if j is not None:
+                target[g] = j
+                wires[(min(g, j), max(g, j))] = P_net[g]
+
+    def _wire_weight(net: str) -> float:
+        return _ORIENT_PLANE_NET_WEIGHT if net in plane_nets else 1.0
+
+    def _global_totals() -> tuple[float, int, float]:
+        segs = [(n, (PX[a], PY[a]), (PX[b], PY[b])) for (a, b), n in wires.items()]
+        length = sum(_wire_weight(n) * math.hypot(p2[0] - p1[0], p2[1] - p1[1]) for n, p1, p2 in segs)
+        sig = [s for s in segs if s[0] not in plane_nets]
+        if _np is not None and len(sig) > 40:
+            OX1 = _np.array([s[1][0] for s in sig])
+            OY1 = _np.array([s[1][1] for s in sig])
+            OX2 = _np.array([s[2][0] for s in sig])
+            OY2 = _np.array([s[2][1] for s in sig])
+            ON = _np.array([_nid(s[0], -1) for s in sig])
+            cr2 = sum(
+                _cross_count_vs_arrays(s[1][0], s[1][1], s[2][0], s[2][1], _nid(s[0], -1), OX1, OY1, OX2, OY2, ON) for s in sig
+            )
+            crossings = cr2 // 2
+        else:
+            crossings = _count_airwire_crossings(sig)
+        return length + _ORIENT_CROSS_PENALTY_MM * crossings, crossings, length
+
+    # --- Part geometry under a candidate pose --------------------------------------------------
+    def _pose(k: int, tc: tuple[float, float], delta: float):
+        p = parts[k]
+        c0, c1 = p["c"]
+        new_pads = []
+        for x, y, r, pn in p["pads"]:
+            rx, ry = _rotate_offset_kicad(x - c0, y - c1, delta) if delta else (x - c0, y - c1)
+            new_pads.append((tc[0] + rx, tc[1] + ry, r, pn))
+        b = p["bb"]
+        corners = [
+            _rotate_offset_kicad(cx_ - c0, cy_ - c1, delta) if delta else (cx_ - c0, cy_ - c1)
+            for cx_, cy_ in ((b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3]))
+        ]
+        nbb = (
+            tc[0] + min(c[0] for c in corners),
+            tc[1] + min(c[1] for c in corners),
+            tc[0] + max(c[0] for c in corners),
+            tc[1] + max(c[1] for c in corners),
+        )
+        return new_pads, nbb
+
+    def _make_ctx(S: list[int]) -> dict[str, Any]:
+        s_set = set(S)
+        s_pids = {g for k in S for g in part_pids[k]}
+        inbound = [g for g, t in target.items() if g not in s_pids and t in s_pids]
+        others = [(a, b, n) for (a, b), n in wires.items() if a not in s_pids and b not in s_pids and n not in plane_nets]
+        obs = [
+            (j, parts[j]["bb"], parts[j]["sbits"])
+            for j in range(len(parts))
+            if j not in s_set and parts[j]["onboard"]
+        ]
+        ctx: dict[str, Any] = {"S": S, "s_pids": s_pids, "inbound": inbound, "obs": obs}
+        if others:
+            ctx["OX1"] = _arr([PX[a] for a, _b, _n in others])
+            ctx["OY1"] = _arr([PY[a] for a, _b, _n in others])
+            ctx["OX2"] = _arr([PX[b] for _a, b, _n in others])
+            ctx["OY2"] = _arr([PY[b] for _a, b, _n in others])
+            ctx["ON"] = _arr([_nid(n, -1) for _a, _b, n in others])
+        else:
+            ctx["OX1"] = ctx["OY1"] = ctx["OX2"] = ctx["OY2"] = ctx["ON"] = None
+        return ctx
+
+    def _cost(ctx: dict[str, Any], poses: dict[int, tuple[tuple[float, float], float]]) -> tuple[float, int]:
+        override: dict[int, tuple[float, float]] = {}
+        geoms: dict[int, tuple[list, tuple]] = {}
+        for k, (tc, d) in poses.items():
+            npads, nbb = _pose(k, tc, d)
+            geoms[k] = (npads, nbb)
+            for gid, (x, y, _r, _pn) in zip(part_pids[k], npads):
+                override[gid] = (x, y)
+        inc: dict[tuple[int, int], str] = {}
+        for g in ctx["s_pids"]:
+            j = _nearest(g, override)
+            if j is not None:
+                inc[(min(g, j), max(g, j))] = P_net[g]
+        for g in ctx["inbound"]:
+            t = target[g]
+            inc[(min(g, t), max(g, t))] = P_net[g]
+
+        def _xy(g: int) -> tuple[float, float]:
+            return override.get(g, (PX[g], PY[g]))
+
+        cost = 0.0
+        crossings = 0
+        inc_list = []
+        for (a, b), n in inc.items():
+            (x1, y1), (x2, y2) = _xy(a), _xy(b)
+            cost += _wire_weight(n) * math.hypot(x2 - x1, y2 - y1)
+            if n not in plane_nets:
+                nid = _nid(n, -1)
+                inc_list.append((n, (x1, y1), (x2, y2)))
+                crossings += _cross_count_vs_arrays(
+                    x1, y1, x2, y2, nid, ctx["OX1"], ctx["OY1"], ctx["OX2"], ctx["OY2"], ctx["ON"]
+                )
+        crossings += _count_airwire_crossings(inc_list)
+        cost += _ORIENT_CROSS_PENALTY_MM * crossings
+
+        # Courtyard overlap / Edge.Cuts / foreign copper penalties
+        S = list(poses.keys())
+        for idx_k, k in enumerate(S):
+            npads, nbb = geoms[k]
+            sb = parts[k]["sbits"]
+            boxes = [(o_bb, o_sb) for _j, o_bb, o_sb in ctx["obs"]]
+            boxes += [(geoms[k2][1], parts[k2]["sbits"]) for k2 in S[idx_k + 1:]]
+            for o_bb, o_sb in boxes:
+                if not (o_sb & sb):
+                    continue
+                ox = min(nbb[2], o_bb[2]) - max(nbb[0], o_bb[0]) - 0.05
+                oy = min(nbb[3], o_bb[3]) - max(nbb[1], o_bb[1]) - 0.05
+                if ox > 0 and oy > 0:
+                    cost += 50.0 + 30.0 * ox * oy
+            if edge_bb is not None:
+                excess = (
+                    max(0.0, edge_bb[0] - nbb[0])
+                    + max(0.0, edge_bb[1] - nbb[1])
+                    + max(0.0, nbb[2] - edge_bb[2])
+                    + max(0.0, nbb[3] - edge_bb[3])
+                )
+                if excess > 0.01:
+                    cost += 200.0 + 50.0 * excess
+            for x, y, r, pn in npads:
+                pnid = net_ids.get(pn, -1) if pn else -1
+                if trk_sx:
+                    dd = _pt_seg_dist_vec(x, y, TSX, TSY, TEX, TEY)
+                    if _np is not None:
+                        hits = (dd < (r + THW + 0.1)) & (TNET != pnid) & ((TSIDE.astype(int) & sb) > 0)
+                        cost += 40.0 * int(hits.sum())
+                    else:
+                        cost += 40.0 * sum(
+                            1
+                            for t in range(len(dd))
+                            if dd[t] < r + trk_hw[t] + 0.1 and trk_net[t] != pnid and (trk_side[t] & sb)
+                        )
+                if via_x:
+                    if _np is not None:
+                        vd = _np.hypot(VX - x, VY - y)
+                        cost += 40.0 * int(((vd < r + VR + 0.1) & (VNET != pnid)).sum())
+                    else:
+                        cost += 40.0 * sum(
+                            1
+                            for t in range(len(via_x))
+                            if math.hypot(via_x[t] - x, via_y[t] - y) < r + via_r[t] + 0.1 and via_net[t] != pnid
+                        )
+        return cost, crossings
+
+    changes: dict[str, dict[str, Any]] = {}
+
+    def _apply(k: int, tc: tuple[float, float], delta: float, gain: float, swapped_with: str | None = None) -> None:
+        p = parts[k]
+        npads, nbb = _pose(k, tc, delta)
+        c0, c1 = p["c"]
+        ox, oy = p["pos"][0] - c0, p["pos"][1] - c1
+        rx, ry = _rotate_offset_kicad(ox, oy, delta) if delta else (ox, oy)
+        rec = changes.setdefault(
+            p["ref"],
+            {"ref": p["ref"], "old_rot": round(p["rot"] % 360.0, 1), "old_pos_mm": [round(p["pos"][0], 3), round(p["pos"][1], 3)],
+             "swapped_with": None, "delta_cost_mm": 0.0, "_orig_pos": p["pos"], "_orig_rot": p["rot"]},
+        )
+        p["pos"] = (tc[0] + rx, tc[1] + ry)
+        p["rot"] = (p["rot"] + delta) % 360.0
+        p["c"] = tc
+        p["pads"] = [[x, y, r, pn] for x, y, r, pn in npads]
+        p["bb"] = nbb
+        for gid, (x, y, _r, _pn) in zip(part_pids[k], npads):
+            PX[gid], PY[gid] = x, y
+        rec["new_rot"] = round(p["rot"] % 360.0, 1)
+        rec["new_pos_mm"] = [round(p["pos"][0], 3), round(p["pos"][1], 3)]
+        rec["delta_cost_mm"] = round(rec["delta_cost_mm"] - gain, 3)
+        if swapped_with:
+            rec["swapped_with"] = swapped_with if rec["swapped_with"] in (None, swapped_with) else rec["swapped_with"]
+
+    _recompute_wires()
+    cost_before, cross_before, len_before = _global_totals()
+
+    # Candidate swap pairs (same footprint type, same side, <= 6 mm apart, sharing >= 1 net)
+    pairs: list[tuple[int, int]] = []
+    if include_swaps:
+        for ii in range(len(movable_idx)):
+            a = movable_idx[ii]
+            pa = parts[a]
+            nets_a = {q[3] for q in pa["pads"] if q[3]}
+            for jj in range(ii + 1, len(movable_idx)):
+                b = movable_idx[jj]
+                pb = parts[b]
+                if pa["fp_name"] != pb["fp_name"] or pa["sbits"] != pb["sbits"] or pa["prefix"] != pb["prefix"]:
+                    continue
+                if len(pa["pads"]) != len(pb["pads"]):
+                    continue
+                if math.hypot(pa["c"][0] - pb["c"][0], pa["c"][1] - pb["c"][1]) > 6.0:
+                    continue
+                if not (nets_a & {q[3] for q in pb["pads"] if q[3]}):
+                    continue
+                pairs.append((a, b))
+
+    min_gain = 0.05
+    passes_run = 0
+    deltas = (0.0, 90.0, 180.0, 270.0)
+    for _pass in range(3):
+        passes_run += 1
+        improved = False
+        for a, b in pairs:
+            ctx = _make_ctx([a, b])
+            ca, cb = parts[a]["c"], parts[b]["c"]
+            base, _ = _cost(ctx, {a: (ca, 0.0), b: (cb, 0.0)})
+            best = None
+            for da in deltas:
+                for db in deltas:
+                    c_, _x = _cost(ctx, {a: (cb, da), b: (ca, db)})
+                    if best is None or c_ < best[0]:
+                        best = (c_, da, db)
+            if best is not None and best[0] < base - min_gain:
+                gain = base - best[0]
+                ra, rb = parts[a]["ref"], parts[b]["ref"]
+                _apply(a, cb, best[1], gain / 2.0, swapped_with=rb)
+                _apply(b, ca, best[2], gain / 2.0, swapped_with=ra)
+                _recompute_wires()
+                improved = True
+        for k in movable_idx:
+            ctx = _make_ctx([k])
+            ck = parts[k]["c"]
+            base, _ = _cost(ctx, {k: (ck, 0.0)})
+            best = None
+            for d in deltas[1:]:
+                c_, _x = _cost(ctx, {k: (ck, d)})
+                if best is None or c_ < best[0]:
+                    best = (c_, d)
+            if best is not None and best[0] < base - min_gain:
+                _apply(k, ck, best[1], base - best[0])
+                _recompute_wires()
+                improved = True
+        if not improved:
+            break
+
+    cost_after, cross_after, len_after = _global_totals()
+
+    # Drop no-op records (e.g. rotated 4x90 back to start)
+    out_changes = []
+    to_update = []
+    for ref, rec in changes.items():
+        p = parts[by_idx_ref[ref]]
+        moved = math.hypot(p["pos"][0] - rec["_orig_pos"][0], p["pos"][1] - rec["_orig_pos"][1]) > 1e-4
+        rotated = abs(((p["rot"] - rec["_orig_rot"] + 180.0) % 360.0) - 180.0) > 0.01
+        if not (moved or rotated):
+            continue
+        fp = p["fp"]
+        if not dry_run:
+            fp.orientation = Angle.from_degrees(p["rot"])
+            fp.position = Vector2.from_xy_mm(round(p["pos"][0], 4), round(p["pos"][1], 4))
+            to_update.append(fp)
+        out_changes.append({k: v for k, v in rec.items() if not k.startswith("_")})
+
+    applied = False
+    if to_update and not dry_run:
+        with live_commit(board, commit_message):
+            board.update_items(to_update)
+        applied = True
+
+    return {
+        "status": "ok",
+        "dry_run": bool(dry_run),
+        "applied": applied,
+        "candidates": len(movable_idx),
+        "swap_pairs_considered": len(pairs),
+        "passes": passes_run,
+        "changes": out_changes,
+        "total_cost_before_mm": round(cost_before, 3),
+        "total_cost_after_mm": round(cost_after, 3),
+        "airwire_length_before_mm": round(len_before, 3),
+        "airwire_length_after_mm": round(len_after, 3),
+        "crossings_before": cross_before,
+        "crossings_after": cross_after,
+        "skipped": skipped[:60],
+        "elapsed_s": round(time.perf_counter() - t_start, 3),
+        "undoable": applied,
+    }
+
+
+def optimize_orientations(
+    refs: list[str] | None = None,
+    region_box_mm: list[float] | None = None,
+    include_swaps: bool = True,
+    dry_run: bool = False,
+    max_parts: int = 200,
+    max_pads: int = 3,
+) -> str:
+    """Fix backwards / mis-rotated passives and swapped pull-up pairs by greedy 0/90/180/270 rotation + pair swaps.
+
+    For every unlocked, unrouted, on-board footprint with 2..max_pads pads (R, C, D, F, L, FB, Q, U, Y... by default;
+    any prefix when `refs` is given) tries each cardinal rotation about its pad-hull center (same side), scoring
+    cost = airwire length (pad -> nearest same-net pad on another footprint) + 5 mm x airwire crossings (different nets)
+    + heavy penalties for courtyard overlap, leaving Edge.Cuts, or landing a pad on a different-net track/via.
+    Same-footprint passives within 6 mm sharing a net (e.g. SCL/SDA pull-ups to +3.3V) are also tried swapped.
+    Greedy passes (<= 3) until no improvement; applied in one undoable commit unless dry_run.
+
+    Args:
+        refs: Optional list of references to optimize (default: all eligible parts on the board).
+        region_box_mm: Optional [x0, y0, x1, y1] box; only parts whose center lies inside are considered.
+        include_swaps: Try position swaps between same-type nearby passives sharing a net (default True).
+        dry_run: Report proposed changes without modifying the board.
+        max_parts: Cap on the number of parts optimized (default 200).
+        max_pads: Max pad count of parts considered (2..8, default 3 = 2-pin passives + SOT-23).
+    """
+    _, board = connect()
+    rep = _optimize_orientations_core(
+        board,
+        refs=refs,
+        region_box_mm=region_box_mm,
+        include_swaps=include_swaps,
+        dry_run=dry_run,
+        max_parts=max_parts,
+        max_pads=max_pads,
+        any_prefix=bool(refs),
+    )
+    return json.dumps(rep, indent=2)
+
+
+def _orientation_summary(rep: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "changed": [
+            {k: c.get(k) for k in ("ref", "old_rot", "new_rot", "swapped_with", "delta_cost_mm")} for c in rep.get("changes", [])
+        ],
+        "total_cost_before_mm": rep.get("total_cost_before_mm"),
+        "total_cost_after_mm": rep.get("total_cost_after_mm"),
+        "crossings_before": rep.get("crossings_before"),
+        "crossings_after": rep.get("crossings_after"),
+        "elapsed_s": rep.get("elapsed_s"),
+    }
+
+
+# ----------------------------- deferred test points ---------------------------------------------
+
+def _dogleg_45(ax: float, ay: float, bx: float, by: float) -> list[tuple[float, float, float, float]]:
+    """Straight or 45-degree dogleg path from A to B as a list of segments (diagonal first, then orthogonal)."""
+    dx, dy = bx - ax, by - ay
+    adx, ady = abs(dx), abs(dy)
+    if adx < 1e-6 or ady < 1e-6 or abs(adx - ady) < 1e-6:
+        return [(ax, ay, bx, by)]
+    d = min(adx, ady)
+    mx, my = ax + math.copysign(d, dx), ay + math.copysign(d, dy)
+    return [(ax, ay, mx, my), (mx, my, bx, by)]
+
+
+def _seg_seg_min_dist(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    return _seg_seg_dist(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3])
+
+
+def place_test_points(
+    refs: list[str] | None = None,
+    max_stub_mm: float = 6.0,
+    min_clearance_mm: float = 1.0,
+    dry_run: bool = False,
+    route_stub: bool = True,
+    grid_mm: float = 0.5,
+) -> str:
+    """Place test points AFTER routing into open space next to their net's existing copper, then stub them in.
+
+    For each TP (default: every TP* footprint sitting off-board), collects the net's existing copper (tracks,
+    pads, vias), searches a `grid_mm` grid within `max_stub_mm` of it for positions whose courtyard keeps
+    >= `min_clearance_mm` from all foreign-net tracks, vias, pads and courtyards, stays inside Edge.Cuts and
+    outside rule-area keepouts, preferring open space (max distance to foreign copper) and short stubs.
+    Optionally draws a straight / 45-degree stub on the TP's copper side at the anchor track's width.
+
+    Args:
+        refs: Test point references to place (default: all off-board TP* footprints).
+        max_stub_mm: Maximum stub length from the TP pad to its net's copper (default 6 mm).
+        min_clearance_mm: Courtyard clearance to foreign copper / courtyards (default 1.0 mm).
+        dry_run: Report positions without modifying the board.
+        route_stub: Draw the stub track(s) from the nearest same-net copper to the TP pad (default True).
+        grid_mm: Candidate search grid pitch (default 0.5 mm).
+    """
+    _, board = connect()
+    rep = _place_test_points_core(board, refs, max_stub_mm, min_clearance_mm, dry_run, route_stub, grid_mm)
+    return json.dumps(rep, indent=2)
+
+
+def _place_test_points_core(
+    board,
+    refs: list[str] | None,
+    max_stub_mm: float,
+    min_clearance_mm: float,
+    dry_run: bool,
+    route_stub: bool,
+    grid_mm: float,
+) -> dict[str, Any]:
+    t_start = time.perf_counter()
+    edge_bb = _get_board_edge_bbox(board)
+    if edge_bb is None:
+        return {"status": "error", "error": "Could not determine Edge.Cuts board outline."}
+    grid_mm = max(0.1, float(grid_mm))
+    by_ref = fp_by_ref(board)
+
+    def _center_onboard(fp) -> bool:
+        b = _fp_bbox_mm(board, fp)
+        cx, cy = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
+        return edge_bb[0] <= cx <= edge_bb[2] and edge_bb[1] <= cy <= edge_bb[3]
+
+    missing: list[str] = []
+    if refs:
+        tp_refs = [r for r in refs if r in by_ref]
+        missing = [r for r in refs if r not in by_ref]
+    else:
+        tp_refs = sorted(
+            (r for r, fp in by_ref.items() if _is_test_point_ref(r) and not _center_onboard(fp)),
+            key=lambda s: (len(s), s),
+        )
+    if not tp_refs:
+        return {"status": "ok", "placed": [], "missing": missing, "note": "No off-board test points to place."}
+    tp_set = set(tp_refs)
+
+    # --- Copper inventory -----------------------------------------------------------------------
+    # segments: [net, layer_name, sx, sy, ex, ey, hw, track_obj]
+    segs: list[list[Any]] = []
+    for tr in board.get_tracks():
+        if isinstance(tr, ArcTrack) or not hasattr(tr, "start"):
+            continue
+        try:
+            lname = board.get_layer_name(int(tr.layer))
+        except Exception:
+            lname = "F.Cu"
+        segs.append(
+            [tr.net.name if getattr(tr, "net", None) and tr.net.name else "", lname,
+             to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y), to_mm(tr.width) * 0.5, tr]
+        )
+    # circles: [net, x, y, r, side_bits, kind, obj]
+    circles: list[list[Any]] = []
+    for v in board.get_vias():
+        try:
+            vr = to_mm(v.diameter) * 0.5
+        except Exception:
+            vr = 0.3
+        circles.append([v.net.name if getattr(v, "net", None) and v.net.name else "", to_mm(v.position.x), to_mm(v.position.y), vr, 3, "via", v])
+    # boxes: [x0, y0, x1, y1, nets_set, side_bits]
+    boxes: list[list[Any]] = []
+    for ref, fp in by_ref.items():
+        if ref in tp_set or not _center_onboard(fp):
+            continue
+        sb = _side_bits(_fp_copper_sides(board, fp))
+        nets = set()
+        for p in (fp.definition.pads if fp.definition else []):
+            pn = p.net.name if getattr(p, "net", None) and p.net.name else ""
+            nets.add(pn)
+            try:
+                sz = p.padstack.copper_layers[0].size
+                pr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+            except Exception:
+                pr = 0.45
+            circles.append([pn, to_mm(p.position.x), to_mm(p.position.y), max(pr, 0.2), sb, "pad", p])
+        b = _fp_bbox_mm(board, fp)
+        boxes.append([b[0], b[1], b[2], b[3], nets, sb])
+    keepouts: list[tuple[float, float, float, float]] = []
+    for z in board.get_zones():
+        try:
+            is_rule = z.is_rule_area() if hasattr(z, "is_rule_area") else not (getattr(z, "net", None) and z.net.name)
+        except Exception:
+            is_rule = False
+        if not is_rule:
+            continue
+        bb = board.get_item_bounding_box(z)
+        if bb:
+            zx0, zy0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
+            keepouts.append((zx0, zy0, zx0 + to_mm(bb.size.x), zy0 + to_mm(bb.size.y)))
+
+    from tools.autoroute import _extract_keepout_polys, _pt_seg_dist, _seg_hits_keepouts
+    from tools.codesign import _point_in_poly
+    from tools.ipc_client import temp_board_snapshot
+
+    ko_polys: list[dict[str, Any]] = []
+    try:
+        with temp_board_snapshot(board) as tp_ko_snap:
+            ko_polys = _extract_keepout_polys(tp_ko_snap.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        ko_polys = []
+
+    placed: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    updated_fps: list[Any] = []
+    new_tracks: list[Any] = []
+    stub_clear_mm = 0.2
+
+    for ref in tp_refs:
+        fp = by_ref[ref]
+        pads = list(fp.definition.pads) if fp.definition else []
+        tp_net = ""
+        for p in pads:
+            if getattr(p, "net", None) and p.net.name:
+                tp_net = p.net.name
+                break
+        if not tp_net:
+            failed.append({"ref": ref, "reason": "test point pad has no net"})
+            continue
+        fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
+        pad0 = next((p for p in pads if getattr(p, "net", None) and p.net.name == tp_net), pads[0])
+        pad_off = (to_mm(pad0.position.x) - fx, to_mm(pad0.position.y) - fy)
+        b = _fp_bbox_mm(board, fp)
+        # courtyard circle relative to the TP pad center
+        bc_off = (0.5 * (b[0] + b[2]) - fx - pad_off[0], 0.5 * (b[1] + b[3]) - fy - pad_off[1])
+        R = 0.5 * max(b[2] - b[0], b[3] - b[1])
+        tp_sides = _fp_copper_sides(board, fp)
+        tp_sides_set = set(tp_sides)
+        tp_sb = _side_bits(tp_sides)
+        net_l = tp_net
+
+        same_segs = [s for s in segs if s[0] == net_l]
+        same_circ = [c for c in circles if c[0] == net_l and c[5] in ("pad", "via")]
+        if not same_segs and not same_circ:
+            failed.append({"ref": ref, "net": tp_net, "reason": "net has no existing copper on the board (route first)"})
+            continue
+        foreign_segs = [s for s in segs if s[0] != net_l or not s[0]]
+        foreign_circ = [c for c in circles if c[0] != net_l or not c[0]]
+
+        xs = [s[2] for s in same_segs] + [s[4] for s in same_segs] + [c[1] for c in same_circ]
+        ys = [s[3] for s in same_segs] + [s[5] for s in same_segs] + [c[2] for c in same_circ]
+        gx0 = max(edge_bb[0], min(xs) - max_stub_mm)
+        gx1 = min(edge_bb[2], max(xs) + max_stub_mm)
+        gy0 = max(edge_bb[1], min(ys) - max_stub_mm)
+        gy1 = min(edge_bb[3], max(ys) + max_stub_mm)
+        gx0 = math.floor(gx0 / grid_mm) * grid_mm
+        gy0 = math.floor(gy0 / grid_mm) * grid_mm
+        nx = int((gx1 - gx0) / grid_mm) + 1
+        ny = int((gy1 - gy0) / grid_mm) + 1
+        if nx * ny > 400_000:
+            failed.append({"ref": ref, "net": tp_net, "reason": "search area too large"})
+            continue
+
+        cand: list[tuple[float, float, float, float, tuple[str, int]]] = []  # (score, x, y, stub_len, anchor)
+        for iy in range(ny):
+            py = gy0 + iy * grid_mm
+            for ix in range(nx):
+                px = gx0 + ix * grid_mm
+                ccx, ccy = px + bc_off[0], py + bc_off[1]
+                if ccx - R < edge_bb[0] + 0.3 or ccx + R > edge_bb[2] - 0.3 or ccy - R < edge_bb[1] + 0.3 or ccy + R > edge_bb[3] - 0.3:
+                    continue
+                if any(not (ccx + R < k[0] or ccx - R > k[2] or ccy + R < k[1] or ccy - R > k[3]) for k in keepouts):
+                    continue
+                if ko_polys and any(
+                    (k["layers"] is None or bool(tp_sides_set & k["layers"]))
+                    and not (
+                        ccx + R + 0.1 < k["bbox"][0]
+                        or ccx - R - 0.1 > k["bbox"][2]
+                        or ccy + R + 0.1 < k["bbox"][1]
+                        or ccy - R - 0.1 > k["bbox"][3]
+                    )
+                    and (
+                        _point_in_poly(ccx, ccy, k["pts"])
+                        or any(
+                            _pt_seg_dist(ccx, ccy, a[0], a[1], b[0], b[1]) < R + 0.1
+                            for a, b in zip(k["pts"], k["pts"][1:] + k["pts"][:1])
+                        )
+                    )
+                    for k in ko_polys
+                ):
+                    continue
+                # stub length to same-net copper
+                best_stub, anchor = float("inf"), ("", -1)
+                for si, s in enumerate(same_segs):
+                    d = _pt_seg_dist_mm(px, py, s[2], s[3], s[4], s[5])
+                    if d < best_stub:
+                        best_stub, anchor = d, ("seg", si)
+                for ci, c in enumerate(same_circ):
+                    d = math.hypot(px - c[1], py - c[2])
+                    if d < best_stub:
+                        best_stub, anchor = d, ("circ", ci)
+                if best_stub > max_stub_mm:
+                    continue
+                slack = float("inf")
+                ok = True
+                for s in foreign_segs:
+                    need = R + s[6] + min_clearance_mm
+                    if ccx + need < min(s[2], s[4]) or ccx - need > max(s[2], s[4]) or ccy + need < min(s[3], s[5]) or ccy - need > max(s[3], s[5]):
+                        slack = min(slack, 3.0)
+                        continue
+                    sl = _pt_seg_dist_mm(ccx, ccy, s[2], s[3], s[4], s[5]) - need
+                    if sl < 0:
+                        ok = False
+                        break
+                    slack = min(slack, sl)
+                if not ok:
+                    continue
+                for c in foreign_circ:
+                    sl = math.hypot(ccx - c[1], ccy - c[2]) - (R + c[3] + min_clearance_mm)
+                    if sl < 0:
+                        ok = False
+                        break
+                    slack = min(slack, sl)
+                if not ok:
+                    continue
+                for bx0, by0, bx1, by1, nets, bsb in boxes:
+                    if not (bsb & tp_sb):
+                        continue
+                    gap = 0.25 if net_l in nets else min_clearance_mm
+                    ddx = max(bx0 - ccx, 0.0, ccx - bx1)
+                    ddy = max(by0 - ccy, 0.0, ccy - by1)
+                    sl = math.hypot(ddx, ddy) - (R + gap)
+                    if sl < 0:
+                        ok = False
+                        break
+                    slack = min(slack, sl)
+                if not ok:
+                    continue
+                score = 0.6 * best_stub - min(slack, 2.0)
+                cand.append((score, px, py, best_stub, anchor))
+
+        if not cand:
+            failed.append({"ref": ref, "net": tp_net, "reason": f"no clear spot within {max_stub_mm} mm of net copper"})
+            continue
+        cand.sort(key=lambda c: c[0])
+
+        def _stub_plan(px: float, py: float, anchor: tuple[str, int]):
+            kind, ai = anchor
+            if kind == "seg":
+                s = same_segs[ai]
+                vx, vy = s[4] - s[2], s[5] - s[3]
+                l2 = vx * vx + vy * vy
+                t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((px - s[2]) * vx + (py - s[3]) * vy) / l2))
+                ax, ay = s[2] + t * vx, s[3] + t * vy
+                layer = s[1] if s[1] in tp_sides else None
+                return ax, ay, layer, max(s[6] * 2.0, 0.2), s[7]
+            c = same_circ[ai]
+            layer = None
+            for ln, bit in (("F.Cu", 1), ("B.Cu", 2)):
+                if (tp_sb & bit) and (c[4] & bit):
+                    layer = ln
+                    break
+            if same_segs:
+                ws = sorted(round(min(max(s[6] * 2.0, 0.2), 1.5), 3) for s in same_segs)
+                pad_w = ws[len(ws) // 2]
+            else:
+                pad_w = 0.25
+            return c[1], c[2], layer, pad_w, c[6]
+
+        def _stub_clear(path, layer: str, hw: float) -> bool:
+            bit = 1 if layer == "F.Cu" else 2
+            for seg in path:
+                if math.hypot(seg[2] - seg[0], seg[3] - seg[1]) < 1e-6:
+                    continue
+                if ko_polys and _seg_hits_keepouts((seg[0], seg[1]), (seg[2], seg[3]), layer, hw, ko_polys):
+                    return False
+                for s in foreign_segs:
+                    if s[1] != layer:
+                        continue
+                    if _seg_seg_min_dist(seg, (s[2], s[3], s[4], s[5])) < hw + s[6] + stub_clear_mm:
+                        return False
+                for c in foreign_circ:
+                    if not (c[4] & bit):
+                        continue
+                    if _pt_seg_dist_mm(c[1], c[2], seg[0], seg[1], seg[2], seg[3]) < hw + c[3] + stub_clear_mm:
+                        return False
+            return True
+
+        chosen = None
+        for sc, px, py, stub_len, anchor in cand[:1000]:
+            ax, ay, layer, width, aobj = _stub_plan(px, py, anchor)
+            path = _dogleg_45(ax, ay, px, py)
+            if layer is not None and _stub_clear(path, layer, width * 0.5):
+                chosen = (sc, px, py, stub_len, anchor, ax, ay, layer, width, aobj, path, True)
+                break
+        if chosen is None:
+            sc, px, py, stub_len, anchor = cand[0]
+            ax, ay, layer, width, aobj = _stub_plan(px, py, anchor)
+            chosen = (sc, px, py, stub_len, anchor, ax, ay, layer, width, aobj, _dogleg_45(ax, ay, px, py), False)
+        sc, px, py, stub_len, anchor, ax, ay, layer, width, aobj, path, stub_ok = chosen
+
+        new_fx, new_fy = px - pad_off[0], py - pad_off[1]
+        rec: dict[str, Any] = {
+            "ref": ref,
+            "net": tp_net,
+            "pos_mm": [round(new_fx, 3), round(new_fy, 3)],
+            "pad_mm": [round(px, 3), round(py, 3)],
+            "stub_start_mm": [round(ax, 3), round(ay, 3)],
+            "stub_length_mm": round(stub_len, 3),
+            "stub_layer": layer,
+            "stub_path_clear": stub_ok,
+            "score": round(sc, 3),
+        }
+        stub_drawn = False
+        if not dry_run:
+            fp.position = Vector2.from_xy_mm(round(new_fx, 4), round(new_fy, 4))
+            updated_fps.append(fp)
+            if route_stub and stub_ok and layer is not None and stub_len > 0.01:
+                net_obj = getattr(aobj, "net", None)
+                if layer == "F.Cu":
+                    from kipy.board_types import BoardLayer
+
+                    layer_id = BoardLayer.BL_F_Cu
+                else:
+                    from kipy.board_types import BoardLayer
+
+                    layer_id = BoardLayer.BL_B_Cu
+                for seg in path:
+                    if math.hypot(seg[2] - seg[0], seg[3] - seg[1]) < 1e-3:
+                        continue
+                    t = Track()
+                    if net_obj is not None:
+                        t.net = net_obj
+                    t.layer = layer_id
+                    t.width = from_mm(width)
+                    t.start = Vector2.from_xy_mm(seg[0], seg[1])
+                    t.end = Vector2.from_xy_mm(seg[2], seg[3])
+                    new_tracks.append(t)
+                stub_drawn = True
+        rec["stub_routed"] = stub_drawn
+        if not stub_drawn:
+            rec["hint"] = (
+                "Stub not drawn: " + ("dry run" if dry_run else ("needs a via / different layer" if layer is None else "route manually"))
+                + f" from {rec['stub_start_mm']} to {rec['pad_mm']}."
+            )
+        placed.append(rec)
+        # Register the placed TP (+ stub) as obstacles for subsequent test points
+        ccx, ccy = px + bc_off[0], py + bc_off[1]
+        boxes.append([ccx - R, ccy - R, ccx + R, ccy + R, {tp_net}, tp_sb])
+        circles.append([tp_net, px, py, R, tp_sb, "pad", pad0])
+        if layer is not None:
+            for seg in path:
+                segs.append([tp_net, layer, seg[0], seg[1], seg[2], seg[3], width * 0.5, aobj])
+
+    applied = False
+    if not dry_run and (updated_fps or new_tracks):
+        with live_commit(board, f"KiCad Pilot: place {len(updated_fps)} test point(s)"):
+            if updated_fps:
+                board.update_items(updated_fps)
+            if new_tracks:
+                board.create_items(new_tracks)
+        applied = True
+
+    return {
+        "status": "ok",
+        "dry_run": bool(dry_run),
+        "applied": applied,
+        "placed": placed,
+        "failed": failed,
+        "missing": missing,
+        "stubs_created": len(new_tracks),
+        "elapsed_s": round(time.perf_counter() - t_start, 3),
+        "undoable": applied,
+    }
+
+
 PLACEMENT_TOOLS = [
     get_board_summary,
     get_selected_footprints,
@@ -3294,6 +4442,8 @@ PLACEMENT_TOOLS = [
     move_with_connected_tracks,
     place_near_pin,
     place_offboard_parts,
+    optimize_orientations,
+    place_test_points,
     replicate_channel,
     align_and_distribute,
     snap_components_near,

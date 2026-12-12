@@ -205,6 +205,210 @@ def _fp_size_and_area(board, fp) -> tuple[float, float, float]:
     return (2.0, 2.0, 4.0)
 
 
+# ---------------------------------------------------------------------------
+# Plan-dir cache (avoids an IPC reconnect on every update_plan_phase call)
+# ---------------------------------------------------------------------------
+
+_LAST_PLAN_DIR: Path | None = None
+
+
+def _remember_plan_dir(plan_dir: Path | None) -> None:
+    global _LAST_PLAN_DIR
+    if plan_dir is not None:
+        _LAST_PLAN_DIR = Path(plan_dir)
+
+
+def _cached_plan_dir() -> Path | None:
+    """Return the last resolved plan dir if it still holds a board_plan.json (no IPC needed)."""
+    p = _LAST_PLAN_DIR
+    if p is not None and (p / "board_plan.json").is_file():
+        return p
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Test-point deferral & routing-order guidance
+# ---------------------------------------------------------------------------
+
+_TP_REF_RE = re.compile(r"^TP\d+[A-Za-z]?$", re.IGNORECASE)
+_HIGH_CURRENT_NET_RE = re.compile(r"(48v|36v|24v|12v|vin|vbat|batt|vmot|vpump|pump|motor|vsys|vraw|vdc|vm$)", re.IGNORECASE)
+_MID_CURRENT_NET_RE = re.compile(r"(vbus|5v|ext_5v)", re.IGNORECASE)
+_LOAD_PART_RE = re.compile(r"(pump|motor|valve|solenoid|relay|heater|fan|peristaltic|mosfet|load)", re.IGNORECASE)
+_ANALOG_NET_RE = re.compile(
+    r"(adc|ain\d*|analog|_an\d|sens|probe|(^|[/_\-\s])ph([_\-\s]|\d|$)|(^|[/_\-\s])ec([_\-\s]|\d|$)|orp|tds|ntc|therm|"
+    r"temp|vref|aref|_a$|bnc)",
+    re.IGNORECASE,
+)
+_ANALOG_CONN_RE = re.compile(r"(bnc|probe|\bph\b|\bec\b|orp|tds|sensor|thermistor|ntc|electrode|\bdo\b)", re.IGNORECASE)
+_SWITCHER_RE = re.compile(
+    r"(buck|boost|dc-?dc|smps|lm259\d|lm2576|mp\d{4}|tps5\d|tps6\d|xl\d{4}|ap63\d|sy8\d|mt36\d|lmr\d|lm2675|tps54|"
+    r"rt\d{4}|aoz\d|mp2\d{3}|switching)",
+    re.IGNORECASE,
+)
+_POWERISH_NET_RE = re.compile(r"^/?[+\-]?(\d+v\d*|\d+\.\d+v|v(in|bat|bus|mot|sys|cc|dd|pump|raw|dc))", re.IGNORECASE)
+_BUS_NET_RE = re.compile(r"(sda|scl|i2c|usb|(^|[/_\-])d[\+\-]$|_dp$|_dm$)", re.IGNORECASE)
+
+
+def _is_ground_like(net: str) -> bool:
+    n = normalize_net_name(net)
+    return n.startswith("gnd") or n in ("agnd", "dgnd", "pgnd", "earth", "vss") or n.startswith("unconnected-")
+
+
+def build_routing_guidance(
+    fp_info: dict[str, dict[str, Any]],
+    net_to_refs: dict[str, set[str] | list[str]],
+    net_widths: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Pure helper: derive deferred test points, a priority routing order and noise-isolation notes.
+
+    Args:
+        fp_info: ref -> {"value": str, "footprint": str}.
+        net_to_refs: net name -> refs touching it.
+        net_widths: Optional net name -> resolved netclass track width (mm), used to rank power trunks.
+
+    Returns:
+        {"deferred_test_points": [...], "routing_order": [...], "routing_guidance": [...]}
+    """
+    net_widths = net_widths or {}
+    tps = sorted((r for r in fp_info if _TP_REF_RE.match(r)), key=lambda r: (len(r), r))
+
+    def _txt(ref: str) -> str:
+        rec = fp_info.get(ref) or {}
+        return f"{rec.get('value', '')} {rec.get('footprint', '')}".replace("_", " ")
+
+    load_refs = {r for r in fp_info if _LOAD_PART_RE.search(_txt(r))}
+    analog_conns = sorted(
+        (r for r in fp_info if re.match(r"^(J|P|CN|CON|X)\d", r, re.IGNORECASE) and _ANALOG_CONN_RE.search(_txt(r))),
+        key=lambda r: (len(r), r),
+    )
+    inductors = sorted((r for r in fp_info if re.match(r"^L\d", r, re.IGNORECASE)), key=lambda r: (len(r), r))
+    switchers = sorted(
+        (r for r in fp_info if re.match(r"^(U|IC|PS|VR)\d", r, re.IGNORECASE) and _SWITCHER_RE.search(_txt(r))),
+        key=lambda r: (len(r), r),
+    )
+
+    power, diff, analog, general, buses = [], [], [], [], []
+    for net, refs in net_to_refs.items():
+        if not net or _is_ground_like(net):
+            continue
+        refs_s = set(refs or ())
+        if refs_s and refs_s <= set(tps):
+            continue  # nets only touching test points
+        nn = normalize_net_name(net)
+        if _GLOBAL_POWER_RE.match(nn) or _POWERISH_NET_RE.match(nn):
+            power.append(net)
+        elif _DIFF_PAIR_RE.search(nn):
+            diff.append(net)
+        elif _ANALOG_NET_RE.search(nn) or (refs_s & set(analog_conns)):
+            analog.append(net)
+        else:
+            general.append(net)
+        if _BUS_NET_RE.search(nn):
+            buses.append(net)
+
+    def _power_rank(net: str) -> tuple[float, int, str]:
+        nn = normalize_net_name(net)
+        feeds_load = bool(set(net_to_refs.get(net) or ()) & load_refs)
+        if _HIGH_CURRENT_NET_RE.search(nn) or feeds_load:
+            tier = 0
+        elif _MID_CURRENT_NET_RE.search(nn):
+            tier = 1
+        else:
+            tier = 2
+        return (-float(net_widths.get(net, 0.0) or 0.0), tier, nn)
+
+    power.sort(key=_power_rank)
+    diff.sort(key=normalize_net_name)
+    analog.sort(key=normalize_net_name)
+    general.sort(key=normalize_net_name)
+
+    def _step(n: int, cat: str, nets: list[str], note: str, cap: int = 12) -> dict[str, Any]:
+        d: dict[str, Any] = {"step": n, "category": cat, "count": len(nets), "nets": nets[:cap], "note": note}
+        if len(nets) > cap:
+            d["more"] = len(nets) - cap
+        return d
+
+    order = [
+        _step(1, "power_trunks", power, "Widest netclasses first; +12V/VIN/VBAT trunks feeding loads (pumps/motors) before logic rails. Short, wide, direct."),
+        _step(2, "diff_pairs", diff, "Route as coupled pairs (route_diff_pair / autoroute_diff_pairs), length-match, no stubs, continuous reference plane."),
+        _step(3, "sensitive_analog", analog, "Short, guarded, away from switching nodes; reference to quiet ground; cross noisy nets at 90 degrees."),
+        _step(4, "general_signals", general, "Remaining digital/control signals (batch with autoroute_nets).", cap=8),
+    ]
+
+    guidance: list[str] = [
+        "Routing order: power trunks -> diff pairs -> sensitive analog -> general signals; pours/stitching last.",
+    ]
+    hc_nets = [n for n in power if _power_rank(n)[1] == 0][:6]
+    if analog_conns:
+        guidance.append(
+            f"Keep noisy/high-current trunks ({', '.join(hc_nets) or 'pump/motor supply'}) away from analog connectors/probe inputs "
+            f"({', '.join(analog_conns[:8])}): do NOT run them along the board edge under/behind these connectors; keep >= 3 mm "
+            "separation and cross analog lines at 90 degrees."
+        )
+    else:
+        guidance.append(
+            "Keep noisy/high-current trunks (e.g. pump/motor +12V) away from analog connectors and probe inputs "
+            "(e.g. EC/pH probes); never run them along the board edge under those connectors."
+        )
+    noisy = inductors + [s for s in switchers if s not in inductors]
+    if noisy and buses:
+        guidance.append(
+            f"Keep I2C/USB nets ({', '.join(sorted(buses, key=normalize_net_name)[:6])}) away from switching regulators/inductors "
+            f"({', '.join(noisy[:8])}); never route them under an inductor or across the switch node (SW/VSW) copper."
+        )
+    else:
+        guidance.append("Keep I2C/USB nets away from switching regulators and inductors; never route under an inductor or across switch-node copper.")
+    if tps:
+        guidance.append(
+            f"{len(tps)} test point(s) ({', '.join(tps[:10])}{'...' if len(tps) > 10 else ''}) are deferred: place them AFTER routing with `place_test_points`."
+        )
+    return {"deferred_test_points": tps, "routing_order": order, "routing_guidance": guidance}
+
+
+def _collect_net_info(board) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]]]:
+    """ref -> {value, footprint} and net -> refs from the live board (exception-safe)."""
+    fp_info: dict[str, dict[str, Any]] = {}
+    net_to_refs: dict[str, set[str]] = defaultdict(set)
+    try:
+        fps = list(board.get_footprints())
+    except Exception:
+        return fp_info, net_to_refs
+    for fp in fps:
+        try:
+            ref = fp.reference_field.text.value.strip()
+        except Exception:
+            continue
+        if not ref:
+            continue
+        try:
+            val = fp.value_field.text.value.strip()
+        except Exception:
+            val = ""
+        fp_info[ref] = {"value": val, "footprint": _fp_footprint_name(fp)}
+        for p in (fp.definition.pads if getattr(fp, "definition", None) else []):
+            pn = p.net.name.strip() if getattr(p, "net", None) and p.net.name else ""
+            if pn:
+                net_to_refs[pn].add(ref)
+    return fp_info, net_to_refs
+
+
+def _net_track_widths(board, nets: list[str]) -> dict[str, float]:
+    """Resolve per-net netclass track widths from project rules (best effort, empty on failure)."""
+    out: dict[str, float] = {}
+    try:
+        from tools.design_rules import load_project_rules_dict, resolve_net_rule
+
+        rules = load_project_rules_dict(board)
+        for n in nets:
+            try:
+                out[n] = float(resolve_net_rule(rules, n).get("track_width_mm") or 0.0)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
 def analyze_board_for_planning() -> str:
     """Inspect the entire board & schematic in one read-only call to prepare a full-board placement plan.
 
@@ -244,11 +448,14 @@ def analyze_board_for_planning() -> str:
     power_nets: set[str] = set()
     offboard_count = 0
     total_fp_area = 0.0
+    tp_refs: set[str] = set()
 
     for fp in all_fps:
         ref = fp.reference_field.text.value.strip() if fp.reference_field and fp.reference_field.text else ""
         if not ref:
             continue
+        if _TP_REF_RE.match(ref):
+            tp_refs.add(ref)
         val = fp.value_field.text.value.strip() if fp.value_field and fp.value_field.text else ""
         fp_name = _fp_footprint_name(fp)
         px, py = round(to_mm(fp.position.x), 2), round(to_mm(fp.position.y), 2)
@@ -320,7 +527,7 @@ def analyze_board_for_planning() -> str:
     assigned_by_sheet: set[str] = set()
     functional_blocks: list[dict[str, Any]] = []
     for sname, srefs in sorted(sheet_groups.items()):
-        present = [r for r in srefs if r in fp_records and not fp_records[r]["is_mechanical"]]
+        present = [r for r in srefs if r in fp_records and not fp_records[r]["is_mechanical"] and r not in tp_refs]
         if not present:
             continue
         assigned_by_sheet.update(present)
@@ -339,7 +546,9 @@ def analyze_board_for_planning() -> str:
         )
 
     # 2) Non-power signal connectivity graph clustering for remaining non-mechanical parts
-    remaining = [r for r, rec in fp_records.items() if not rec["is_mechanical"] and r not in assigned_by_sheet]
+    remaining = [
+        r for r, rec in fp_records.items() if not rec["is_mechanical"] and r not in assigned_by_sheet and r not in tp_refs
+    ]
     adj: dict[str, set[str]] = defaultdict(set)
     for net_name, refs_on_net in net_to_refs.items():
         if _GLOBAL_POWER_RE.match(normalize_net_name(net_name)):
@@ -468,7 +677,10 @@ def analyze_board_for_planning() -> str:
     for net_name, refs_on_net in net_to_refs.items():
         if _GLOBAL_POWER_RE.match(normalize_net_name(net_name)):
             continue
-        valid_r = [r for r in refs_on_net if r in fp_records and not fp_records[r]["is_mechanical"] and r not in major_hubs]
+        valid_r = [
+            r for r in refs_on_net
+            if r in fp_records and not fp_records[r]["is_mechanical"] and r not in major_hubs and r not in tp_refs
+        ]
         if 2 <= len(valid_r) <= 10:
             for i, ra in enumerate(valid_r):
                 for rb in valid_r[i + 1:]:
@@ -567,6 +779,14 @@ def analyze_board_for_planning() -> str:
     except Exception:
         pass
 
+    # Deferred test points + priority routing order + noise-isolation guidance
+    fp_info = {r: {"value": rec["value"], "footprint": rec["footprint"]} for r, rec in fp_records.items()}
+    guidance = build_routing_guidance(fp_info, net_to_refs, _net_track_widths(board, sorted(net_to_refs.keys())))
+    try:
+        _remember_plan_dir(_resolve_plan_dir(board))
+    except Exception:
+        pass
+
     return json.dumps(
         {
             "board": board.name,
@@ -591,6 +811,9 @@ def analyze_board_for_planning() -> str:
             "diff_pair_candidates": sorted(diff_pair_nets)[:25],
             "functional_blocks": functional_blocks,
             "repeated_channel_groups": repeated_channels,
+            "deferred_test_points": guidance["deferred_test_points"],
+            "recommended_routing_order": guidance["routing_order"],
+            "routing_guidance": guidance["routing_guidance"],
             "recommended_questions": questions,
         },
         indent=2,
@@ -656,6 +879,18 @@ def _format_plan_markdown(plan: dict[str, Any]) -> str:
             lines.append(f"- {mark} **`{ph.get('id', '')}` {ph.get('title', '')}**: {ph.get('goal', '')}{sum_txt}")
         lines.append("")
 
+    if plan.get("routing_order"):
+        lines += ["## Routing Order"]
+        for st in plan["routing_order"]:
+            nets = ", ".join(f"`{n}`" for n in (st.get("nets") or [])[:8])
+            more = f" (+{st['count'] - min(8, len(st.get('nets') or []))} more)" if st.get("count", 0) > 8 else ""
+            lines.append(f"{st.get('step')}. **{st.get('category')}** ({st.get('count', 0)}): {nets}{more} — {st.get('note', '')}")
+        lines.append("")
+    if plan.get("routing_guidance"):
+        lines += ["## Routing Guidance"] + [f"- {g}" for g in plan["routing_guidance"]] + [""]
+    if plan.get("deferred_test_points"):
+        lines += ["## Deferred Test Points", ", ".join(f"`{r}`" for r in plan["deferred_test_points"]), ""]
+
     if feas.get("issues"):
         lines += ["## Feasibility Warnings / Checks"]
         for iss in feas["issues"]:
@@ -680,7 +915,7 @@ def _evaluate_plan_feasibility(board, plan: dict[str, Any]) -> dict[str, Any]:
         is_mech = bool(_MOUNTING_RE.match(ref) or "mountinghole" in fp_name.lower() or "fiducial" in fp_name.lower())
         _, _, a = _fp_size_and_area(board, fp)
         area_by_ref[ref] = a
-        if not is_mech:
+        if not is_mech and not _TP_REF_RE.match(ref):
             non_mech_refs.add(ref)
 
     issues: list[dict[str, str]] = []
@@ -858,6 +1093,30 @@ def _default_phases(plan: dict[str, Any]) -> list[dict[str, Any]]:
         )
     phases.append(
         {
+            "id": "p_route_priority",
+            "title": "Route Nets in Priority Order",
+            "goal": (
+                "Route power trunks first (widest netclasses, +12V/VIN feeding loads), then diff pairs, then sensitive analog, "
+                "then general signals. Keep high-current trunks away from analog/probe connectors and I2C/USB away from "
+                "switching regulators/inductors (see plan.routing_order / routing_guidance)."
+            ),
+            "refs": [],
+            "status": "pending",
+        }
+    )
+    tps = list(plan.get("deferred_test_points") or [])
+    if tps:
+        phases.append(
+            {
+                "id": "p_test_points",
+                "title": "Place Deferred Test Points",
+                "goal": f"After routing, place {len(tps)} test point(s) on their routed nets with `place_test_points`.",
+                "refs": tps,
+                "status": "pending",
+            }
+        )
+    phases.append(
+        {
             "id": "p_final_signoff",
             "title": "Pours, GND Stitching & Final Sign-off",
             "goal": "Add/refill copper pours, fix isolated GND islands & thermals, tidy silkscreen, and run final DRC + visual check.",
@@ -989,6 +1248,14 @@ def save_board_plan(
         "routing_rules": dict(routing_rules or {}),
         "notes": notes,
     }
+    try:
+        fp_info_g, n2r_g = _collect_net_info(board)
+        guidance = build_routing_guidance(fp_info_g, n2r_g, _net_track_widths(board, sorted(n2r_g.keys())))
+        plan["deferred_test_points"] = guidance["deferred_test_points"]
+        plan["routing_order"] = guidance["routing_order"]
+        plan["routing_guidance"] = guidance["routing_guidance"]
+    except Exception:
+        pass
     if phases:
         norm_phases = []
         for idx, ph in enumerate(phases, 1):
@@ -1014,6 +1281,7 @@ def save_board_plan(
     plan_dir.mkdir(parents=True, exist_ok=True)
     plan_json_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
     plan_md_path.write_text(_format_plan_markdown(plan), encoding="utf-8")
+    _remember_plan_dir(plan_dir)
 
     return json.dumps(
         {
@@ -1030,35 +1298,102 @@ def save_board_plan(
     )
 
 
-def get_board_plan() -> str:
-    """Load the saved board placement plan (`board_plan.json`) for the active project, if one exists."""
-    board = None
-    try:
-        _, board = connect()
-    except Exception:
-        pass
-    plan_json_path = _resolve_plan_dir(board) / "board_plan.json"
-    if not plan_json_path.is_file():
-        return json.dumps({"status": "no_plan", "note": "No board_plan.json saved for this project yet."})
-    try:
-        plan = json.loads(plan_json_path.read_text(encoding="utf-8"))
-        return json.dumps({"status": "ok", "plan_json_path": str(plan_json_path), "plan": plan}, indent=2)
-    except Exception as exc:
-        return json.dumps({"status": "error", "error": f"Failed to read board_plan.json: {exc}"})
+def _trunc(s: Any, n: int) -> str:
+    t = str(s or "")
+    return t if len(t) <= n else t[: max(0, n - 1)] + "\u2026"
 
 
-def update_plan_phase(phase_id: str, status: str = "done", summary: str = "") -> str:
-    """Update the execution status of a phase in `board_plan.json` and regenerate `BOARD_PLAN.md`.
+def compact_plan(plan: dict[str, Any], max_bytes: int = 5800) -> dict[str, Any]:
+    """Return a compact view of a board plan (drops bulky per-ref notes / overlay geometry, truncates text)."""
+    known = {
+        "version", "updated_at", "board", "origin_mm", "board_size_mm", "board_bbox_mm", "stackup", "assembly_side",
+        "edge_assignments", "keepouts", "zones", "routing_rules", "notes", "phases", "feasibility",
+        "deferred_test_points", "routing_order", "routing_guidance",
+    }
+    out: dict[str, Any] = {k: plan.get(k) for k in ("version", "board", "origin_mm", "board_size_mm", "stackup", "assembly_side") if k in plan}
+    omitted = sorted(k for k in plan if k not in known)
+    if plan.get("notes"):
+        out["notes"] = _trunc(plan["notes"], 300)
+    out["edge_assignments"] = [
+        {"ref": e.get("ref"), "edge": e.get("edge"), **({"notes": _trunc(e.get("notes"), 50)} if e.get("notes") else {})}
+        for e in (plan.get("edge_assignments") or [])
+    ]
+    out["keepouts"] = [
+        {"name": k.get("name"), "box_mm": k.get("box_mm"), "layers": k.get("layers")} for k in (plan.get("keepouts") or [])
+    ]
+    out["zones"] = [
+        {
+            "name": z.get("name"),
+            "side": z.get("side", "F.Cu"),
+            "edge": z.get("edge", "interior"),
+            "box_mm": z.get("box_mm"),
+            "refs": list(z.get("refs") or []),
+        }
+        for z in (plan.get("zones") or [])
+    ]
+    out["phases"] = [
+        {
+            "id": ph.get("id"),
+            "title": _trunc(ph.get("title"), 60),
+            "status": ph.get("status", "pending"),
+            "refs": len(ph.get("refs") or []),
+            **({"goal": _trunc(ph.get("goal"), 140)} if ph.get("status", "pending") in ("pending", "in_progress") and ph.get("goal") else {}),
+            **({"summary": _trunc(ph.get("summary"), 100)} if ph.get("summary") else {}),
+        }
+        for ph in (plan.get("phases") or [])
+    ]
+    if plan.get("routing_rules"):
+        rr = json.dumps(plan["routing_rules"])
+        out["routing_rules"] = plan["routing_rules"] if len(rr) <= 600 else _trunc(rr, 600)
+    if plan.get("routing_order"):
+        out["routing_order"] = [
+            {"step": s.get("step"), "category": s.get("category"), "count": s.get("count"), "nets": (s.get("nets") or [])[:6]}
+            for s in plan["routing_order"]
+        ]
+    if plan.get("routing_guidance"):
+        out["routing_guidance"] = [_trunc(g, 220) for g in plan["routing_guidance"]]
+    if plan.get("deferred_test_points"):
+        out["deferred_test_points"] = list(plan["deferred_test_points"])
+    feas = plan.get("feasibility") or {}
+    if feas:
+        out["feasibility"] = {
+            "status": feas.get("status"),
+            "coverage_pct": feas.get("coverage_pct"),
+            "unassigned_refs": (feas.get("unassigned_refs") or [])[:12],
+            "issues": [_trunc(i.get("message"), 140) for i in (feas.get("issues") or [])[:6]],
+        }
+    if omitted:
+        out["omitted_fields"] = omitted
+
+    # Hard size cap: progressively shrink the bulkiest lists
+    def _size() -> int:
+        return len(json.dumps(out, separators=(",", ":")))
+
+    if _size() > max_bytes:
+        for z in out["zones"]:
+            refs = z["refs"]
+            if len(refs) > 8:
+                z["refs"] = refs[:8]
+                z["more_refs"] = len(refs) - 8
+    if _size() > max_bytes:
+        out["phases"] = [{"id": p["id"], "status": p["status"]} for p in out["phases"]]
+    if _size() > max_bytes:
+        for z in out["zones"]:
+            z["ref_count"] = len(z.pop("refs", [])) + int(z.pop("more_refs", 0))
+    if _size() > max_bytes and out.get("deferred_test_points"):
+        tps = out["deferred_test_points"]
+        out["deferred_test_points"] = tps[:10] + ([f"+{len(tps) - 10} more"] if len(tps) > 10 else [])
+    return out
+
+
+def get_board_plan(compact: bool = True) -> str:
+    """Load the saved board placement plan (`board_plan.json`) for the active project, if one exists.
 
     Args:
-        phase_id: Phase ID from `get_board_plan()` (e.g. 'p1_mechanical', 'p_zone_1').
-        status: One of 'pending', 'in_progress', 'done', or 'skipped'.
-        summary: Short summary of what was placed/routed in this phase.
+        compact: If True (default), return a compact summary (<~6 KB even for 100+ part boards: zone refs,
+            phase statuses, routing order, truncated notes/issues; bulky per-ref notes & overlay geometry
+            omitted). Pass False for the full raw JSON.
     """
-    st_norm = status.strip().lower()
-    if st_norm not in ("pending", "in_progress", "done", "skipped"):
-        return json.dumps({"status": "error", "error": f"Invalid status '{status}'. Use pending|in_progress|done|skipped."})
-
     board = None
     try:
         _, board = connect()
@@ -1066,25 +1401,85 @@ def update_plan_phase(phase_id: str, status: str = "done", summary: str = "") ->
         pass
     plan_dir = _resolve_plan_dir(board)
     plan_json_path = plan_dir / "board_plan.json"
+    if not plan_json_path.is_file():
+        return json.dumps({"status": "no_plan", "note": "No board_plan.json saved for this project yet."})
+    try:
+        plan = json.loads(plan_json_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return json.dumps({"status": "error", "error": f"Failed to read board_plan.json: {exc}"})
+    _remember_plan_dir(plan_dir)
+    if compact:
+        return json.dumps(
+            {"status": "ok", "compact": True, "plan_json_path": str(plan_json_path), "plan": compact_plan(plan)},
+            separators=(",", ":"),
+        )
+    return json.dumps({"status": "ok", "plan_json_path": str(plan_json_path), "plan": plan}, indent=2)
+
+
+def update_plan_phase(
+    phase_id: str = "",
+    status: str = "done",
+    summary: str = "",
+    phase_ids: list[str] | None = None,
+) -> str:
+    """Update the execution status of one or more phases in `board_plan.json` and regenerate `BOARD_PLAN.md`.
+
+    Uses the cached plan directory from the last `analyze_board_for_planning` / `save_board_plan` /
+    `get_board_plan` call, so it normally does not touch KiCad IPC at all.
+
+    Args:
+        phase_id: Phase ID from `get_board_plan()` (e.g. 'p1_mechanical', 'p_zone_1'), or a comma-separated
+            list ('p_zone_1,p_zone_2') to mark several phases at once.
+        status: One of 'pending', 'in_progress', 'done', or 'skipped' (applied to every listed phase).
+        summary: Short summary of what was placed/routed (applied to every listed phase).
+        phase_ids: Optional explicit list of phase IDs (merged with `phase_id`).
+    """
+    st_norm = status.strip().lower()
+    if st_norm not in ("pending", "in_progress", "done", "skipped"):
+        return json.dumps({"status": "error", "error": f"Invalid status '{status}'. Use pending|in_progress|done|skipped."})
+
+    wanted: list[str] = []
+    for raw in [*(str(phase_id or "").split(",")), *[str(x) for x in (phase_ids or [])]]:
+        pid = raw.strip()
+        if pid and pid not in wanted:
+            wanted.append(pid)
+    if not wanted:
+        return json.dumps({"status": "error", "error": "Provide phase_id (comma-separated allowed) or phase_ids=[...]."})
+
+    plan_dir = _cached_plan_dir()
+    used_cache = plan_dir is not None
+    if plan_dir is None:
+        board = None
+        try:
+            _, board = connect()
+        except Exception:
+            pass
+        plan_dir = _resolve_plan_dir(board)
+    plan_json_path = plan_dir / "board_plan.json"
     plan_md_path = plan_dir / "BOARD_PLAN.md"
     if not plan_json_path.is_file():
         return json.dumps({"status": "error", "error": "No board_plan.json found for this project."})
+    _remember_plan_dir(plan_dir)
 
     plan = json.loads(plan_json_path.read_text(encoding="utf-8"))
-    matched = None
-    for ph in plan.get("phases") or []:
-        if str(ph.get("id")) == phase_id:
-            ph["status"] = st_norm
-            if summary:
-                ph["summary"] = summary
-            matched = ph
-            break
-    if matched is None:
+    by_id = {str(ph.get("id")): ph for ph in (plan.get("phases") or [])}
+    matched: list[dict[str, Any]] = []
+    not_found: list[str] = []
+    for pid in wanted:
+        ph = by_id.get(pid)
+        if ph is None:
+            not_found.append(pid)
+            continue
+        ph["status"] = st_norm
+        if summary:
+            ph["summary"] = summary
+        matched.append(ph)
+    if not matched:
         return json.dumps(
             {
                 "status": "error",
-                "error": f"Phase '{phase_id}' not found.",
-                "available_phases": [ph.get("id") for ph in (plan.get("phases") or [])],
+                "error": f"Phase(s) {', '.join(repr(p) for p in not_found)} not found.",
+                "available_phases": list(by_id.keys()),
             }
         )
 
@@ -1092,15 +1487,19 @@ def update_plan_phase(phase_id: str, status: str = "done", summary: str = "") ->
     plan_json_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
     plan_md_path.write_text(_format_plan_markdown(plan), encoding="utf-8")
     done_cnt = sum(1 for ph in plan["phases"] if ph.get("status") in ("done", "skipped"))
-    return json.dumps(
-        {
-            "status": "ok",
-            "phase": matched,
-            "completed_phases": done_cnt,
-            "total_phases": len(plan["phases"]),
-        },
-        indent=2,
-    )
+    resp: dict[str, Any] = {
+        "status": "ok" if not not_found else "partial",
+        "phase": {k: matched[0].get(k) for k in ("id", "title", "status", "summary")},
+        "completed_phases": done_cnt,
+        "total_phases": len(plan["phases"]),
+        "used_cached_plan_dir": used_cache,
+    }
+    if len(matched) > 1:
+        resp["phases_updated"] = [ph.get("id") for ph in matched]
+    if not_found:
+        resp["not_found"] = not_found
+        resp["available_phases"] = list(by_id.keys())
+    return json.dumps(resp, indent=2)
 
 
 def render_floorplan_plan(max_size: int = 1200) -> list[Any]:

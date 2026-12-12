@@ -278,11 +278,50 @@ def _run_drc_raw(pcb_path: Path) -> dict[str, Any]:
     return run_drc_cached(pcb_path)
 
 
-def run_live_drc(select_offending: bool = False) -> str:
+def _short_drc_item(desc: str, limit: int = 60) -> str:
+    """Shorten a KiCad DRC item description, e.g. 'Pad 2 [GND] of C5 on F.Cu' -> 'C5.2 [GND]'."""
+    import re as _re
+
+    d = str(desc or "").strip()
+    m = _re.match(r"Pad\s+(\S+)\s+\[([^\]]*)\]\s+of\s+(\S+)", d)
+    if m:
+        return f"{m.group(3)}.{m.group(1)} [{m.group(2)}]"
+    d = _re.sub(r"\s+", " ", d)
+    return d if len(d) <= limit else d[: limit - 1] + "\u2026"
+
+
+def _summarize_unconnected(unconnected: list[dict[str, Any]], cap: int) -> list[dict[str, Any]]:
+    import re as _re
+
+    out: list[dict[str, Any]] = []
+    for u in unconnected[:cap]:
+        items = u.get("items") or []
+        net = ""
+        for it in items:
+            m = _re.search(r"\[([^\]]+)\]", str(it.get("description", "")))
+            if m:
+                net = m.group(1)
+                break
+        pos = (items[0].get("pos") if items else None) or {}
+        out.append(
+            {
+                "net": net,
+                "items": [_short_drc_item(it.get("description", ""), 48) for it in items[:2]],
+                "pos_mm": [round(float(pos.get("x", 0.0)), 2), round(float(pos.get("y", 0.0)), 2)] if pos else None,
+            }
+        )
+    return out
+
+
+def run_live_drc(select_offending: bool = False, compact: bool = True, max_violations: int = 15) -> str:
     """Run KiCad DRC on a non-destructive snapshot of the live open board (never saves/overwrites your file on disk).
 
     Args:
         select_offending: If True, highlight offending footprints directly in KiCad's viewport.
+        compact: If True (default), return counts by type, the top `max_violations` violations
+            (type, severity, pos, short item strings) and a short unconnected list. Pass False for the
+            full verbose report (up to 50 sampled violations with descriptions + uv, 200 unconnected).
+        max_violations: Number of violations to list in compact mode (default 15).
     """
     _, board = connect()
     with temp_board_snapshot(board) as pcb_path:
@@ -336,7 +375,17 @@ def run_live_drc(select_offending: bool = False) -> str:
                 pos_mm = [round(float(pos.get("x", 0.0)), 3), round(float(pos.get("y", 0.0)), 3)]
                 uv = list(mm_to_uv(board, pos_mm[0], pos_mm[1]))
         # Include all errors up to 50 before sampling warnings (capped at 35 total when warnings only)
-        if (sev == "error" and len(sample_violations) < 50) or len(sample_violations) < 30:
+        if compact:
+            if len(sample_violations) < max(1, int(max_violations)):
+                sample_violations.append(
+                    {
+                        "type": vtype,
+                        "severity": sev,
+                        "pos_mm": [round(pos_mm[0], 2), round(pos_mm[1], 2)] if pos_mm else None,
+                        "items": [_short_drc_item(d) for d in descs[:2]],
+                    }
+                )
+        elif (sev == "error" and len(sample_violations) < 50) or len(sample_violations) < 30:
             sample_violations.append(
                 {
                     "type": vtype,
@@ -352,21 +401,32 @@ def run_live_drc(select_offending: bool = False) -> str:
         board.clear_selection()
         board.add_to_selection([all_refs[r] for r in sorted(offending_refs) if r in all_refs])
 
-    return json.dumps(
-        {
-            "board": board.name,
-            "error_count": error_count,
-            "warning_count": warning_count,
-            "violation_count": len(violations),
-            "unconnected_count": len(unconnected),
-            "errors_by_type": errors_by_type,
-            "warnings_by_type": warnings_by_type,
-            "violations_by_type": by_type,
-            "offending_footprints": sorted(offending_refs),
-            "sample_violations": sample_violations,
-        },
-        indent=2,
-    )
+    offending_sorted = sorted(offending_refs)
+    payload: dict[str, Any] = {
+        "board": board.name,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "violation_count": len(violations),
+        "unconnected_count": len(unconnected),
+        "errors_by_type": errors_by_type,
+        "warnings_by_type": warnings_by_type,
+        "violations_by_type": by_type,
+        "offending_footprints": offending_sorted[:30] if compact else offending_sorted,
+        "sample_violations": sample_violations,
+        "unconnected": _summarize_unconnected(unconnected, 25 if compact else 200),
+    }
+    if compact:
+        payload["compact"] = True
+        omitted = len(violations) - len(sample_violations)
+        if omitted > 0 or len(unconnected) > 25 or len(offending_sorted) > 30:
+            payload["truncated"] = {
+                "violations_omitted": max(0, omitted),
+                "unconnected_omitted": max(0, len(unconnected) - 25),
+                "offending_footprints_omitted": max(0, len(offending_sorted) - 30),
+                "hint": "Call run_live_drc(compact=False) for the full list.",
+            }
+        return json.dumps(payload, separators=(",", ":"))
+    return json.dumps(payload, indent=2)
 
 
 def _render_board_png_to_path(out_png: Path, max_size: int = 1280) -> tuple[bool, str]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
 from kipy.board_types import ArcTrack, PadTeardropMode, Track, Via, ViaType
@@ -43,6 +44,132 @@ def get_net_classes() -> str:
     return json.dumps({"net_classes": out}, indent=2)
 
 
+_NC_FIELD_MAP: tuple[tuple[str, str], ...] = (
+    ("track_width_mm", "track_width"),
+    ("clearance_mm", "clearance"),
+    ("via_diameter_mm", "via_diameter"),
+    ("via_drill_mm", "via_drill"),
+    ("diff_pair_width_mm", "diff_pair_track_width"),
+    ("diff_pair_gap_mm", "diff_pair_gap"),
+    ("diff_pair_via_gap_mm", "diff_pair_via_gap"),
+)
+# Accepted aliases in batch specs -> canonical kwarg
+_NC_ALIASES: dict[str, str] = {
+    "via_size_mm": "via_diameter_mm",
+    "via_dia_mm": "via_diameter_mm",
+    "width_mm": "track_width_mm",
+    "track_mm": "track_width_mm",
+    "diff_pair_track_width_mm": "diff_pair_width_mm",
+    "dp_width_mm": "diff_pair_width_mm",
+    "dp_gap_mm": "diff_pair_gap_mm",
+    "nets": "net_patterns",
+    "patterns": "net_patterns",
+}
+
+
+def _nc_tokens(name: str) -> tuple[str, ...]:
+    return tuple(t for t in re.split(r"[\s_\-./]+", str(name or "").strip().lower()) if t)
+
+
+def match_existing_netclass(name: str, existing_names: list[str]) -> tuple[str | None, str]:
+    """Fuzzy-match a requested NetClass name against existing ones.
+
+    Returns `(matched_name, how)` where how is 'exact', 'normalized' (case/space/underscore/hyphen-insensitive),
+    'token_set' (same words in any order, e.g. '5V Power' == 'Power_5V'), or 'none'.
+    """
+    raw = str(name or "").strip()
+    if raw in existing_names:
+        return raw, "exact"
+    toks = _nc_tokens(raw)
+    key = "".join(toks)
+    for en in existing_names:
+        if "".join(_nc_tokens(en)) == key and key:
+            return en, "normalized"
+    tset = tuple(sorted(toks))
+    for en in existing_names:
+        if tset and tuple(sorted(_nc_tokens(en))) == tset:
+            return en, "token_set"
+    return None, "none"
+
+
+def find_duplicate_netclasses(names: list[str]) -> list[list[str]]:
+    """Group existing NetClass names that collide case/space/underscore/word-order-insensitively."""
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for n in names:
+        groups.setdefault(tuple(sorted(_nc_tokens(n))), []).append(n)
+    return [sorted(v) for v in groups.values() if len(v) > 1]
+
+
+def _normalize_nc_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in (spec or {}).items():
+        out[_NC_ALIASES.get(str(k), str(k))] = v
+    pats = out.get("net_patterns")
+    if isinstance(pats, str):
+        out["net_patterns"] = [p.strip() for p in pats.split(",") if p.strip()]
+    return out
+
+
+def _write_netclass_patterns(board, assignments: list[tuple[str, str]]) -> None:
+    """Persist (netclass_name, pattern) assignments into the sibling .kicad_pro in ONE write."""
+    from tools.ipc_client import get_board_file_path
+
+    if not assignments:
+        return
+    pcb_path = get_board_file_path(board)
+    if pcb_path is None:
+        return
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    try:
+        pro_data = json.loads(pro_path.read_text(encoding="utf-8")) if pro_path.is_file() else {}
+    except Exception:
+        pro_data = {}
+    ns = pro_data.setdefault("net_settings", {})
+    pats = list(ns.get("netclass_patterns") or [])
+    assigns = dict(ns.get("netclass_assignments") or {})
+    for nc_name, pat in assignments:
+        if any(ch in pat for ch in "*?["):
+            pats = [x for x in pats if x.get("pattern") != pat]
+            pats.append({"netclass": nc_name, "pattern": pat})
+        else:
+            assigns[pat] = nc_name
+    ns["netclass_patterns"] = pats
+    ns["netclass_assignments"] = assigns
+    with open(pro_path, "w", encoding="utf-8") as fh:
+        json.dump(pro_data, fh, indent=2)
+
+
+def _build_netclass(existing: dict[str, Any], spec: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Create/update a NetClass object from a normalized spec, resolving fuzzy name collisions."""
+    req_name = str(spec.get("name") or "").strip()
+    matched, how = match_existing_netclass(req_name, list(existing.keys()))
+    final_name = matched or req_name
+    nc = existing.get(final_name) if matched else None
+    if nc is None:
+        nc = NetClass(None)
+    nc._proto.name = final_name
+    applied: dict[str, float] = {}
+    for kw, attr in _NC_FIELD_MAP:
+        val = spec.get(kw)
+        if val is None:
+            continue
+        if attr == "via_diameter" and not nc._proto.board.via_stack.copper_layers:
+            nc._proto.board.via_stack.copper_layers.add()
+        setattr(nc, attr, from_mm(float(val)))
+        applied[kw] = float(val)
+    pats = [str(p or "").strip() for p in (spec.get("net_patterns") or []) if str(p or "").strip()]
+    info = {
+        "requested": req_name,
+        "net_class": final_name,
+        "matched_existing": matched,
+        "match": how,
+        "created": matched is None,
+        "applied": applied,
+        "net_patterns": pats,
+    }
+    return nc, info
+
+
 def set_net_class(
     name: str,
     track_width_mm: float | None = None,
@@ -56,6 +183,10 @@ def set_net_class(
 ) -> str:
     """Create or update a NetClass rule live on the open KiCad project (track widths, clearances, vias, diff pairs, patterns).
 
+    The name is fuzzy-matched against existing classes (case/space/underscore/hyphen-insensitive and word-order
+    insensitive, e.g. '5V Power' updates an existing 'Power_5V'); `matched_existing` reports the class that was
+    updated (null when a new class was created). Prefer `set_net_classes` to define many classes in one call.
+
     Args:
         name: NetClass name (e.g. 'Default', 'Power', 'USB_DIFF', '12V Power').
         track_width_mm: Default track width in mm.
@@ -67,71 +198,123 @@ def set_net_class(
         diff_pair_via_gap_mm: Differential pair via gap in mm.
         net_patterns: Optional list of net names or wildcard patterns (e.g. ['+12V', 'Net-(F1-*)']) assigned to this NetClass.
     """
-    from tools.ipc_client import get_board_file_path
-
     _, board = connect()
     proj = board.get_project()
     existing = {nc.name: nc for nc in proj.get_net_classes()}
-    nc = existing.get(name) or NetClass(None)
-    nc._proto.name = name
-    if track_width_mm is not None:
-        nc.track_width = from_mm(float(track_width_mm))
-    if clearance_mm is not None:
-        nc.clearance = from_mm(float(clearance_mm))
-    if via_diameter_mm is not None:
-        nc.via_diameter = from_mm(float(via_diameter_mm))
-    if via_drill_mm is not None:
-        nc.via_drill = from_mm(float(via_drill_mm))
-    if diff_pair_width_mm is not None:
-        nc.diff_pair_track_width = from_mm(float(diff_pair_width_mm))
-    if diff_pair_gap_mm is not None:
-        nc.diff_pair_gap = from_mm(float(diff_pair_gap_mm))
-    if diff_pair_via_gap_mm is not None:
-        nc.diff_pair_via_gap = from_mm(float(diff_pair_via_gap_mm))
-
+    spec = {
+        "name": name,
+        "track_width_mm": track_width_mm,
+        "clearance_mm": clearance_mm,
+        "via_diameter_mm": via_diameter_mm,
+        "via_drill_mm": via_drill_mm,
+        "diff_pair_width_mm": diff_pair_width_mm,
+        "diff_pair_gap_mm": diff_pair_gap_mm,
+        "diff_pair_via_gap_mm": diff_pair_via_gap_mm,
+        "net_patterns": list(net_patterns or []),
+    }
+    nc, info = _build_netclass(existing, spec)
     proj.set_net_classes([nc], merge_mode=MapMergeMode.MMM_MERGE)
+    final_name = info["net_class"]
+    _write_netclass_patterns(board, [(final_name, p) for p in info["net_patterns"]])
 
-    assigned_patterns: list[str] = []
-    if net_patterns:
-        pcb_path = get_board_file_path(board)
-        if pcb_path is not None:
-            pro_path = pcb_path.with_suffix(".kicad_pro")
-            try:
-                pro_data = json.loads(pro_path.read_text(encoding="utf-8")) if pro_path.is_file() else {}
-            except Exception:
-                pro_data = {}
-            ns = pro_data.setdefault("net_settings", {})
-            pats = list(ns.get("netclass_patterns") or [])
-            assigns = dict(ns.get("netclass_assignments") or {})
-            for raw_p in net_patterns:
-                pat = str(raw_p or "").strip()
-                if not pat:
-                    continue
-                assigned_patterns.append(pat)
-                if any(ch in pat for ch in "*?["):
-                    pats = [x for x in pats if x.get("pattern") != pat]
-                    pats.append({"netclass": name, "pattern": pat})
-                else:
-                    assigns[pat] = name
-            ns["netclass_patterns"] = pats
-            ns["netclass_assignments"] = assigns
-            with open(pro_path, "w", encoding="utf-8") as fh:
-                json.dump(pro_data, fh, indent=2)
+    resp: dict[str, Any] = {
+        "status": "ok",
+        "net_class": final_name,
+        "requested_name": name,
+        "matched_existing": info["matched_existing"],
+        "match": info["match"],
+        "created": info["created"],
+        "track_width_mm": track_width_mm,
+        "clearance_mm": clearance_mm,
+        "via_diameter_mm": via_diameter_mm,
+        "via_drill_mm": via_drill_mm,
+        "diff_pair_width_mm": diff_pair_width_mm,
+        "diff_pair_gap_mm": diff_pair_gap_mm,
+        "net_patterns": info["net_patterns"],
+    }
+    dups = find_duplicate_netclasses(list(existing.keys()))
+    if dups:
+        resp["existing_duplicate_classes"] = dups
+    return json.dumps(resp, indent=2)
 
-    return json.dumps(
-        {
-            "status": "ok",
-            "net_class": name,
-            "track_width_mm": track_width_mm,
-            "clearance_mm": clearance_mm,
-            "via_diameter_mm": via_diameter_mm,
-            "via_drill_mm": via_drill_mm,
-            "diff_pair_width_mm": diff_pair_width_mm,
-            "diff_pair_gap_mm": diff_pair_gap_mm,
-            "net_patterns": assigned_patterns,
-        },
-        indent=2,
-    )
+
+def set_net_classes(classes: list[dict[str, Any]]) -> str:
+    """Create/update MANY NetClasses in ONE call (one project write, one .kicad_pro pattern write).
+
+    Each dict: `name` (required), `track_width_mm`, `clearance_mm`, `via_size_mm` (alias `via_diameter_mm`),
+    `via_drill_mm`, `diff_pair_width_mm`, `diff_pair_gap_mm`, `diff_pair_via_gap_mm`, and `nets` / `patterns` /
+    `net_patterns` (list or comma-separated string of net names / wildcards).
+
+    Names are matched against existing classes (and each other) case/space/underscore/word-order-insensitively,
+    so '5V Power' merges into an existing 'Power_5V' instead of creating a duplicate class.
+
+    Args:
+        classes: List of NetClass spec dicts (see above).
+    """
+    if not classes:
+        return json.dumps({"status": "error", "error": "classes is empty; pass [{'name': ..., 'track_width_mm': ...}, ...]."})
+    _, board = connect()
+    proj = board.get_project()
+    existing = {nc.name: nc for nc in proj.get_net_classes()}
+    pre_dups = find_duplicate_netclasses(list(existing.keys()))
+
+    built: dict[str, Any] = {}
+    results: list[dict[str, Any]] = []
+    merged_in_batch: list[dict[str, str]] = []
+    errors: list[dict[str, Any]] = []
+    assignments: list[tuple[str, str]] = []
+    for raw in classes:
+        if not isinstance(raw, dict):
+            errors.append({"spec": str(raw)[:80], "error": "spec must be a dict"})
+            continue
+        spec = _normalize_nc_spec(raw)
+        if not str(spec.get("name") or "").strip():
+            errors.append({"spec": str(raw)[:80], "error": "missing name"})
+            continue
+        # Resolve against existing classes AND classes already built in this batch
+        pool = dict(existing)
+        pool.update(built)
+        prior_batch, _ = match_existing_netclass(str(spec["name"]), list(built.keys()))
+        try:
+            nc, info = _build_netclass(pool, spec)
+        except Exception as exc:  # bad numeric value etc.
+            errors.append({"name": spec.get("name"), "error": str(exc)[:120]})
+            continue
+        if prior_batch is not None:
+            merged_in_batch.append({"requested": info["requested"], "merged_into": info["net_class"]})
+        built[info["net_class"]] = nc
+        assignments.extend((info["net_class"], p) for p in info["net_patterns"])
+        results.append(
+            {
+                "name": info["net_class"],
+                **({"requested": info["requested"]} if info["requested"] != info["net_class"] else {}),
+                "matched_existing": info["matched_existing"] if info["matched_existing"] in existing else None,
+                "created": info["matched_existing"] not in existing,
+                "applied": info["applied"],
+                "nets": len(info["net_patterns"]),
+            }
+        )
+
+    if built:
+        proj.set_net_classes(list(built.values()), merge_mode=MapMergeMode.MMM_MERGE)
+        _write_netclass_patterns(board, assignments)
+
+    resp: dict[str, Any] = {
+        "status": "ok" if not errors else ("partial" if built else "error"),
+        "classes_written": len(built),
+        "created": sorted({r["name"] for r in results if r["created"]}),
+        "updated": sorted({r["name"] for r in results if not r["created"]}),
+        "pattern_assignments": len(assignments),
+        "classes": results,
+    }
+    if merged_in_batch:
+        resp["merged_in_batch"] = merged_in_batch
+    if pre_dups:
+        resp["existing_duplicate_classes"] = pre_dups
+        resp["note"] = "Pre-existing near-duplicate NetClasses detected; updates were applied to the first fuzzy match."
+    if errors:
+        resp["errors"] = errors
+    return json.dumps(resp, indent=2)
 
 
 def get_tracks_and_vias(
@@ -655,17 +838,24 @@ def add_vias(
     check_collisions: bool = True,
     clearance_mm: float | None = None,
     abort_on_collision: bool = True,
+    force: bool = False,
 ) -> str:
     """Place one or more through-hole vias on a net in a single Cmd+Z commit, with multi-layer collision & net-hijack verification.
 
+    Batch ALL vias for a net into ONE call (positions_mm accepts many points) instead of many single-via calls.
+    Positions whose via pad (diameter + clearance) overlaps ANY SMD pad (including same-net pads, i.e.
+    via-in-pad) are rejected with a reason in `rejected_via_in_pad` and skipped unless `force=True`;
+    the remaining positions are still placed in the same commit.
+
     Args:
         net_name: Target net name (e.g. 'GND', '3V3').
-        positions_mm: List of [x_mm, y_mm] coordinates.
+        positions_mm: List of [x_mm, y_mm] coordinates (batch many vias in one call).
         diameter_mm: Via outer copper diameter in mm (default 0.6 mm).
         drill_mm: Via drill diameter in mm (default 0.3 mm).
         check_collisions: If True (default), checks every via against foreign tracks, vias, and pads across all layers.
         clearance_mm: Minimum copper clearance in mm (default None = auto-read live project/netclass DRC clearance).
         abort_on_collision: If True (default), refuses to commit colliding vias so live board stays DRC-clean.
+        force: If True, allow via-in-pad on SMD pads (default False rejects those positions).
     """
     import math
 
@@ -673,6 +863,9 @@ def add_vias(
     net = resolve_net(board, net_name)
     if net is None:
         return json.dumps({"status": "error", "error": f"Net '{net_name}' not found on board."})
+    positions_mm = [[float(p[0]), float(p[1])] for p in (positions_mm or []) if p is not None and len(p) >= 2]
+    if not positions_mm:
+        return json.dumps({"status": "error", "error": "positions_mm is empty; pass [[x_mm, y_mm], ...]."})
 
     vrad = float(diameter_mm) * 0.5
     vdrill_r = float(drill_mm) * 0.5
@@ -689,6 +882,48 @@ def add_vias(
         clr = float(clearance_mm) if clearance_mm is not None else 0.2
     target_lower = net.name.lower()
     collisions: list[dict[str, Any]] = []
+
+    # No via-in-pad: reject positions overlapping ANY SMD pad (any net) unless force=True.
+    # Foreign-net pads are already reported (with richer metadata) by the collision check when it runs.
+    rejected_via_in_pad: list[dict[str, Any]] = []
+    if not force:
+        smd_pads: list[tuple[float, float, float, float, float, str]] = []
+        for fp in board.get_footprints():
+            if not fp.definition:
+                continue
+            ref_s = fp.reference_field.text.value if fp.reference_field else ""
+            try:
+                fdeg_s = float(fp.orientation.degrees)
+            except Exception:
+                fdeg_s = 0.0
+            for p in fp.definition.pads:
+                ptype = getattr(getattr(p, "_proto", None), "type", None)
+                if ptype in (_PbPadType.PT_PTH, _PbPadType.PT_NPTH):
+                    continue
+                try:
+                    if p.padstack.drill.diameter.x > 0:
+                        continue
+                except Exception:
+                    pass
+                pn_s = p.net.name if p.net and p.net.name else ""
+                if check_collisions and pn_s.lower() != target_lower:
+                    continue
+                try:
+                    sz = p.padstack.copper_layers[0].size
+                    hx_s, hy_s = to_mm(sz.x) * 0.5, to_mm(sz.y) * 0.5
+                except Exception:
+                    hx_s, hy_s = 0.4, 0.4
+                smd_pads.append((to_mm(p.position.x), to_mm(p.position.y), hx_s, hy_s, fdeg_s, f"{ref_s}.{p.number}"))
+        kept: list[list[float]] = []
+        for vx_s, vy_s in positions_mm:
+            reason = via_site_exclusion_reason(vx_s, vy_s, vrad, clr, smd_pads, None, allow_under_parts=True)
+            if reason:
+                rejected_via_in_pad.append({"pos_mm": [round(vx_s, 3), round(vy_s, 3)], "reason": reason})
+            else:
+                kept.append([vx_s, vy_s])
+        vip_kept_positions = kept
+    else:
+        vip_kept_positions = positions_mm
 
     if check_collisions and positions_mm:
         f_tracks = [
@@ -859,6 +1094,22 @@ def add_vias(
                 "clearance_mm": round(clr, 4),
                 "vias_created": 0,
                 "copper_collisions": collisions,
+                "rejected_via_in_pad": rejected_via_in_pad,
+                "undoable": False,
+            },
+            indent=2,
+        )
+
+    positions_mm = vip_kept_positions
+    if not positions_mm:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "All via positions overlap SMD pads (via-in-pad). Move them off the pads or pass force=True.",
+                "net": net.name,
+                "vias_created": 0,
+                "copper_collisions": collisions,
+                "rejected_via_in_pad": rejected_via_in_pad,
                 "undoable": False,
             },
             indent=2,
@@ -892,13 +1143,16 @@ def add_vias(
         pass
 
     resp: dict[str, Any] = {
-        "status": "ok",
+        "status": "ok" if not rejected_via_in_pad else "partial",
         "net": net.name,
         "vias_created": len(vias),
         "copper_collisions": collisions,
         "net_hijack_warnings": net_hijack_warnings,
         "undoable": True,
     }
+    if rejected_via_in_pad:
+        resp["rejected_via_in_pad"] = rejected_via_in_pad
+        resp["note"] = f"{len(rejected_via_in_pad)} position(s) skipped (via-in-pad); pass force=True to override."
     if collisions or net_hijack_warnings:
         resp["collision_warning"] = (
             f"WARNING: {len(collisions)} via collision(s) and {len(net_hijack_warnings)} net reassignment(s) detected! "
@@ -1299,6 +1553,54 @@ def pt_to_obb_dist(
     return math.hypot(dx, dy)
 
 
+# Refs whose package body always gets a pad-hull fallback courtyard when no CrtYd graphics are found.
+VIA_BODY_REF_RE = re.compile(r"^(U|Y|X|L)\d", re.IGNORECASE)
+
+
+def via_site_exclusion_reason(
+    x: float,
+    y: float,
+    via_radius_mm: float,
+    clearance_mm: float,
+    smd_pads: list[tuple[Any, ...]] | None = None,
+    courtyards: list[dict[str, Any]] | None = None,
+    allow_under_parts: bool = False,
+) -> str | None:
+    """Shared no-via-in-pad / no-via-under-part test used by every via-placing tool.
+
+    Args:
+        x, y: Candidate via center (mm).
+        via_radius_mm: Via copper radius (mm).
+        clearance_mm: Extra copper clearance the via pad must keep from any SMD pad (mm).
+        smd_pads: Tuples `(cx, cy, hx, hy, deg, label)` for EVERY SMD pad on the board (any net, incl. same net).
+        courtyards: Dicts `{"ref": str, "bbox": [x0, y0, x1, y1]}` of footprint courtyards / body extents.
+        allow_under_parts: If True, skip the courtyard test (via-in-pad is still rejected).
+
+    Returns:
+        None when the site is acceptable, else a short reason string such as
+        `"via_in_pad:C19.2"` or `"under_part:U3"`.
+    """
+    reach = via_radius_mm + clearance_mm
+    for pad in smd_pads or ():
+        cx, cy, hx, hy, deg = float(pad[0]), float(pad[1]), float(pad[2]), float(pad[3]), float(pad[4])
+        lim = max(hx, hy) * 1.4143 + reach
+        if abs(x - cx) > lim or abs(y - cy) > lim:
+            continue
+        if pt_to_obb_dist(x, y, cx, cy, hx, hy, deg) < reach:
+            label = pad[5] if len(pad) > 5 else f"{cx:.2f},{cy:.2f}"
+            return f"via_in_pad:{label}"
+    if not allow_under_parts:
+        for cy_rec in courtyards or ():
+            bb = cy_rec.get("bbox") or ()
+            if len(bb) != 4:
+                continue
+            x0, y0, x1, y1 = (float(v) for v in bb)
+            # Via copper must not intrude into the courtyard (center inside bbox inflated by the via radius)
+            if (x0 - via_radius_mm) < x < (x1 + via_radius_mm) and (y0 - via_radius_mm) < y < (y1 + via_radius_mm):
+                return f"under_part:{cy_rec.get('ref', '?')}"
+    return None
+
+
 def seg_to_obb_dist(
     sx: float, sy: float, ex: float, ey: float,
     cx: float, cy: float, hx: float, hy: float, deg: float,
@@ -1600,6 +1902,7 @@ def route_segments_batch(
 ROUTING_AND_RULES_TOOLS = [
     get_net_classes,
     set_net_class,
+    set_net_classes,
     get_tracks_and_vias,
     resize_net_tracks_and_vias,
     route_net_segments,

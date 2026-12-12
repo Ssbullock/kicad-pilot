@@ -20,6 +20,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import fnmatch
+import hashlib
 import io
 import json
 import math
@@ -29,6 +30,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -152,44 +154,15 @@ def _count_copper_drc(pcb_path: Path) -> tuple[int, int, int, list[dict[str, Any
     return (shorts, crossings, clearances, samples)
 
 
-def _snapshot_copper_gate(pcb_path: Path) -> tuple[int, int, int, dict[str, int], list[dict[str, Any]]]:
-    """Cached DRC snapshot of copper errors AND per-net unconnected counts for atomic post-merge gating."""
+def _snapshot_copper_gate(
+    pcb_path: Path, ignore_zone_items: bool = False
+) -> tuple[int, int, int, dict[str, int], list[dict[str, Any]]]:
+    """Cached DRC snapshot of copper errors AND per-net unconnected counts for atomic post-merge gating.
+
+    `ignore_zone_items=True` (fast wave mode) ignores violations involving stale zone fills.
+    """
     rep = run_drc_cached(pcb_path, timeout=45)
-    shorts = 0
-    crossings = 0
-    clearances = 0
-    samples: list[dict[str, Any]] = []
-    for v in rep.get("violations") or []:
-        if v.get("severity") != "error":
-            continue
-        vt = v.get("type", "")
-        if vt == "shorting_items":
-            shorts += 1
-        elif vt == "tracks_crossing":
-            crossings += 1
-        elif vt == "clearance":
-            clearances += 1
-        else:
-            continue
-        if len(samples) < 10:
-            samples.append(
-                {
-                    "type": vt,
-                    "description": v.get("description", ""),
-                    "items": [it.get("description", "") for it in (v.get("items") or [])[:2]],
-                }
-            )
-    unconn_by_net: dict[str, int] = {}
-    for item in rep.get("unconnected_items") or []:
-        net_label = ""
-        for sub in item.get("items") or []:
-            sd = str(sub.get("description", ""))
-            if "[" in sd and "]" in sd:
-                net_label = sd.split("[")[-1].split("]")[0].strip()
-                break
-        if net_label:
-            unconn_by_net[net_label] = unconn_by_net.get(net_label, 0) + 1
-    return (shorts, crossings, clearances, unconn_by_net, samples)
+    return _gate_from_drc_report(rep or {}, ignore_zone_items=ignore_zone_items)
 
 
 def _inject_routed_diff_into_live_board(
@@ -954,6 +927,1032 @@ def _min_target_pad_pitch_mm(board, allowed_nets: set[str]) -> float | None:
     return round(min_pitch, 4) if min_pitch is not None else None
 
 
+# ---------------------------------------------------------------------------
+# Speed caches: fingerprint-keyed DRC-gate reuse, refill skipping, fail-fast memo
+# ---------------------------------------------------------------------------
+
+_GATE_CACHE_MAX = 8
+_FAIL_MEMO_MAX = 64
+_ROUTE_CACHE: dict[str, Any] = {
+    "last_refill_fp": None,
+    "gate": collections.OrderedDict(),
+    "fail_memo": collections.OrderedDict(),
+}
+
+
+def reset_autoroute_caches() -> None:
+    """Drop every autoroute speed cache (gate results, refill fingerprint, fail-fast memo)."""
+    _ROUTE_CACHE["last_refill_fp"] = None
+    _ROUTE_CACHE["gate"] = collections.OrderedDict()
+    _ROUTE_CACHE["fail_memo"] = collections.OrderedDict()
+
+
+def _iu(v: Any) -> str:
+    try:
+        return str(int(v))
+    except Exception:
+        return str(v)
+
+
+def _live_copper_fingerprint(board) -> str:
+    """Cheap, order-independent hash of everything the copper DRC gate depends on.
+
+    Covers tracks/arcs (net, layer, width, endpoints), vias, footprint placement + pad nets,
+    zone outlines/nets/layers (NOT zone fills, so a refill alone keeps the fingerprint stable),
+    and the mtimes of the sibling .kicad_pro/.kicad_dru rule files. Returns "" on failure
+    (an empty fingerprint never hits any cache).
+    """
+    try:
+        items: list[str] = [f"board:{getattr(board, 'name', '')}"]
+        for tr in board.get_tracks():
+            net = tr.net.name if getattr(tr, "net", None) and tr.net.name else ""
+            parts = ["T", type(tr).__name__, net, _iu(getattr(tr, "layer", "")), _iu(getattr(tr, "width", 0))]
+            for attr in ("start", "mid", "end"):
+                v = getattr(tr, attr, None)
+                if v is not None and hasattr(v, "x"):
+                    parts += [_iu(v.x), _iu(v.y)]
+            items.append("|".join(parts))
+        for v in board.get_vias():
+            net = v.net.name if getattr(v, "net", None) and v.net.name else ""
+            items.append(
+                "|".join(
+                    [
+                        "V",
+                        net,
+                        _iu(v.position.x),
+                        _iu(v.position.y),
+                        _iu(getattr(v, "diameter", 0)),
+                        _iu(getattr(v, "drill_diameter", 0)),
+                    ]
+                )
+            )
+        for fp in board.get_footprints():
+            ref = ""
+            try:
+                ref = fp.reference_field.text.value
+            except Exception:
+                pass
+            try:
+                ori = round(float(fp.orientation.degrees), 3)
+            except Exception:
+                ori = 0.0
+            pad_parts: list[str] = []
+            try:
+                for p in fp.definition.pads if fp.definition else []:
+                    pad_parts.append(f"{p.number}:{p.net.name if p.net and p.net.name else ''}")
+            except Exception:
+                pass
+            items.append(
+                "|".join(["F", ref, _iu(fp.position.x), _iu(fp.position.y), str(ori), _iu(getattr(fp, "layer", ""))])
+                + "|" + ",".join(sorted(pad_parts))
+            )
+        try:
+            zones = list(board.get_zones() or [])
+        except Exception:
+            zones = []
+        for z in zones:
+            zparts = ["Z", str(getattr(z, "name", ""))]
+            try:
+                zparts.append(z.net.name if z.net else "")
+            except Exception:
+                pass
+            try:
+                zparts.append(",".join(_iu(lv) for lv in (z.layers or [])))
+            except Exception:
+                pass
+            try:
+                outline = z.outline
+                pr = getattr(outline, "proto", None)
+                if pr is not None and hasattr(pr, "SerializeToString"):
+                    zparts.append(hashlib.sha1(pr.SerializeToString(deterministic=True)).hexdigest())
+                else:
+                    zparts.append(str(outline))
+            except Exception:
+                pass
+            items.append("|".join(zparts))
+        try:
+            from tools.ipc_client import get_board_file_path
+
+            real = get_board_file_path(board)
+            if real is not None:
+                for ext in (".kicad_pro", ".kicad_dru"):
+                    sib = real.with_suffix(ext)
+                    if sib.exists():
+                        items.append(f"R|{ext}|{sib.stat().st_mtime_ns}")
+        except Exception:
+            pass
+        h = hashlib.sha1()
+        for s in sorted(items):
+            h.update(s.encode("utf-8", errors="replace"))
+            h.update(b"\x00")
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+def _gate_cache_get(fp: str, fast: bool, zones_fresh: bool, need_islands: bool) -> dict[str, Any] | None:
+    if not fp:
+        return None
+    ent = _ROUTE_CACHE["gate"].get((fp, bool(fast), bool(zones_fresh)))
+    if ent is None:
+        return None
+    if need_islands and ent.get("zone_islands") is None:
+        return None
+    return ent
+
+
+def _gate_cache_put(
+    fp: str,
+    fast: bool,
+    zones_fresh: bool,
+    shorts: int,
+    crossings: int,
+    clearances: int,
+    unconn_by_net: dict[str, int],
+    zone_islands: dict | None,
+) -> None:
+    if not fp:
+        return
+    cache = _ROUTE_CACHE["gate"]
+    key = (fp, bool(fast), bool(zones_fresh))
+    cache[key] = {
+        "shorts": int(shorts),
+        "crossings": int(crossings),
+        "clearances": int(clearances),
+        "unconn_by_net": dict(unconn_by_net or {}),
+        "zone_islands": zone_islands,
+    }
+    cache.move_to_end(key)
+    while len(cache) > _GATE_CACHE_MAX:
+        cache.popitem(last=False)
+
+
+def _route_params_key(**params: Any) -> str:
+    return json.dumps(params, sort_keys=True, default=str)
+
+
+def _fail_memo_get(fp: str, params_key: str) -> set[str]:
+    if not fp:
+        return set()
+    return set(_ROUTE_CACHE["fail_memo"].get((fp, params_key)) or set())
+
+
+def _fail_memo_put(fp: str, params_key: str, failed: list[str] | set[str]) -> None:
+    if not fp:
+        return
+    memo = _ROUTE_CACHE["fail_memo"]
+    key = (fp, params_key)
+    memo[key] = {str(n).lower() for n in failed if n}
+    memo.move_to_end(key)
+    while len(memo) > _FAIL_MEMO_MAX:
+        memo.popitem(last=False)
+
+
+def _gate_from_drc_report(
+    rep: dict[str, Any], ignore_zone_items: bool = False
+) -> tuple[int, int, int, dict[str, int], list[dict[str, Any]]]:
+    """Count copper errors + per-net unconnected items from a kicad-cli DRC JSON report.
+
+    `ignore_zone_items=True` (fast wave mode, zones NOT refilled) skips violations that involve
+    a zone fill, since stale fills would otherwise flag every fresh track as a false short.
+    """
+    shorts = crossings = clearances = 0
+    samples: list[dict[str, Any]] = []
+    for v in rep.get("violations") or []:
+        if v.get("severity") != "error":
+            continue
+        vt = v.get("type", "")
+        if vt not in ("shorting_items", "tracks_crossing", "clearance", "items_not_allowed"):
+            continue
+        descs = [str(it.get("description", "")) for it in (v.get("items") or [])]
+        if ignore_zone_items and vt != "items_not_allowed" and any(d.lstrip().lower().startswith("zone") for d in descs):
+            continue
+        if vt == "shorting_items":
+            shorts += 1
+        elif vt == "tracks_crossing":
+            crossings += 1
+        else:
+            clearances += 1
+        if len(samples) < 10:
+            samples.append({"type": vt, "description": v.get("description", ""), "items": descs[:2]})
+    unconn_by_net: dict[str, int] = {}
+    for item in rep.get("unconnected_items") or []:
+        net_label = ""
+        for sub in item.get("items") or []:
+            sd = str(sub.get("description", ""))
+            if "[" in sd and "]" in sd:
+                net_label = sd.split("[")[-1].split("]")[0].strip()
+                break
+        if net_label:
+            unconn_by_net[net_label] = unconn_by_net.get(net_label, 0) + 1
+    return (shorts, crossings, clearances, unconn_by_net, samples)
+
+
+def _extract_keepout_polys(pcb_txt: str) -> list[dict[str, Any]]:
+    """Extract board + embedded-footprint keepout polygons with layer filter and track/via flags."""
+    if not pcb_txt:
+        return []
+    out: list[dict[str, Any]] = []
+    xy_re = re.compile(r"\(xy\s+([-\d.]+)\s+([-\d.]+)\)")
+    lyrs_re = re.compile(r"\(layers\s+([^)]+)\)")
+    lyr_re = re.compile(r'\(layer\s+"([^"]+)"\)')
+    q_re = re.compile(r'"([^"]+)"')
+    idx = 0
+    while True:
+        pos = pcb_txt.find("(zone", idx)
+        if pos < 0:
+            break
+        depth = 0
+        end = pos
+        for k in range(pos, len(pcb_txt)):
+            ch = pcb_txt[k]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end = k + 1
+                    break
+        blk = pcb_txt[pos:end]
+        idx = end
+        if "(keepout" not in blk:
+            continue
+        no_tracks = "(tracks not_allowed)" in blk
+        no_vias = "(vias not_allowed)" in blk
+        if not (no_tracks or no_vias):
+            continue
+        ps = blk.find("(polygon")
+        if ps < 0:
+            continue
+        pts = [(float(mx), float(my)) for mx, my in xy_re.findall(blk[ps:])]
+        if len(pts) < 3:
+            continue
+        head = blk[:ps]
+        lyrs_set: set[str] | None = set()
+        ml = lyrs_re.search(head)
+        if ml:
+            tokens = q_re.findall(ml.group(1))
+            if any("*" in t or "F&B" in t for t in tokens):
+                lyrs_set = None
+            else:
+                lyrs_set = set(tokens)
+        else:
+            m1 = lyr_re.search(head)
+            if m1:
+                t = m1.group(1)
+                lyrs_set = None if ("*" in t or "F&B" in t) else {t}
+            else:
+                lyrs_set = None
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        out.append(
+            {
+                "bbox": (min(xs), min(ys), max(xs), max(ys)),
+                "pts": pts,
+                "layers": lyrs_set,
+                "no_tracks": no_tracks,
+                "no_vias": no_vias,
+            }
+        )
+    return out
+
+
+def _seg_hits_keepouts(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    layer_name: str,
+    hw: float,
+    ko_polys: list[dict[str, Any]],
+) -> bool:
+    """True if segment p1->p2 on `layer_name` enters or clears inside any track-blocking keepout polygon."""
+    if not ko_polys:
+        return False
+    from tools.codesign import _point_in_poly
+
+    pad = hw + 0.02
+    sx0, sx1 = min(p1[0], p2[0]) - pad, max(p1[0], p2[0]) + pad
+    sy0, sy1 = min(p1[1], p2[1]) - pad, max(p1[1], p2[1]) + pad
+    samples = [
+        (p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t)
+        for t in (0.25, 0.5, 0.75, 1.0)
+    ]
+    for k in ko_polys:
+        if not k.get("no_tracks"):
+            continue
+        lyrs = k.get("layers")
+        if lyrs is not None and layer_name not in lyrs:
+            continue
+        bx0, by0, bx1, by1 = k["bbox"]
+        if sx1 < bx0 or sx0 > bx1 or sy1 < by0 or sy0 > by1:
+            continue
+        pts = k["pts"]
+        if any(_point_in_poly(qx, qy, pts) for qx, qy in samples):
+            return True
+        for a, b in zip(pts, pts[1:] + pts[:1]):
+            if not _seg_seg_clearance_ok(p1, p2, a, b, pad):
+                return True
+    return False
+
+
+def _via_hits_keepouts(vx: float, vy: float, v_rad: float, ko_polys: list[dict[str, Any]]) -> bool:
+    """True if a through-via at (vx, vy) lands inside/too close to any via-blocking keepout polygon."""
+    if not ko_polys:
+        return False
+    from tools.codesign import _point_in_poly
+
+    pad = v_rad + 0.05
+    for k in ko_polys:
+        if not k.get("no_vias"):
+            continue
+        bx0, by0, bx1, by1 = k["bbox"]
+        if vx + pad < bx0 or vx - pad > bx1 or vy + pad < by0 or vy - pad > by1:
+            continue
+        pts = k["pts"]
+        if _point_in_poly(vx, vy, pts):
+            return True
+        for a, b in zip(pts, pts[1:] + pts[:1]):
+            if _pt_seg_dist(vx, vy, a[0], a[1], b[0], b[1]) < pad:
+                return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Net ordering (power trunks first, then diff pairs, then signals)
+# ---------------------------------------------------------------------------
+
+_POWER_NET_RE = re.compile(
+    r"^(\+?\d+(\.\d+)?v\d*|\+?\d+v\d+|\+?batt?|vcc.*|vdd.*|vbat.*|vbus|vin.*|vout.*|vsys|vmot.*|vsw|sw_?node|gnd.*|agnd|dgnd|pgnd|vss|vee|vpp)$",
+    re.IGNORECASE,
+)
+
+
+def _diff_pair_base(net_name: str, all_lower: set[str]) -> str | None:
+    """Return the shared base name if `net_name` has a complementary partner in `all_lower`."""
+    n = net_name.strip()
+    pairs = (("+", "-"), ("_P", "_N"), ("P", "N"), ("_DP", "_DM"))
+    low = n.lower()
+    for a, b in pairs:
+        for mine, other in ((a, b), (b, a)):
+            if low.endswith(mine.lower()) and len(low) > len(mine):
+                base = low[: -len(mine)]
+                if (base + other.lower()) in all_lower:
+                    return base
+    return None
+
+
+def order_nets_for_routing(net_names: list[str], proj_rules: dict[str, Any] | None = None) -> list[str]:
+    """Sort nets for routing: wide power trunks first (netclass width desc), then diff pairs, then signals.
+
+    Pure function. A net is a power trunk when its resolved NetClass track width is wider than the
+    narrowest width in the batch, or its name looks like a supply/ground rail. Diff pairs are nets with a
+    complementary partner in the batch (X+/X-, X_P/X_N, XP/XN, X_DP/X_DM) and are kept adjacent.
+    Signals keep the caller's original relative order.
+    """
+    names = [n for n in (net_names or []) if n]
+    if not names:
+        return []
+    widths: dict[str, float] = {}
+    for n in names:
+        w = 0.0
+        if proj_rules:
+            try:
+                w = float(resolve_net_rule(proj_rules, n).get("track_width_mm", 0.0) or 0.0)
+            except Exception:
+                w = 0.0
+        widths[n] = w
+    base_w = min(widths.values()) if widths else 0.0
+    all_lower = {n.lower() for n in names}
+
+    def _key(item: tuple[int, str]) -> tuple:
+        idx, n = item
+        w = widths.get(n, 0.0)
+        is_pwr = (w > base_w + 0.01) or bool(_POWER_NET_RE.match(n.strip()))
+        if is_pwr:
+            return (0, -w, idx)
+        base = _diff_pair_base(n, all_lower)
+        if base is not None:
+            first_idx = min(i for i, m in enumerate(names) if _diff_pair_base(m, all_lower) == base)
+            return (1, first_idx, idx)
+        return (2, idx)
+
+    return [n for _, n in sorted(enumerate(names), key=_key)]
+
+
+# ---------------------------------------------------------------------------
+# Component-body avoidance keepouts (pure geometry + .kicad_pcb rule-area injection)
+# ---------------------------------------------------------------------------
+
+_SWITCHER_RE = re.compile(
+    r"(LM25\d\d|LM257\d|LM267\d|LM2731|LM3478|MP1584|MP2\d{3}|MP1\d{3}|TPS5\d{3,}|TPS6\d{4}|TPS4\d{4}|XL\d{4}|"
+    r"MC34063|AP6\d{3}|RT8\d{3}|SY8\d{3}|AOZ\d{4}|LMR\d{4,}|LT\d{4}|LTC3\d{3}|MT36\d\d|BUCK|BOOST|"
+    r"SWITCH(ING)?_?REG|DC-?DC)",
+    re.IGNORECASE,
+)
+_POWER_DIODE_FP_RE = re.compile(r"(SMA|SMB|SMC|DO-?214|DO-?201|DO-?41|DO-?15|PowerDI|SOD-?123F|TO-?277|DPAK|D2PAK)", re.IGNORECASE)
+_POWER_DIODE_VAL_RE = re.compile(r"^(SS\d|B\d{3}|SMBJ|SMAJ|SMCJ|MBR|STPS|1N58|1N540|ES\d|US\d|SK\d)", re.IGNORECASE)
+_GND_NET_RE = re.compile(r"^(gnd.*|agnd|dgnd|pgnd|vss|earth)$", re.IGNORECASE)
+_BODY_TIERS_ALL = ("magnetic", "ic", "passive")
+_KP_ZONE_PREFIX = "_kp_body_"
+
+
+def _classify_body(info: dict[str, Any], inductor_nets: set[str] | None = None) -> str | None:
+    """Return the body-keepout tier for a footprint: 'magnetic', 'ic', 'passive' or None.
+
+    magnetic: inductors (L*) and switching regulators (U* whose value/footprint names a buck/boost
+              controller, or any large U* (>= 40 mm^2) sharing a non-GND net with an inductor).
+    ic:       other ICs/LDOs/op-amps/sensors (U*/IC*/PS*/VR*), crystals (Y*/X*), fuses (F*),
+              and power diodes (D* in SMA/SMB/SMC/DO-214/PowerDI/... packages).
+    passive:  remaining 2-3 pad parts with a body area >= 2.5 mm^2 (0603 and up).
+    """
+    ref = str(info.get("ref") or "").strip().upper()
+    val = str(info.get("value") or "")
+    fpn = str(info.get("footprint") or "")
+    pads = info.get("pads") or []
+    bbox = info.get("bbox")
+    if not ref or not bbox:
+        return None
+    x0, y0, x1, y1 = bbox
+    area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    if re.match(r"^L\d", ref):
+        return "magnetic"
+    if re.match(r"^(U|IC|PS|VR)\d", ref):
+        if _SWITCHER_RE.search(val) or _SWITCHER_RE.search(fpn):
+            return "magnetic"
+        if area >= 40.0 and inductor_nets:
+            own = {str(p.get("net") or "").lower() for p in pads if p.get("net")}
+            own = {n for n in own if not _GND_NET_RE.match(n)}
+            if own & inductor_nets:
+                return "magnetic"
+        return "ic"
+    if re.match(r"^(Y|X|F)\d", ref):
+        return "ic"
+    if re.match(r"^D\d", ref) and (_POWER_DIODE_FP_RE.search(fpn) or _POWER_DIODE_VAL_RE.search(val)):
+        return "ic"
+    if 1 <= len(pads) <= 3 and area >= 2.5:
+        return "passive"
+    return None
+
+
+def _pad_rect(p: dict[str, Any]) -> tuple[float, float, float, float]:
+    x, y = float(p["x"]), float(p["y"])
+    hw, hh = float(p.get("hw", 0.4)), float(p.get("hh", 0.4))
+    return (x - hw, y - hh, x + hw, y + hh)
+
+
+def _cut_rect_around(
+    rect: tuple[float, float, float, float],
+    obstacles: list[tuple[float, float, float, float]],
+    margin: float,
+    min_size: float = 0.6,
+) -> tuple[float, float, float, float] | None:
+    """Shrink `rect` until no obstacle (+margin) overlaps it.
+
+    Uses exact max-area branch-and-bound when <= 20 obstacles overlap, with a greedy fallback
+    above that. Returns None if no remaining rectangle meets `min_size` on both axes.
+    """
+    rx0, ry0, rx1, ry1 = rect
+    padded = [
+        (ox0 - margin, oy0 - margin, ox1 + margin, oy1 + margin)
+        for ox0, oy0, ox1, oy1 in obstacles
+        if (ox1 + margin) > rx0 and (ox0 - margin) < rx1 and (oy1 + margin) > ry0 and (oy0 - margin) < ry1
+    ]
+    if not padded:
+        return rect if (rx1 - rx0) >= min_size and (ry1 - ry0) >= min_size else None
+
+    if len(padded) <= 20:
+        best_rect: tuple[float, float, float, float] | None = None
+        best_area = 0.0
+
+        def _search(cx0: float, cy0: float, cx1: float, cy1: float) -> None:
+            nonlocal best_rect, best_area
+            w, h = cx1 - cx0, cy1 - cy0
+            if w < min_size or h < min_size or w * h <= best_area:
+                return
+            hit = None
+            for obs in padded:
+                if obs[2] > cx0 and obs[0] < cx1 and obs[3] > cy0 and obs[1] < cy1:
+                    hit = obs
+                    break
+            if hit is None:
+                best_rect = (cx0, cy0, cx1, cy1)
+                best_area = w * h
+                return
+            ox0, oy0, ox1, oy1 = hit
+            cands = [
+                (cx0, cy0, min(cx1, ox0), cy1),
+                (max(cx0, ox1), cy0, cx1, cy1),
+                (cx0, cy0, cx1, min(cy1, oy0)),
+                (cx0, max(cy0, oy1), cx1, cy1),
+            ]
+            cands.sort(key=lambda c: (c[2] - c[0]) * (c[3] - c[1]), reverse=True)
+            for nx0, ny0, nx1, ny1 in cands:
+                if (nx1 - nx0) >= min_size and (ny1 - ny0) >= min_size:
+                    _search(nx0, ny0, nx1, ny1)
+
+        _search(rx0, ry0, rx1, ry1)
+        return best_rect
+
+    x0, y0, x1, y1 = rect
+    for ox0, oy0, ox1, oy1 in padded:
+        if ox1 <= x0 or ox0 >= x1 or oy1 <= y0 or oy0 >= y1:
+            continue
+        cands = [
+            (x0, y0, min(x1, ox0), y1),
+            (max(x0, ox1), y0, x1, y1),
+            (x0, y0, x1, min(y1, oy0)),
+            (x0, max(y0, oy1), x1, y1),
+        ]
+        best = None
+        best_area = 0.0
+        for c in cands:
+            w, h = c[2] - c[0], c[3] - c[1]
+            if w <= 0 or h <= 0:
+                continue
+            if w * h > best_area:
+                best, best_area = c, w * h
+        if best is None:
+            return None
+        x0, y0, x1, y1 = best
+    if (x1 - x0) < min_size or (y1 - y0) < min_size:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def compute_body_keepouts(
+    infos: list[dict[str, Any]],
+    target_nets_lower: set[str],
+    copper_layers: list[str] | None = None,
+    target_vias: list[tuple[float, float, float]] | None = None,
+    tiers: tuple[str, ...] = _BODY_TIERS_ALL,
+    magnetic_margin_mm: float = 0.5,
+    passive_inset_mm: float = 0.25,
+    pad_margin_mm: float = 0.4,
+) -> list[dict[str, Any]]:
+    """Pure geometry: derive keepout rectangles from footprint body data.
+
+    `infos` items: {ref, value, footprint, layer ('F.Cu'|'B.Cu'), bbox (x0,y0,x1,y1 courtyard mm),
+    pads: [{number, net, x, y, hw, hh, smd}]}.
+
+    Rules (target nets = nets routed in this call):
+      - magnetic: tracks AND vias blocked on ALL copper layers inside courtyard + magnetic_margin_mm.
+      - ic:       tracks blocked on the footprint's own side, vias blocked everywhere in the courtyard.
+      - passive:  vias blocked inside the (slightly inset) courtyard.
+    Graceful fallback: a footprint touching a target net keeps only its pad-free CORE (the courtyard
+    cut back around every own pad) so the target net can still reach its pads; passives touching a
+    target net are skipped. Every keepout is also cut back around target-net pads of OTHER footprints
+    and existing target-net vias, so overlapping courtyards can never seal off a target pad.
+    """
+    targets = {str(n).lower() for n in (target_nets_lower or set()) if n}
+    layers_all = list(copper_layers or ["F.Cu", "B.Cu"])
+    inductor_nets: set[str] = set()
+    for info in infos:
+        if re.match(r"^L\d", str(info.get("ref") or "").upper()):
+            for p in info.get("pads") or []:
+                n = str(p.get("net") or "").lower()
+                if n and not _GND_NET_RE.match(n):
+                    inductor_nets.add(n)
+    target_pad_rects: list[tuple[str, tuple[float, float, float, float]]] = []
+    for info in infos:
+        for p in info.get("pads") or []:
+            if str(p.get("net") or "").lower() in targets:
+                target_pad_rects.append((str(info.get("ref") or ""), _pad_rect(p)))
+    via_rects = [(x - r, y - r, x + r, y + r) for x, y, r in (target_vias or [])]
+
+    out: list[dict[str, Any]] = []
+    for info in infos:
+        tier = _classify_body(info, inductor_nets)
+        if tier is None or tier not in tiers:
+            continue
+        ref = str(info.get("ref") or "")
+        pads = info.get("pads") or []
+        own_nets = {str(p.get("net") or "").lower() for p in pads if p.get("net")}
+        related = bool(own_nets & targets)
+        if related and tier == "passive":
+            continue
+        x0, y0, x1, y1 = info["bbox"]
+        if tier == "magnetic":
+            m = float(magnetic_margin_mm)
+            rect = (x0 - m, y0 - m, x1 + m, y1 + m)
+        elif tier == "passive":
+            ins = float(passive_inset_mm)
+            rect = (x0 + ins, y0 + ins, x1 - ins, y1 - ins)
+        else:
+            rect = (x0, y0, x1, y1)
+        if rect[2] - rect[0] <= 0 or rect[3] - rect[1] <= 0:
+            continue
+        obstacles = [r for oref, r in target_pad_rects if oref != ref] + via_rects
+        if related:
+            obstacles = [_pad_rect(p) for p in pads] + obstacles
+        cut = _cut_rect_around(rect, obstacles, pad_margin_mm, min_size=0.5 if tier == "passive" else 0.6)
+        if cut is None:
+            continue
+        side = str(info.get("layer") or "F.Cu")
+        if side not in ("F.Cu", "B.Cu"):
+            side = "F.Cu"
+        if tier == "magnetic":
+            ko_layers, block_tracks = list(layers_all), True
+        elif tier == "ic":
+            ko_layers, block_tracks = [side], True
+        else:
+            ko_layers, block_tracks = [side], False
+        out.append(
+            {
+                "ref": ref,
+                "tier": tier,
+                "mode": "core" if related else "full",
+                "layers": ko_layers,
+                "block_tracks": block_tracks,
+                "block_vias": True,
+                "rect": tuple(round(c, 3) for c in cut),
+            }
+        )
+    return out
+
+
+def _keepout_zone_sexpr(ko: dict[str, Any]) -> str:
+    import uuid as _uuid
+
+    kx0, ky0, kx1, ky1 = ko["rect"]
+    kind = "core" if ko.get("mode") == "core" else "avoid"
+    layers = ko.get("layers") or ["F.Cu"]
+    if len(layers) == 1:
+        layer_clause = f'\t\t(layer "{layers[0]}")\n'
+    else:
+        layer_clause = "\t\t(layers " + " ".join(f'"{ln}"' for ln in layers) + ")\n"
+    return (
+        f"\t(zone\n"
+        f"\t\t(net 0)\n"
+        f'\t\t(net_name "")\n'
+        f"{layer_clause}"
+        f'\t\t(uuid "{_uuid.uuid4()}")\n'
+        f'\t\t(name "{_KP_ZONE_PREFIX}{kind}_{ko["ref"]}")\n'
+        f"\t\t(hatch edge 0.5)\n"
+        f"\t\t(connect_pads (clearance 0))\n"
+        f"\t\t(min_thickness 0.25)\n"
+        f"\t\t(keepout\n"
+        f"\t\t\t(tracks {'not_allowed' if ko.get('block_tracks') else 'allowed'})\n"
+        f"\t\t\t(vias {'not_allowed' if ko.get('block_vias', True) else 'allowed'})\n"
+        f"\t\t\t(pads allowed)\n"
+        f"\t\t\t(copperpour allowed)\n"
+        f"\t\t\t(footprints allowed)\n"
+        f"\t\t)\n"
+        f"\t\t(polygon (pts (xy {kx0:.3f} {ky0:.3f}) (xy {kx1:.3f} {ky0:.3f}) "
+        f"(xy {kx1:.3f} {ky1:.3f}) (xy {kx0:.3f} {ky1:.3f})))\n"
+        f"\t)\n"
+    )
+
+
+def _strip_kp_zones(pcb_text: str) -> str:
+    """Remove every temporary `_kp_body_*` keepout zone block (balanced-paren scan)."""
+    out: list[str] = []
+    i = 0
+    n = len(pcb_text)
+    while True:
+        j = pcb_text.find("(zone", i)
+        if j < 0:
+            out.append(pcb_text[i:])
+            break
+        nxt = pcb_text[j + 5 : j + 6]
+        if nxt and not (nxt.isspace() or nxt == ")"):
+            out.append(pcb_text[i : j + 5])
+            i = j + 5
+            continue
+        depth = 0
+        k = j
+        while k < n:
+            c = pcb_text[k]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        block = pcb_text[j : k + 1]
+        if _KP_ZONE_PREFIX in block:
+            out.append(pcb_text[i:j])
+        else:
+            out.append(pcb_text[i : k + 1])
+        i = k + 1
+    return "".join(out)
+
+
+_FP_REF_RE = re.compile(
+    r'\(\s*(?:property\s+"Reference"|fp_text\s+reference)\s+"([^"]+)"',
+    re.IGNORECASE,
+)
+_DEFERRED_TP_REF_RE = re.compile(r"^TP\d*$", re.IGNORECASE)
+
+
+def _strip_footprints_from_pcb_text(pcb_text: str, refs_to_strip: set[str]) -> str:
+    """Remove top-level `(footprint ...)` blocks matching `refs_to_strip` (balanced-paren + quote scan)."""
+    refs_lower = {str(r).strip().lower() for r in (refs_to_strip or set()) if str(r).strip()}
+    if not refs_lower:
+        return pcb_text
+    out: list[str] = []
+    i = 0
+    n = len(pcb_text)
+    while True:
+        j = pcb_text.find("(footprint", i)
+        if j < 0:
+            out.append(pcb_text[i:])
+            break
+        nxt = pcb_text[j + 10 : j + 11]
+        if nxt and not (nxt.isspace() or nxt in ('"', "(")):
+            out.append(pcb_text[i : j + 10])
+            i = j + 10
+            continue
+        depth = 0
+        k = j
+        in_str = False
+        esc = False
+        while k < n:
+            c = pcb_text[k]
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    in_str = False
+            else:
+                if c == '"':
+                    in_str = True
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+            k += 1
+        block = pcb_text[j : k + 1]
+        m = _FP_REF_RE.search(block)
+        if m and m.group(1).strip().lower() in refs_lower:
+            out.append(pcb_text[i:j])
+        else:
+            out.append(pcb_text[i : k + 1])
+        i = k + 1
+    return "".join(out)
+
+
+def _scan_offboard_pads(board: Any, target_patterns: list[str] | None = None) -> tuple[set[str], list[str]]:
+    """Inspect pads outside Edge.Cuts.
+
+    Returns `(deferred_offboard_tps, non_tp_offboard_hits)` where single-pad `TP*` footprints
+    outside Edge.Cuts are treated as intentionally deferred test points (stripped before routing
+    so power/signal routing is never blocked while test points wait for `place_test_points`).
+    """
+    deferred_tps: set[str] = set()
+    offboard_hits: list[str] = []
+    try:
+        from tools.placement import _get_board_edge_bbox
+        edge_bb = _get_board_edge_bbox(board)
+    except Exception:
+        return deferred_tps, offboard_hits
+    if edge_bb is None:
+        return deferred_tps, offboard_hits
+    ex0, ey0, ex1, ey1 = edge_bb
+    pats = [str(n) for n in (target_patterns or []) if n]
+
+    def _matches_target(net_name: str) -> bool:
+        if not net_name or not pats:
+            return False
+        nl = net_name.lower()
+        for pat in pats:
+            if any(ch in pat for ch in "*?["):
+                if fnmatch.fnmatchcase(nl, pat.lower()):
+                    return True
+            elif nl == pat.lower() or net_name == pat:
+                return True
+        return False
+
+    for fp in board.get_footprints():
+        if not getattr(fp, "definition", None):
+            continue
+        fref = fp.reference_field.text.value.strip() if getattr(fp, "reference_field", None) else ""
+        pads = list(getattr(fp.definition, "pads", None) or [])
+        is_single_tp = bool(_DEFERRED_TP_REF_RE.match(fref)) and len(pads) <= 1
+        for p in pads:
+            px, py = to_mm(p.position.x), to_mm(p.position.y)
+            if ex0 - 0.5 <= px <= ex1 + 0.5 and ey0 - 0.5 <= py <= ey1 + 0.5:
+                continue
+            if is_single_tp:
+                deferred_tps.add(fref)
+            else:
+                pn = p.net.name if p.net and p.net.name else ""
+                if _matches_target(pn):
+                    offboard_hits.append(f"{fref}.{p.number}[{pn}]@({px:.1f},{py:.1f})")
+    return deferred_tps, offboard_hits
+
+
+def _inject_keepouts_into_pcb_text(pcb_text: str, keepouts: list[dict[str, Any]]) -> str:
+    base = _strip_kp_zones(pcb_text)
+    if not keepouts:
+        return base
+    end_idx = base.rfind(")")
+    if end_idx <= 0:
+        return base
+    return base[:end_idx] + "\n" + "".join(_keepout_zone_sexpr(k) for k in keepouts) + "\n)\n"
+
+
+def _courtyard_bbox_mm(fp) -> tuple[float, float, float, float] | None:
+    """Union bbox of the footprint's F/B.CrtYd shapes (computed locally, no IPC round-trip)."""
+    try:
+        from kipy.proto.board.board_types_pb2 import BoardLayer
+
+        crt = {int(BoardLayer.BL_F_CrtYd), int(BoardLayer.BL_B_CrtYd)}
+    except Exception:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    try:
+        for sh in getattr(fp.definition, "shapes", None) or []:
+            try:
+                if int(getattr(sh, "layer", -1)) not in crt:
+                    continue
+                bb = sh.bounding_box()
+                x0, y0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
+                xs += [x0, x0 + to_mm(bb.size.x)]
+                ys += [y0, y0 + to_mm(bb.size.y)]
+            except Exception:
+                continue
+    except Exception:
+        return None
+    if not xs or (max(xs) - min(xs)) < 0.2 or (max(ys) - min(ys)) < 0.2:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _collect_body_infos(board) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract per-footprint body info for keepout generation + the flat list of SMD pads."""
+    infos: list[dict[str, Any]] = []
+    smd_pads: list[dict[str, Any]] = []
+    try:
+        from tools.placement import _fp_bbox_mm
+    except Exception:
+        _fp_bbox_mm = None  # type: ignore[assignment]
+    for fp in board.get_footprints():
+        if not getattr(fp, "definition", None):
+            continue
+        try:
+            ref = fp.reference_field.text.value.strip()
+        except Exception:
+            ref = ""
+        try:
+            val = fp.value_field.text.value
+        except Exception:
+            val = ""
+        fpn = ""
+        try:
+            fid = fp.definition.id
+            fpn = str(getattr(fid, "name", "") or fid)
+        except Exception:
+            pass
+        try:
+            side = board.get_layer_name(int(fp.layer))
+        except Exception:
+            side = "F.Cu"
+        bbox = _courtyard_bbox_mm(fp)
+        if bbox is None and _fp_bbox_mm is not None:
+            try:
+                bbox = _fp_bbox_mm(board, fp)
+            except Exception:
+                bbox = None
+        pads: list[dict[str, Any]] = []
+        for p in fp.definition.pads:
+            try:
+                px, py = to_mm(p.position.x), to_mm(p.position.y)
+            except Exception:
+                continue
+            hw = hh = 0.4
+            try:
+                sz = p.padstack.copper_layers[0].size
+                hw, hh = to_mm(sz.x) * 0.5, to_mm(sz.y) * 0.5
+            except Exception:
+                pass
+            ang = 0.0
+            for getter in (lambda: p.orientation.degrees, lambda: fp.orientation.degrees, lambda: p.padstack.angle.degrees):
+                try:
+                    ang = float(getter())
+                    break
+                except Exception:
+                    continue
+            a = math.radians(ang)
+            ca, sa = abs(math.cos(a)), abs(math.sin(a))
+            hw, hh = ca * hw + sa * hh, sa * hw + ca * hh
+            ptype = str(getattr(p, "pad_type", "") or "")
+            th = _pad_is_through_hole(p) or ("PTH" in ptype.upper())
+            net = p.net.name if getattr(p, "net", None) and p.net.name else ""
+            pd = {"number": str(getattr(p, "number", "")), "net": net, "x": px, "y": py, "hw": hw, "hh": hh, "smd": not th}
+            pads.append(pd)
+            if not th:
+                smd_pads.append({"ref": ref, **pd})
+        if bbox is None and pads:
+            bbox = (
+                min(pd["x"] - pd["hw"] for pd in pads) - 0.3,
+                min(pd["y"] - pd["hh"] for pd in pads) - 0.3,
+                max(pd["x"] + pd["hw"] for pd in pads) + 0.3,
+                max(pd["y"] + pd["hh"] for pd in pads) + 0.3,
+            )
+        infos.append({"ref": ref, "value": val, "footprint": fpn, "layer": side, "bbox": bbox, "pads": pads})
+    return infos, smd_pads
+
+
+def _target_via_points(board, target_nets_lower: set[str]) -> list[tuple[float, float, float]]:
+    pts: list[tuple[float, float, float]] = []
+    try:
+        for v in board.get_vias():
+            if v.net and v.net.name and v.net.name.lower() in target_nets_lower:
+                pts.append((to_mm(v.position.x), to_mm(v.position.y), max(0.2, to_mm(v.diameter) / 2.0)))
+    except Exception:
+        pass
+    return pts
+
+
+def _write_body_keepout_copy(
+    in_pcb: Path,
+    out_path: Path,
+    keepouts: list[dict[str, Any]],
+    strip_refs: set[str] | None = None,
+) -> bool:
+    if not keepouts and not strip_refs:
+        return False
+    try:
+        raw = in_pcb.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if raw.rfind(")") <= 0:
+        return False
+    body_txt = _strip_footprints_from_pcb_text(raw, strip_refs) if strip_refs else raw
+    out_path.write_text(_inject_keepouts_into_pcb_text(body_txt, keepouts), encoding="utf-8")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Via-in-pad detection
+# ---------------------------------------------------------------------------
+
+def find_vias_in_smd_pads(
+    vias: list[tuple],
+    smd_pads: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return routed vias whose DRILL overlaps any SMD pad copper (any net).
+
+    `vias`: (net, x, y, size, drill) tuples (mm). `smd_pads`: {ref, number, net, x, y, hw, hh}
+    axis-aligned half extents (mm). Through-hole pads are never passed in, so vias inside a
+    same-net PTH are not flagged.
+    """
+    hits: list[dict[str, Any]] = []
+    for v in vias:
+        try:
+            vnet, vx, vy, _vsize, vdrill = v[0], float(v[1]), float(v[2]), float(v[3]), float(v[4])
+        except Exception:
+            continue
+        r = max(0.0, vdrill) / 2.0
+        for p in smd_pads:
+            dx = max(abs(vx - float(p["x"])) - float(p["hw"]), 0.0)
+            dy = max(abs(vy - float(p["y"])) - float(p["hh"]), 0.0)
+            if math.hypot(dx, dy) < r - 1e-6:
+                hits.append(
+                    {
+                        "net": vnet,
+                        "via_mm": [round(vx, 3), round(vy, 3)],
+                        "drill_mm": round(vdrill, 3),
+                        "pad": f"{p.get('ref', '')}.{p.get('number', '')}",
+                        "pad_net": p.get("net", ""),
+                    }
+                )
+                break
+    return hits
+
+
+def _new_vias_for_nets(before_vias: list[tuple], after_vias: list[tuple], nets_lower: set[str]) -> list[tuple]:
+    added = collections.Counter(after_vias) - collections.Counter(before_vias)
+    return [v for v in added.elements() if str(v[0]).lower() in nets_lower]
+
+
+def _parse_router_summary(stdout: str) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    for line in (stdout or "").splitlines():
+        s = line.strip()
+        if s.startswith("JSON_SUMMARY:"):
+            try:
+                summary = json.loads(s[len("JSON_SUMMARY:"):].strip())
+            except Exception:
+                pass
+    return summary
+
+
+def _router_failed_nets(summary: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for k in ("failed_nets", "failed_single"):
+        for n in summary.get(k) or []:
+            s = str(n.get("net") if isinstance(n, dict) else n).strip()
+            if s and s not in out:
+                out.append(s)
+    return out
+
+
 def autoroute_nets(
     net_names: list[str],
     track_width_mm: float = 0.2,
@@ -968,8 +1967,24 @@ def autoroute_nets(
     power_widths_mm: list[float] | None = None,
     allow_blocker_shove: bool = False,
     allow_escalation: bool = False,
+    body_keepouts: bool = True,
+    fast: bool = False,
 ) -> str:
     """Obstacle-aware Rust A* autorouting for one or more nets, injected LIVE into KiCad (never saves to disk).
+
+    Batch tip: pass 10-20 signal nets per call (not 2-3). Snapshot/DRC/refill overhead is paid once per
+    call, the router orders the batch itself, and when power trunks are mixed with signals the wide trunks
+    are routed first (see `order_nets_for_routing`).
+
+    Wave mode: during a multi-call routing wave pass `fast=True` — it skips zone refill and zone-island
+    continuity analysis (short/crossing/clearance DRC gating is kept, ignoring stale-fill items). At the
+    END of the wave, call `refill_zones` once and run a full DRC (`run_live_drc` / `verify_drc_and_erc`).
+
+    Speed: the pre-route DRC gate is reused from the previous call's post-route gate when the live copper
+    fingerprint is unchanged, and the pre-route refill is skipped when nothing changed since the last refill.
+    If a net already failed on the identical copper with identical parameters, it is not re-searched
+    (`status: "unchanged_failure"`): move a part, change parameters, or pass `allow_blocker_shove=True`.
+    The result includes `elapsed_s` per phase (snapshot, drc_pre, route, inject, drc_post, ...).
 
     Args:
         net_names: List of net names or glob patterns to route.
@@ -985,7 +2000,23 @@ def autoroute_nets(
         power_widths_mm: Optional matching widths in mm for power_nets.
         allow_blocker_shove: If True, allows co-routing/shoving nearby blocking signal nets if a net fails (default False).
         allow_escalation: If True, allows route.py to downsize vias/tracks to board floors on tight pins (default False).
+        body_keepouts: If True (default), unrelated component bodies become temporary router keepouts:
+            inductors/switchers block tracks+vias on ALL layers (courtyard +0.5 mm); ICs/LDOs/op-amps/sensors/
+            crystals/power diodes block tracks on their own side and vias everywhere; larger 2-terminal parts
+            block vias. Nets that fail under keepouts are retried once with magnetics-only keepouts.
+        fast: If True, batch wave mode: no zone refill / zone-island analysis (refill + full DRC once at end of wave).
     """
+    t_start = time.perf_counter()
+    timings: dict[str, float] = {}
+
+    def _tick(phase: str, t0: float) -> None:
+        timings[phase] = round(timings.get(phase, 0.0) + (time.perf_counter() - t0), 3)
+
+    def _elapsed() -> dict[str, float]:
+        out = dict(timings)
+        out["total"] = round(time.perf_counter() - t_start, 3)
+        return out
+
     if not net_names:
         return json.dumps({"status": "error", "error": "Provide at least one net name in net_names."})
     krt_err = _ensure_krt_available()
@@ -993,39 +2024,26 @@ def autoroute_nets(
         return json.dumps({"status": "error", "error": krt_err})
 
     _, board = connect()
-    # Fail-fast guard: never waste 60-120s running Rust A* on nets whose pads sit outside Edge.Cuts!
+    # Fail-fast guard: refuse nets whose non-TP pads sit outside Edge.Cuts,
+    # while collecting intentionally deferred off-board TP* test points to strip from route.py input.
+    deferred_offboard_tps: set[str] = set()
     try:
-        from tools.placement import _get_board_edge_bbox
-        edge_bb = _get_board_edge_bbox(board)
-        if edge_bb is not None:
-            ex0, ey0, ex1, ey1 = edge_bb
-            req_set = set(net_names)
-            offboard_hits: list[str] = []
-            for fp in board.get_footprints():
-                if not fp.definition:
-                    continue
-                fref = fp.reference_field.text.value if fp.reference_field else ""
-                for p in fp.definition.pads:
-                    pn = p.net.name if p.net and p.net.name else ""
-                    if pn in req_set:
-                        px, py = to_mm(p.position.x), to_mm(p.position.y)
-                        if not (ex0 - 0.5 <= px <= ex1 + 0.5 and ey0 - 0.5 <= py <= ey1 + 0.5):
-                            offboard_hits.append(f"{fref}.{p.number}[{pn}]@({px:.1f},{py:.1f})")
-            if offboard_hits:
-                return json.dumps(
-                    {
-                        "status": "error",
-                        "error": (
-                            "Refusing to autoroute nets with pads sitting outside Edge.Cuts "
-                            "(Rust A* cannot route off-board). Place these footprints inside the board first "
-                            "using `place_offboard_parts` or `replicate_channel`."
-                        ),
-                        "offboard_pads": offboard_hits[:12],
-                    },
-                    indent=2,
-                )
+        deferred_offboard_tps, offboard_hits = _scan_offboard_pads(board, net_names)
+        if offboard_hits:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "error": (
+                        "Refusing to autoroute nets with pads sitting outside Edge.Cuts "
+                        "(Rust A* cannot route off-board). Place these footprints inside the board first "
+                        "using `place_offboard_parts` or `replicate_channel`."
+                    ),
+                    "offboard_pads": offboard_hits[:12],
+                },
+                indent=2,
+            )
     except Exception:
-        pass
+        deferred_offboard_tps = set()
 
     # Enforce project DRC floors from .kicad_pro / .kicad_dru / netclasses:
     # - clearance uses strictest of requested & NetClass/board minimum (KiCad DRC enforces NetClass clearance)
@@ -1047,6 +2065,8 @@ def autoroute_nets(
     all_board_net_names = [n.name for n in board.get_nets() if n and n.name]
     allowed_nets: set[str] = set()
     resolved_cli_nets: list[str] = []
+    expanded_ordered: list[str] = []
+    any_unmatched_glob = False
     for pat in net_names:
         if any(ch in pat for ch in "*?["):
             matched_any = False
@@ -1055,21 +2075,94 @@ def autoroute_nets(
                 if fnmatch.fnmatchcase(bn.lower(), pat.lower()) or fnmatch.fnmatchcase(normalize_net_name(bn), pat_norm):
                     allowed_nets.add(bn)
                     matched_any = True
-            resolved_cli_nets.append(pat if not matched_any else pat)
+                    if bn not in expanded_ordered:
+                        expanded_ordered.append(bn)
+            if not matched_any:
+                any_unmatched_glob = True
+            resolved_cli_nets.append(pat)
         else:
             canon = resolve_net_name(all_board_net_names, pat)
             allowed_nets.add(canon)
             resolved_cli_nets.append(canon)
+            if canon not in expanded_ordered:
+                expanded_ordered.append(canon)
+
+    params_key = _route_params_key(
+        w=eff_width, c=eff_clearance, vs=eff_via_size, vd=eff_via_drill, layers=layers, rip=rip_existing, bus=bus,
+        via_cost=via_cost, pn=power_nets, pw=power_widths_mm, shove=allow_blocker_shove, esc=allow_escalation,
+        body=body_keepouts, fast=fast,
+    )
+
+    t0 = time.perf_counter()
+    fp0 = _live_copper_fingerprint(board)
+    _tick("fingerprint", t0)
+
+    # Fail-fast: nets that already failed on this exact copper with these exact params are not re-searched.
+    memo_failed = _fail_memo_get(fp0, params_key)
+    skipped_unchanged: list[str] = sorted(n for n in allowed_nets if n.lower() in memo_failed)
+    if skipped_unchanged and not any_unmatched_glob:
+        if len(skipped_unchanged) == len(allowed_nets):
+            return json.dumps(
+                {
+                    "status": "unchanged_failure",
+                    "nets": net_names,
+                    "failed_nets": skipped_unchanged,
+                    "failed_count": len(skipped_unchanged),
+                    "segments_added": 0,
+                    "vias_added": 0,
+                    "hint": (
+                        "These nets already failed on the identical board copper with identical parameters; "
+                        "re-running the Rust A* search would fail again. Move/rotate a blocking part, change "
+                        "layers/width/clearance/via_cost, rip a blocker, or retry with allow_blocker_shove=True."
+                    ),
+                    "elapsed_s": _elapsed(),
+                },
+                indent=2,
+            )
+        skip_low = {n.lower() for n in skipped_unchanged}
+        allowed_nets = {n for n in allowed_nets if n.lower() not in skip_low}
+        expanded_ordered = [n for n in expanded_ordered if n.lower() not in skip_low]
+        resolved_cli_nets = list(expanded_ordered)
+    else:
+        skipped_unchanged = []
+
+    # Power-trunk-first ordering: when wide trunks are mixed with signals, hand route.py an explicit
+    # trunk-first list with `--ordering original` (otherwise route.py's MPS crossing-conflict order is kept).
+    ordering_used = "mps"
+    if len(expanded_ordered) > 1 and not bus and not any_unmatched_glob:
+        ordered = order_nets_for_routing(expanded_ordered, proj_rules)
+        try:
+            ow = [float(resolve_net_rule(proj_rules, n).get("track_width_mm", 0.0) or 0.0) for n in ordered]
+        except Exception:
+            ow = []
+        base_w = min(ow) if ow else 0.0
+        n_trunks = sum(
+            1 for n, w in zip(ordered, ow) if (w > base_w + 0.01) or _POWER_NET_RE.match(n.strip())
+        ) if ow else 0
+        if 0 < n_trunks < len(ordered):
+            resolved_cli_nets = ordered
+            ordering_used = "power_trunks_first"
 
     # Refill stale copper zones BEFORE snapshotting so moved footprints don't sit on stale fills
     # (prevents false-positive in_shorts AND prevents stale F.Cu pours from forcing unnecessary vias).
+    # Skipped entirely in fast mode, and skipped when copper is unchanged since the last refill.
     has_zones = False
+    zones_refilled_pre = False
     try:
         has_zones = bool(board.get_zones())
-        if has_zones:
-            board.refill_zones()
     except Exception:
-        pass
+        has_zones = False
+    if has_zones and not fast and (not fp0 or _ROUTE_CACHE["last_refill_fp"] != fp0):
+        t0 = time.perf_counter()
+        try:
+            board.refill_zones()
+            zones_refilled_pre = True
+            _ROUTE_CACHE["last_refill_fp"] = fp0 or None
+        except Exception:
+            pass
+        _tick("refill", t0)
+    zones_fresh = (not has_zones) or (bool(fp0) and _ROUTE_CACHE["last_refill_fp"] == fp0)
+    need_islands = has_zones and not fast
 
     eff_layers = list(layers) if layers else _auto_signal_layers(board)
     poured_plane_layers = _detect_poured_plane_layers(board)
@@ -1089,17 +2182,26 @@ def autoroute_nets(
         eff_power_nets, eff_power_widths = [], []
     explicit_pwr_lower = {p.lower() for p in eff_power_nets}
     inherited_netclass_widths: dict[str, float] = {}
+    min_board_w_nc = float(proj_rules["rules"]["min_track_width_mm"])
     for target_n in sorted(allowed_nets):
         if target_n.lower() in explicit_pwr_lower:
             continue
-        nc_w = round(float(resolve_net_rule(proj_rules, target_n).get("track_width_mm", eff_width)), 4)
-        if nc_w > eff_width + 0.01:
+        orig_nc_w = round(float(resolve_net_rule(proj_rules, target_n).get("track_width_mm", eff_width)), 4)
+        nc_w = orig_nc_w
+        net_pitch = _min_target_pad_pitch_mm(board, {target_n})
+        capped_by_pitch = False
+        if net_pitch is not None and net_pitch <= 0.85:
+            pitch_cap = round(max(min_board_w_nc, net_pitch - eff_clearance - 0.10), 4)
+            if pitch_cap < nc_w - 0.005:
+                nc_w = pitch_cap
+                capped_by_pitch = True
+        if orig_nc_w > min_board_w_nc + 0.01 and (nc_w >= eff_width - 0.01 or capped_by_pitch):
             eff_power_nets.append(target_n)
             eff_power_widths.append(nc_w)
             inherited_netclass_widths[target_n] = nc_w
 
     min_pad_pitch = _min_target_pad_pitch_mm(board, allowed_nets)
-    grid_step_mm = 0.05 if (min_pad_pitch is not None and min_pad_pitch < 0.75) else 0.1
+    grid_step_mm = 0.05 if (min_pad_pitch is not None and min_pad_pitch <= 0.85) else 0.1
     same_net_pad_clr = 0.15 if grid_step_mm <= 0.05 else 0.25
 
     # Add 0.015 mm smoothing/45°-diagonal grid-quantization clearance guardband so 0.05 mm grids never fall 4 µm short of DRC
@@ -1119,65 +2221,126 @@ def autoroute_nets(
         if v.net and v.net.name.lower() in allowed_lower
     ]
 
+    # Component-body geometry (keepouts + via-in-pad guard) — one footprint pass
+    t0 = time.perf_counter()
+    body_infos: list[dict[str, Any]] = []
+    smd_pads: list[dict[str, Any]] = []
+    try:
+        body_infos, smd_pads = _collect_body_infos(board)
+    except Exception:
+        body_infos, smd_pads = [], []
+    keepouts: list[dict[str, Any]] = []
+    if body_keepouts and body_infos:
+        try:
+            keepouts = compute_body_keepouts(
+                body_infos,
+                allowed_lower,
+                copper_layers=eff_layers,
+                target_vias=_target_via_points(board, allowed_lower),
+                pad_margin_mm=round(eff_clearance + eff_width / 2.0 + 0.1, 3),
+            )
+        except Exception:
+            keepouts = []
+    _tick("keepouts", t0)
+
+    via_in_pad_rejected: list[dict[str, Any]] = []
+    keepout_relaxed_nets: list[str] = []
+    gate_cache_hit = False
     in_zone_islands: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    t0 = time.perf_counter()
     with temp_board_snapshot(board) as in_pcb:
         out_pcb = in_pcb.parent / f"routed_{in_pcb.name}"
         before_segs, before_vias = _parse_pcb_segments_and_vias(in_pcb)
-        in_shorts, in_crossings, in_clearances, in_unconn_by_net, _ = _snapshot_copper_gate(in_pcb)
-        if has_zones:
-            try:
-                from tools.zones_and_3d import summarize_zone_islands
-                in_zone_islands, _, _ = summarize_zone_islands(in_pcb)
-            except Exception:
-                in_zone_islands = {}
+        _tick("snapshot", t0)
 
-        cmd = [
-            sys.executable,
-            str(KRT_PY_ROUTER / "route.py"),
-            str(in_pcb),
-            "--output",
-            str(out_pcb),
-            "--nets",
-            *resolved_cli_nets,
-            "--track-width",
-            str(round(eff_width, 4)),
-            "--clearance",
-            str(route_clearance),
-            "--via-size",
-            str(round(eff_via_size, 4)),
-            "--via-drill",
-            str(round(eff_via_drill, 4)),
-            "--grid-step",
-            str(grid_step_mm),
-            "--via-cost",
-            str(via_cost),
-            "--same-net-pad-clearance",
-            str(same_net_pad_clr),
-            "--turn-cost",
-            "2000",
-            "--quick",
-            "1",
-            "--max-ripup",
-            "2",
-            "--smoothing",
-            "--keep-input-copper",
-            "--escalation",
-            "board" if (allow_escalation or grid_step_mm <= 0.05) else "off",
-            "--no-fix-drc-settings",
-            "--neckdown-taper-length",
-            "0",
-            "--layers",
-            *eff_layers,
-        ]
-        if layer_costs:
-            cmd.extend(["--layer-costs", *[str(c) for c in layer_costs]])
-        if rip_existing:
-            cmd.extend(["--rip-existing-nets", *net_names, "--force-reroute"])
-        if bus:
-            cmd.extend(["--bus", "--bus-attraction-bonus", "3000"])
-        if eff_power_nets and eff_power_widths and len(eff_power_nets) == len(eff_power_widths):
-            cmd.extend(["--power-nets", *eff_power_nets])
-            cmd.extend(["--power-nets-widths", *[str(w) for w in eff_power_widths]])
+        t0 = time.perf_counter()
+        cached_gate = _gate_cache_get(fp0, fast, zones_fresh, need_islands)
+        if cached_gate is not None:
+            gate_cache_hit = True
+            in_shorts = cached_gate["shorts"]
+            in_crossings = cached_gate["crossings"]
+            in_clearances = cached_gate["clearances"]
+            in_unconn_by_net = dict(cached_gate["unconn_by_net"])
+            in_zone_islands = cached_gate.get("zone_islands") or {}
+        else:
+            in_shorts, in_crossings, in_clearances, in_unconn_by_net, _ = _snapshot_copper_gate(
+                in_pcb, ignore_zone_items=fast
+            )
+            if need_islands:
+                try:
+                    from tools.zones_and_3d import summarize_zone_islands
+                    in_zone_islands, _, _ = summarize_zone_islands(in_pcb)
+                except Exception:
+                    in_zone_islands = {}
+            _gate_cache_put(
+                fp0, fast, zones_fresh, in_shorts, in_crossings, in_clearances, in_unconn_by_net,
+                in_zone_islands if need_islands else None,
+            )
+        _tick("drc_pre", t0)
+
+        route_in_pcb = in_pcb
+        body_pcb = in_pcb.parent / f"body_guarded_{in_pcb.name}"
+        if (keepouts or deferred_offboard_tps) and _write_body_keepout_copy(
+            in_pcb, body_pcb, keepouts, strip_refs=deferred_offboard_tps
+        ):
+            route_in_pcb = body_pcb
+
+        def _build_cmd(src: Path, dst: Path, nets: list[str], with_rip: bool, ordering: str) -> list[str]:
+            pwr_lower = {p.lower() for p in eff_power_nets}
+            has_pwr_in_call = any(n.lower() in pwr_lower for n in nets)
+            allow_esc = bool(allow_escalation) and not has_pwr_in_call
+            c = [
+                sys.executable,
+                str(KRT_PY_ROUTER / "route.py"),
+                str(src),
+                "--output",
+                str(dst),
+                "--nets",
+                *nets,
+                "--track-width",
+                str(round(eff_width, 4)),
+                "--clearance",
+                str(route_clearance),
+                "--via-size",
+                str(round(eff_via_size, 4)),
+                "--via-drill",
+                str(round(eff_via_drill, 4)),
+                "--grid-step",
+                str(grid_step_mm),
+                "--via-cost",
+                str(via_cost),
+                "--same-net-pad-clearance",
+                str(same_net_pad_clr),
+                "--turn-cost",
+                "2000",
+                "--quick",
+                "1",
+                "--max-ripup",
+                "2",
+                "--smoothing",
+                "--keep-input-copper",
+                "--escalation",
+                "board" if allow_esc else "off",
+                "--no-fix-drc-settings",
+                "--neckdown-taper-length",
+                "0",
+                "--layers",
+                *eff_layers,
+            ]
+            if ordering == "power_trunks_first":
+                c.extend(["--ordering", "original"])
+            if layer_costs:
+                c.extend(["--layer-costs", *[str(lc) for lc in layer_costs]])
+            if with_rip:
+                c.extend(["--rip-existing-nets", *net_names, "--force-reroute"])
+            if bus:
+                c.extend(["--bus", "--bus-attraction-bonus", "3000"])
+            if eff_power_nets and eff_power_widths and len(eff_power_nets) == len(eff_power_widths):
+                c.extend(["--power-nets", *eff_power_nets])
+                c.extend(["--power-nets-widths", *[str(w) for w in eff_power_widths]])
+            return c
+
+        cmd = _build_cmd(route_in_pcb, out_pcb, resolved_cli_nets, rip_existing, ordering_used)
 
         # Strictly prevent route.py from silently ripping/regrading unrelated pre-existing board nets
         # and disable slow multi-lap rescue/escalation/improvement-gate DRC overhead (we run our own post-merge DRC gate!).
@@ -1191,6 +2354,7 @@ def autoroute_nets(
             route_env["KICAD_PLANE_FRAGILITY_COST"] = "0"
             route_env["KICAD_POUR_GUARD"] = "0"
 
+        t0 = time.perf_counter()
         proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
         # If fine-pitch/rotated pads choked on the smoothing guardband or oversized track width, retry cleanly!
         min_board_w = float(proj_rules["rules"]["min_track_width_mm"])
@@ -1198,8 +2362,11 @@ def autoroute_nets(
         if out_pcb.exists() and had_failure:
             retry_cmd = list(cmd)
             changed_retry = False
-            if min_pad_pitch is not None and min_pad_pitch < 0.75 and eff_width > min_board_w + 0.01:
+            if min_pad_pitch is not None and min_pad_pitch <= 0.85 and eff_width > min_board_w + 0.01:
                 neck_w = round(max(min_board_w, min(eff_width, min_pad_pitch - eff_clearance - 0.10)), 4)
+                eff_pw_low = {p.lower() for p in eff_power_nets} if eff_power_nets and eff_power_widths else set()
+                if eff_pw_low and all(n.lower() in eff_pw_low for n in allowed_nets):
+                    neck_w = round(max(neck_w, min(float(w) for w in eff_power_widths)), 4)
                 if neck_w < eff_width - 0.005:
                     w_idx = retry_cmd.index("--track-width") + 1
                     retry_cmd[w_idx] = str(neck_w)
@@ -1213,34 +2380,70 @@ def autoroute_nets(
             elif route_clearance > eff_clearance:
                 c_idx = retry_cmd.index("--clearance") + 1
                 retry_cmd[c_idx] = str(round(eff_clearance, 4))
+                route_clearance = round(eff_clearance, 4)
                 changed_retry = True
             if changed_retry:
                 proc = subprocess.run(retry_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
         if not out_pcb.exists():
+            _tick("route", t0)
             return json.dumps(
                 {
                     "status": "error",
                     "returncode": proc.returncode,
                     "stdout_tail": (proc.stdout or "")[-800:],
                     "stderr_tail": (proc.stderr or "")[-800:],
+                    "elapsed_s": _elapsed(),
                 },
                 indent=2,
             )
 
-        route_summary: dict[str, Any] = {}
-        for line in (proc.stdout or "").splitlines():
-            s = line.strip()
-            if s.startswith("JSON_SUMMARY:"):
-                try:
-                    route_summary = json.loads(s[len("JSON_SUMMARY:"):].strip())
-                except Exception:
-                    pass
+        route_summary: dict[str, Any] = _parse_router_summary(proc.stdout or "")
 
+        # Graceful keepout fallback: nets that failed under full body keepouts get ONE retry (failed nets only,
+        # starting from the first pass's output so successful copper is kept) with magnetics-only keepouts.
+        first_failed = _router_failed_nets(route_summary)
+        if route_in_pcb != in_pcb and first_failed:
+            relaxed = [k for k in keepouts if k.get("tier") == "magnetic"]
+            try:
+                out_txt = out_pcb.read_text(encoding="utf-8", errors="replace")
+                relax_in = in_pcb.parent / f"relaxed_{in_pcb.name}"
+                relax_in.write_text(_inject_keepouts_into_pcb_text(out_txt, relaxed), encoding="utf-8")
+                relax_out = in_pcb.parent / f"relaxed_routed_{in_pcb.name}"
+                retry_nets = [n for n in first_failed if n.lower() in allowed_lower] or first_failed
+                rcmd = _build_cmd(relax_in, relax_out, retry_nets, False, "mps")
+                c_idx = rcmd.index("--clearance") + 1
+                rcmd[c_idx] = str(route_clearance)
+                w_idx = rcmd.index("--track-width") + 1
+                rcmd[w_idx] = str(round(eff_width, 4))
+                rproc = subprocess.run(rcmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+                if relax_out.exists():
+                    r_summary = _parse_router_summary(rproc.stdout or "")
+                    still_failed = set(_router_failed_nets(r_summary))
+                    keepout_relaxed_nets = [n for n in retry_nets if n not in still_failed]
+                    route_summary["failed_nets"] = sorted(still_failed)
+                    route_summary["failed_single"] = sorted(still_failed)
+                    route_summary["failed"] = len(still_failed)
+                    out_pcb = relax_out
+                    proc = rproc
+            except Exception:
+                pass
+        _tick("route", t0)
+
+        t0 = time.perf_counter()
         # Skip injecting orphan partial copper for nets that completely failed in failed_single
         failed_single_set = {str(n).lower() for n in (route_summary.get("failed_single") or [])}
         inject_allowed = {n for n in allowed_nets if n.lower() not in failed_single_set}
 
         after_segs, after_vias = _parse_pcb_segments_and_vias(out_pcb)
+
+        # Via-in-pad guard: never inject a net whose new via drill lands inside an SMD pad.
+        if smd_pads:
+            new_vias = _new_vias_for_nets(before_vias, after_vias, {n.lower() for n in inject_allowed})
+            via_in_pad_rejected = find_vias_in_smd_pads(new_vias, smd_pads)
+            if via_in_pad_rejected:
+                bad_nets = {str(h["net"]).lower() for h in via_in_pad_rejected}
+                inject_allowed = {n for n in inject_allowed if n.lower() not in bad_nets}
+
         rip_set = set(inject_allowed) if rip_existing else set()
         segs_added, vias_added, removed, bystander_ignored = _inject_routed_diff_into_live_board(
             board,
@@ -1252,27 +2455,57 @@ def autoroute_nets(
             f"KiCad Pilot Rust A*: route {', '.join(net_names[:3])}",
             allowed_nets=inject_allowed,
         )
-        if has_zones and (segs_added or vias_added or removed):
+        new_s_nets = {
+            str(s[0]).lower()
+            for s in (collections.Counter(after_segs) - collections.Counter(before_segs)).elements()
+            if s and s[0]
+        }
+        new_v_nets = {
+            str(v[0]).lower()
+            for v in (collections.Counter(after_vias) - collections.Counter(before_vias)).elements()
+            if v and v[0]
+        }
+        routed_lower = (
+            ((new_s_nets | new_v_nets) & {n.lower() for n in inject_allowed})
+            or ({n.lower() for n in inject_allowed} if (segs_added or vias_added) else set())
+        )
+        _tick("inject", t0)
+        copper_changed = bool(segs_added or vias_added or removed)
+        zones_refilled_post = False
+        if has_zones and not fast and copper_changed:
+            t0 = time.perf_counter()
             try:
                 board.refill_zones()
+                zones_refilled_post = True
             except Exception:
                 pass
+            _tick("refill", t0)
 
     # Post-merge live DRC + plane/pour continuity gate: checks the ACTUAL merged board (after zone refill!),
     # catching shorts, crossings, bystander clearance collisions, AND bystander plane bisections (e.g. +BATT
     # splitting on In1.Cu) and atomically rolling back if triggered!
     zone_split_warnings: list[dict[str, Any]] = []
-    if segs_added or vias_added or removed:
+    partial_rolled_back: list[str] = []
+    fp_after = fp0
+    post_unconn_by_net: dict[str, int] | None = None
+    if copper_changed:
+        t0 = time.perf_counter()
+        fp1 = _live_copper_fingerprint(board)
+        if zones_refilled_post:
+            _ROUTE_CACHE["last_refill_fp"] = fp1 or None
+        zones_fresh_post = (not has_zones) or (bool(fp1) and _ROUTE_CACHE["last_refill_fp"] == fp1)
         with temp_board_snapshot(board) as post_pcb:
-            post_shorts, post_crossings, post_clearances, post_unconn_by_net, bad_samples = _snapshot_copper_gate(post_pcb)
+            post_shorts, post_crossings, post_clearances, post_unconn_by_net, bad_samples = _snapshot_copper_gate(
+                post_pcb, ignore_zone_items=fast
+            )
             post_zone_islands: dict[tuple[str, str], list[dict[str, Any]]] = {}
-            if has_zones:
+            if need_islands:
                 try:
                     from tools.zones_and_3d import summarize_zone_islands
                     post_zone_islands, _, _ = summarize_zone_islands(post_pcb)
                 except Exception:
                     post_zone_islands = {}
-        bystander_clearance_hit = bool(bystander_ignored) and (post_clearances > in_clearances)
+        clearance_regressed = post_clearances > in_clearances
         # Detect bystander / existing plane nets whose unconnected airwires increased (e.g. +BATT bisected on In1.Cu!)
         bystander_unconn_regressed: list[dict[str, Any]] = []
         for unet, post_cnt in post_unconn_by_net.items():
@@ -1283,38 +2516,40 @@ def autoroute_nets(
                 bystander_unconn_regressed.append({"net": unet, "unconnected_before": pre_cnt, "unconnected_after": post_cnt})
 
         # Detect non-GND copper pours that newly fractured into extra disconnected polygon islands (e.g. VSW severed!)
-        if has_zones and post_zone_islands:
+        if need_islands and post_zone_islands:
             for (znet, lyr), post_polys in post_zone_islands.items():
                 if znet.upper() == "GND":
                     continue
                 in_polys = in_zone_islands.get((znet, lyr)) or []
                 if len(post_polys) > max(len(in_polys), 1):
-                    ordered = sorted(post_polys, key=lambda d: d["area_mm2"])
-                    if ordered[-1]["area_mm2"] >= 6.0:
+                    ordered_p = sorted(post_polys, key=lambda d: d["area_mm2"])
+                    if ordered_p[-1]["area_mm2"] >= 6.0:
                         zone_split_warnings.append(
                             {
                                 "net": znet,
                                 "layer": lyr,
                                 "islands_before": len(in_polys),
                                 "islands_after": len(post_polys),
-                                "smallest_island_mm2": ordered[0]["area_mm2"],
-                                "smallest_center_mm": ordered[0]["center_mm"],
-                                "smallest_bbox_mm": ordered[0]["bbox_mm"],
+                                "smallest_island_mm2": ordered_p[0]["area_mm2"],
+                                "smallest_center_mm": ordered_p[0]["center_mm"],
+                                "smallest_bbox_mm": ordered_p[0]["bbox_mm"],
                             }
                         )
+        _tick("drc_post", t0)
 
-        if post_shorts > in_shorts or post_crossings > in_crossings or bystander_clearance_hit or bystander_unconn_regressed:
-            # Atomic rollback of allowed_nets copper to exact pre-route state
+        def _restore_net_subset(target_lower: set[str], label: str) -> None:
             cur_rm = [
                 tr for tr in board.get_tracks()
-                if isinstance(tr, Track) and tr.net and tr.net.name.lower() in allowed_lower
+                if isinstance(tr, Track) and tr.net and tr.net.name.lower() in target_lower
             ] + [
                 v for v in board.get_vias()
-                if v.net and v.net.name.lower() in allowed_lower
+                if v.net and v.net.name.lower() in target_lower
             ]
             restore_items: list[Any] = []
             nc_r: dict[str, Any] = {}
             for nname, lyr, w, sx, sy, ex, ey in pre_route_tracks:
+                if nname.lower() not in target_lower:
+                    continue
                 if nname not in nc_r:
                     nc_r[nname] = resolve_net(board, nname)
                 if nc_r[nname] is None:
@@ -1327,6 +2562,8 @@ def autoroute_nets(
                 tr_r.end = Vector2.from_xy_mm(ex, ey)
                 restore_items.append(tr_r)
             for nname, vx, vy, vd, vdr in pre_route_vias:
+                if nname.lower() not in target_lower:
+                    continue
                 if nname not in nc_r:
                     nc_r[nname] = resolve_net(board, nname)
                 if nc_r[nname] is None:
@@ -1338,16 +2575,60 @@ def autoroute_nets(
                 v_r.diameter = from_mm(vd)
                 v_r.drill_diameter = from_mm(vdr)
                 restore_items.append(v_r)
-            with live_commit(board, f"KiCad Pilot: rollback colliding autoroute on {', '.join(net_names[:3])}"):
+            with live_commit(board, label):
                 if cur_rm:
                     board.remove_items(cur_rm)
                 if restore_items:
                     board.create_items(restore_items)
-            if has_zones:
+
+        need_rollback = (
+            post_shorts > in_shorts
+            or post_crossings > in_crossings
+            or clearance_regressed
+            or bool(bystander_unconn_regressed)
+        )
+        if need_rollback and not bystander_unconn_regressed and routed_lower:
+            lower_to_orig = {n.lower(): n for n in allowed_nets}
+            offending_lower: set[str] = set()
+            for bs in (bad_samples or []):
+                for item_s in (bs.get("items") or []):
+                    for m_net in re.findall(r"\[([^\]]+)\]", str(item_s)):
+                        nl = m_net.strip().lower()
+                        if nl in routed_lower:
+                            offending_lower.add(nl)
+            if 0 < len(offending_lower) < len(routed_lower):
+                _restore_net_subset(
+                    offending_lower,
+                    f"KiCad Pilot: partial rollback on {', '.join(sorted(offending_lower)[:3])}",
+                )
+                with temp_board_snapshot(board) as re_pcb:
+                    re_shorts, re_crossings, re_clearances, re_unconn_by_net, re_samples = _snapshot_copper_gate(
+                        re_pcb, ignore_zone_items=fast
+                    )
+                if re_shorts <= in_shorts and re_crossings <= in_crossings and re_clearances <= in_clearances:
+                    partial_rolled_back = sorted(lower_to_orig.get(nl, nl) for nl in offending_lower)
+                    post_shorts, post_crossings, post_clearances = re_shorts, re_crossings, re_clearances
+                    post_unconn_by_net, bad_samples = re_unconn_by_net, re_samples
+                    fp1 = _live_copper_fingerprint(board)
+                    zones_fresh_post = (not has_zones) or (bool(fp1) and _ROUTE_CACHE["last_refill_fp"] == fp1)
+                    need_rollback = False
+
+        if need_rollback:
+            # Atomic rollback of allowed_nets copper to exact pre-route state
+            _restore_net_subset(allowed_lower, f"KiCad Pilot: rollback colliding autoroute on {', '.join(net_names[:3])}")
+            if has_zones and not fast:
                 try:
                     board.refill_zones()
                 except Exception:
                     pass
+            fp_rb = _live_copper_fingerprint(board)
+            if fp_rb and fp_rb == fp0:
+                if has_zones and not fast:
+                    _ROUTE_CACHE["last_refill_fp"] = fp_rb
+                _gate_cache_put(
+                    fp_rb, fast, (not has_zones) or _ROUTE_CACHE["last_refill_fp"] == fp_rb, in_shorts, in_crossings,
+                    in_clearances, in_unconn_by_net, in_zone_islands if need_islands else None,
+                )
             return json.dumps(
                 {
                     "status": "error",
@@ -1361,25 +2642,47 @@ def autoroute_nets(
                     "bystander_nets_ignored": bystander_ignored,
                     "bystander_unconnected_regressed": bystander_unconn_regressed,
                     "zone_split_warnings": zone_split_warnings,
+                    "via_in_pad_rejected": via_in_pad_rejected,
                     "drc_samples": bad_samples,
+                    "elapsed_s": _elapsed(),
                 },
                 indent=2,
             )
+        # Accepted: this post-route gate becomes the next call's pre-route gate (same fingerprint)
+        _gate_cache_put(
+            fp1, fast, zones_fresh_post, post_shorts, post_crossings, post_clearances, post_unconn_by_net,
+            post_zone_islands if need_islands else None,
+        )
+        fp_after = fp1
 
-    # Check BOTH route.py's failed_nets AND live get_unrouted_nets() so partial-stub skips never go unnoticed!
+    # Check BOTH route.py's failed_nets AND the DRC unconnected map so partial-stub skips never go unnoticed!
+    # (Reuses the post/pre gate's per-net unconnected counts instead of a 3rd snapshot + DRC.)
     failed_nets = list(route_summary.get("failed_nets") or [])
-    req_lower = {n.lower() for n in net_names}
-    try:
-        live_u = json.loads(get_unrouted_nets())
-        for un in live_u.get("unrouted_nets") or []:
-            un_s = str(un.get("net") if isinstance(un, dict) else un).strip()
-            if un_s.lower() in req_lower and un_s not in failed_nets:
+    req_lower = {n.lower() for n in net_names} | allowed_lower
+    unconn_map = post_unconn_by_net if post_unconn_by_net is not None else in_unconn_by_net
+    if unconn_map is not None:
+        for un_s, cnt in unconn_map.items():
+            if cnt > 0 and un_s.lower() in req_lower and un_s not in failed_nets:
                 failed_nets.append(un_s)
-    except Exception:
-        pass
+    else:
+        try:
+            live_u = json.loads(get_unrouted_nets())
+            for un in live_u.get("unrouted_nets") or []:
+                un_s = str(un.get("net") if isinstance(un, dict) else un).strip()
+                if un_s.lower() in req_lower and un_s not in failed_nets:
+                    failed_nets.append(un_s)
+        except Exception:
+            pass
+    for h in via_in_pad_rejected:
+        if h["net"] not in failed_nets:
+            failed_nets.append(h["net"])
+    for prb in partial_rolled_back:
+        if prb not in failed_nets:
+            failed_nets.append(prb)
 
     shoved_blockers: list[str] = []
     shove_rolled_back = False
+    extra_copper_changed = False
     # Human-style blocker shove (gated by atomic rollback!): if a signal net is still unrouted because a neighboring
     # signal trace blocks via escape, co-route that blocker alongside the failed net — and ROLL BACK automatically
     # if shoving introduces ANY new DRC error or fails to reduce failed_nets!
@@ -1436,8 +2739,11 @@ def autoroute_nets(
                         bus=True,
                         via_cost=min(via_cost, 300),
                         allow_blocker_shove=False,
+                        body_keepouts=body_keepouts,
+                        fast=fast,
                     )
                 )
+                extra_copper_changed = True
                 post_shove_drc = snapshot_drc_signatures(board)
                 post_failed = shove_res.get("failed_nets") or []
                 drc_worsened = int(post_shove_drc.get("error_count", 0)) > int(pre_shove_drc.get("error_count", 0))
@@ -1452,8 +2758,8 @@ def autoroute_nets(
                         v for v in board.get_vias()
                         if v.net and v.net.name in shove_scope
                     ]
-                    restore_items: list[Any] = []
-                    nc_r: dict[str, Any] = {}
+                    restore_items = []
+                    nc_r = {}
                     for nname, lyr, w, sx, sy, ex, ey in pre_shove_tracks:
                         if nname not in nc_r:
                             nc_r[nname] = resolve_net(board, nname)
@@ -1483,7 +2789,7 @@ def autoroute_nets(
                             board.remove_items(cur_rm)
                         if restore_items:
                             board.create_items(restore_items)
-                    if has_zones:
+                    if has_zones and not fast:
                         try:
                             board.refill_zones()
                         except Exception:
@@ -1510,6 +2816,34 @@ def autoroute_nets(
             unrouted_diags = []
     if failed_nets and allow_blocker_shove and unrouted_diags:
         try:
+            esc_ko_polys: list[dict[str, Any]] = []
+            with temp_board_snapshot(board) as esc_ko_snap:
+                esc_ko_polys = _extract_keepout_polys(esc_ko_snap.read_text(encoding="utf-8", errors="replace"))
+            from tools.routing_and_rules import seg_to_obb_dist
+
+            esc_pad_obs: list[tuple[str, float, float, float, float, float, set[str]]] = []
+            for fp in board.get_footprints():
+                if not fp.definition:
+                    continue
+                fp_deg_e = float(fp.orientation.degrees) if hasattr(fp.orientation, "degrees") else float(fp.orientation)
+                try:
+                    fp_lyr_e = board.get_layer_name(int(fp.layer))
+                except Exception:
+                    fp_lyr_e = "F.Cu"
+                for p in fp.definition.pads:
+                    pn_e = p.net.name.lower() if p.net and p.net.name else ""
+                    px_e, py_e = to_mm(p.position.x), to_mm(p.position.y)
+                    try:
+                        sz_e = p.padstack.copper_layers[0].size
+                        hx_e, hy_e = to_mm(sz_e.x) * 0.5, to_mm(sz_e.y) * 0.5
+                    except Exception:
+                        hx_e, hy_e = 0.4, 0.4
+                    p_ori_e = getattr(p, "orientation", None)
+                    p_deg_e = float(p_ori_e.degrees) if (p_ori_e is not None and hasattr(p_ori_e, "degrees")) else fp_deg_e
+                    is_tht_e = "TH" in str(getattr(p, "pad_type", "")).upper()
+                    plyrs_e = {"F.Cu", "B.Cu"} if is_tht_e else {fp_lyr_e}
+                    esc_pad_obs.append((pn_e, px_e, py_e, hx_e, hy_e, p_deg_e, plyrs_e))
+            pw_width_map = {pn.lower(): float(pw) for pn, pw in zip(eff_power_nets, eff_power_widths)}
             to_create_esc: list[Any] = []
             esc_nets: list[str] = []
             reserved_vias: list[tuple[float, float]] = []
@@ -1521,23 +2855,44 @@ def autoroute_nets(
                 net_obj = resolve_net(board, dnet)
                 if net_obj is None:
                     continue
+                dnet_l = dnet.lower()
+                stub_w = pw_width_map.get(dnet_l, eff_width)
                 for ep in diag.get("endpoints") or []:
+                    ex0, ey0 = ep["pos_mm"]
+                    pad_lyr = str(ep.get("pad_layer", "F.Cu") or "F.Cu")
                     sites = ep.get("open_via_escape_sites") or []
                     chosen_site = None
                     for cand in sites:
                         cvx, cvy = float(cand["x_mm"]), float(cand["y_mm"])
-                        if all(math.hypot(cvx - rvx, cvy - rvy) >= min_via_sep for rvx, rvy in reserved_vias):
-                            chosen_site = cand
-                            break
+                        if not all(math.hypot(cvx - rvx, cvy - rvy) >= min_via_sep for rvx, rvy in reserved_vias):
+                            continue
+                        # Never drop an escape via into an SMD pad
+                        if smd_pads and find_vias_in_smd_pads([(dnet, cvx, cvy, eff_via_size, eff_via_drill)], smd_pads):
+                            continue
+                        if esc_ko_polys and (
+                            _via_hits_keepouts(cvx, cvy, eff_via_size * 0.5, esc_ko_polys)
+                            or _seg_hits_keepouts((ex0, ey0), (cvx, cvy), pad_lyr, stub_w * 0.5, esc_ko_polys)
+                        ):
+                            continue
+                        # Reject escape stub if its copper touches/violates clearance to any foreign pad on pad_lyr
+                        pad_clr_need = stub_w * 0.5 + eff_clearance + 0.02
+                        if any(
+                            pn_e != dnet_l
+                            and pad_lyr in plyrs_e
+                            and seg_to_obb_dist(ex0, ey0, cvx, cvy, px_e, py_e, hx_e, hy_e, p_deg_e) < pad_clr_need
+                            for pn_e, px_e, py_e, hx_e, hy_e, p_deg_e, plyrs_e in esc_pad_obs
+                        ):
+                            continue
+                        chosen_site = cand
+                        break
                     if not chosen_site:
                         continue
-                    ex0, ey0 = ep["pos_mm"]
                     vx, vy = float(chosen_site["x_mm"]), float(chosen_site["y_mm"])
                     reserved_vias.append((vx, vy))
                     tr_e = Track()
                     tr_e.net = net_obj
-                    tr_e.layer = resolve_layer(board, ep.get("pad_layer", "F.Cu"))
-                    tr_e.width = from_mm(eff_width)
+                    tr_e.layer = resolve_layer(board, pad_lyr)
+                    tr_e.width = from_mm(stub_w)
                     tr_e.start = Vector2.from_xy_mm(ex0, ey0)
                     tr_e.end = Vector2.from_xy_mm(vx, vy)
                     v_e = Via()
@@ -1552,36 +2907,59 @@ def autoroute_nets(
                         esc_nets.append(dnet)
                     break  # 1 clean non-overlapping escape stub per failed net
             if to_create_esc and esc_nets:
+                with temp_board_snapshot(board) as esc_pre_snap:
+                    esc_base_s, esc_base_x, esc_base_c, _, _ = _snapshot_copper_gate(esc_pre_snap, ignore_zone_items=fast)
+                created_esc: list[Any] = []
                 with live_commit(board, f"KiCad Pilot: add escape stub + via on {', '.join(esc_nets[:3])}"):
-                    board.create_items(to_create_esc)
-                esc_res = json.loads(
-                    autoroute_nets(
-                        net_names=esc_nets,
-                        track_width_mm=eff_width,
-                        clearance_mm=eff_clearance,
-                        via_size_mm=eff_via_size,
-                        via_drill_mm=eff_via_drill,
-                        layers=layers,
-                        rip_existing=False,
-                        bus=len(esc_nets) >= 2,
-                        via_cost=min(via_cost, 300),
-                        allow_blocker_shove=False,
-                    )
-                )
-                if esc_res.get("status") == "ok":
-                    segs_added += int(esc_res.get("segments_added", 0)) + len(escape_stubs_added)
-                    vias_added += int(esc_res.get("vias_added", 0)) + len(escape_stubs_added)
-                    failed_nets = esc_res.get("failed_nets") or []
-                    route_summary["failed"] = int(esc_res.get("failed_count", 0))
-                    unrouted_diags = (
-                        _diagnose_unrouted_endpoints(
-                            board, target_nets=set(failed_nets), clearance_mm=eff_clearance, via_diam_mm=eff_via_size
+                    created_esc = board.create_items(to_create_esc) or []
+                with temp_board_snapshot(board) as esc_post_snap:
+                    esc_post_s, esc_post_x, esc_post_c, _, _ = _snapshot_copper_gate(esc_post_snap, ignore_zone_items=fast)
+                if esc_post_s > esc_base_s or esc_post_x > esc_base_x or esc_post_c > esc_base_c:
+                    rm_esc = created_esc if created_esc else to_create_esc
+                    with live_commit(board, f"KiCad Pilot: rollback colliding escape stub(s) on {', '.join(esc_nets[:3])}"):
+                        board.remove_items(rm_esc)
+                    escape_stubs_added = []
+                    esc_nets = []
+                else:
+                    extra_copper_changed = True
+                    esc_res = json.loads(
+                        autoroute_nets(
+                            net_names=esc_nets,
+                            track_width_mm=eff_width,
+                            clearance_mm=eff_clearance,
+                            via_size_mm=eff_via_size,
+                            via_drill_mm=eff_via_drill,
+                            layers=layers,
+                            rip_existing=False,
+                            bus=len(esc_nets) >= 2,
+                            via_cost=min(via_cost, 300),
+                            power_nets=eff_power_nets or None,
+                            power_widths_mm=eff_power_widths or None,
+                            allow_blocker_shove=False,
+                            body_keepouts=body_keepouts,
+                            fast=fast,
                         )
-                        if failed_nets
-                        else []
                     )
+                    if esc_res.get("status") == "ok":
+                        segs_added += int(esc_res.get("segments_added", 0)) + len(escape_stubs_added)
+                        vias_added += int(esc_res.get("vias_added", 0)) + len(escape_stubs_added)
+                        failed_nets = esc_res.get("failed_nets") or []
+                        route_summary["failed"] = int(esc_res.get("failed_count", 0))
+                        unrouted_diags = (
+                            _diagnose_unrouted_endpoints(
+                                board, target_nets=set(failed_nets), clearance_mm=eff_clearance, via_diam_mm=eff_via_size
+                            )
+                            if failed_nets
+                            else []
+                        )
         except Exception:
             pass
+
+    # Fail-fast memo: remember nets that are still failing on the resulting copper with these params
+    if failed_nets:
+        if extra_copper_changed:
+            fp_after = _live_copper_fingerprint(board)
+        _fail_memo_put(fp_after, params_key, failed_nets)
 
     return json.dumps(
         {
@@ -1596,6 +2974,7 @@ def autoroute_nets(
             "items_ripped": removed,
             "layers_used": eff_layers,
             "layer_costs_used": layer_costs,
+            "net_ordering": ordering_used,
             "effective_rules": {
                 "track_width_mm": round(eff_width, 4),
                 "clearance_mm": round(eff_clearance, 4),
@@ -1604,14 +2983,33 @@ def autoroute_nets(
                 "grid_step_mm": grid_step_mm,
                 "clamped_rules": clamped_rules,
             },
-            "zones_refilled": has_zones,
+            "body_keepouts": {
+                "enabled": bool(body_keepouts),
+                "count": len(keepouts),
+                "refs": [f"{k['ref']}:{k['tier']}:{k['mode']}" for k in keepouts][:40],
+                "relaxed_retry_nets": keepout_relaxed_nets,
+            },
+            "via_in_pad_rejected": via_in_pad_rejected,
+            **({"partially_rolled_back_nets": partial_rolled_back} if partial_rolled_back else {}),
+            **({"deferred_offboard_tps_ignored": sorted(deferred_offboard_tps)} if deferred_offboard_tps else {}),
+            "fast_mode": bool(fast),
+            "zones_refilled": bool(zones_refilled_pre or zones_refilled_post),
+            "zone_refill_skipped_unchanged": bool(has_zones and not fast and not zones_refilled_pre),
+            "gate_cache_hit": gate_cache_hit,
+            "skipped_unchanged_failures": skipped_unchanged,
             "zone_split_warnings": zone_split_warnings,
             "bystander_nets_ignored": bystander_ignored,
             "failed_count": len(failed_nets),
             "failed_nets": failed_nets,
             "unrouted_diagnostics": unrouted_diags,
             "router_summary": "\n".join((proc.stdout or "").splitlines()[-8:]),
+            "elapsed_s": _elapsed(),
             "undoable": True,
+            **(
+                {"next_step": "Wave mode: call refill_zones once and run a full DRC after the last fast autoroute call."}
+                if fast
+                else {}
+            ),
         },
         indent=2,
     )
@@ -1622,77 +3020,27 @@ def _build_body_avoidance_pcb_copy(
     board: Any,
     target_nets_lower: set[str],
     out_path: Path,
+    copper_layers: list[str] | None = None,
+    tiers: tuple[str, ...] = _BODY_TIERS_ALL,
 ) -> int:
-    """Create a temp copy of `in_pcb` with temporary keepout zones inside unrelated 2-pad/power/magnetics bodies.
+    """Create a temp copy of `in_pcb` with temporary keepout rule areas over unrelated component bodies.
 
-    Prevents differential pairs (e.g. USBD+/USBD-) from tunneling straight through the belly of unrelated
-    power diodes (D3), fuses (F1), inductors (L1), or crystals (Y*) on their component layer.
+    Prevents routes (e.g. USBD+/USBD-) from tunneling under switching inductors (all layers), slicing
+    through IC/LDO/power-diode bodies on their own side, or dropping vias under ICs and larger passives.
+    Returns the number of keepout zones written (0 = no copy written).
     """
-    import uuid as _uuid
-    from tools.placement import _fp_bbox_mm
-
-    keepout_blocks: list[str] = []
-    body_ref_re = re.compile(r"^(D|F|L|Y|X|PS|VR|FB)\d+", re.IGNORECASE)
-    for fp in board.get_footprints():
-        ref = fp.reference_field.text.value.strip() if fp.reference_field and fp.reference_field.text else ""
-        if not ref or not body_ref_re.match(ref) or not fp.definition:
-            continue
-        fp_nets = {
-            p.net.name.strip().lower()
-            for p in fp.definition.pads
-            if p.net and p.net.name
-        }
-        if fp_nets & target_nets_lower:
-            continue
-        try:
-            x0, y0, x1, y1 = _fp_bbox_mm(board, fp)
-        except Exception:
-            continue
-        # Only guard components with a meaningful interior body span (>= 2.4 mm)
-        if (x1 - x0) < 2.2 or (y1 - y0) < 1.6:
-            continue
-        try:
-            lyr = board.get_layer_name(int(fp.layer))
-        except Exception:
-            lyr = "F.Cu"
-        if lyr not in ("F.Cu", "B.Cu"):
-            lyr = "F.Cu"
-        # Shrink slightly so adjacent corridors remain fully routable while interior pad-to-pad belly is blocked
-        ins = 0.25
-        kx0, ky0, kx1, ky1 = x0 + ins, y0 + ins, x1 - ins, y1 - ins
-        if kx1 - kx0 < 0.8 or ky1 - ky0 < 0.6:
-            continue
-        keepout_blocks.append(
-            f'\t(zone\n'
-            f'\t\t(net 0)\n'
-            f'\t\t(net_name "")\n'
-            f'\t\t(layer "{lyr}")\n'
-            f'\t\t(uuid "{_uuid.uuid4()}")\n'
-            f'\t\t(name "_kp_body_avoid_{ref}")\n'
-            f'\t\t(hatch edge 0.5)\n'
-            f'\t\t(connect_pads (clearance 0))\n'
-            f'\t\t(min_thickness 0.25)\n'
-            f'\t\t(keepout\n'
-            f'\t\t\t(tracks not_allowed)\n'
-            f'\t\t\t(vias not_allowed)\n'
-            f'\t\t\t(pads allowed)\n'
-            f'\t\t\t(copperpour allowed)\n'
-            f'\t\t\t(footprints allowed)\n'
-            f'\t\t)\n'
-            f'\t\t(polygon (pts (xy {kx0:.3f} {ky0:.3f}) (xy {kx1:.3f} {ky0:.3f}) '
-            f'(xy {kx1:.3f} {ky1:.3f}) (xy {kx0:.3f} {ky1:.3f})))\n'
-            f'\t)\n'
-        )
-    if not keepout_blocks:
+    infos, _smd = _collect_body_infos(board)
+    tl = {str(n).lower() for n in (target_nets_lower or set())}
+    kos = compute_body_keepouts(
+        infos,
+        tl,
+        copper_layers=copper_layers or ["F.Cu", "B.Cu"],
+        target_vias=_target_via_points(board, tl) if hasattr(board, "get_vias") else [],
+        tiers=tiers,
+    )
+    if not _write_body_keepout_copy(in_pcb, out_path, kos):
         return 0
-    raw = in_pcb.read_text(encoding="utf-8", errors="replace")
-    end_idx = raw.rfind(")")
-    if end_idx <= 0:
-        return 0
-    patched = raw[:end_idx] + "\n" + "".join(keepout_blocks) + "\n)\n"
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(patched)
-    return len(keepout_blocks)
+    return len(kos)
 
 
 def autoroute_diff_pairs(
@@ -1707,8 +3055,26 @@ def autoroute_diff_pairs(
     turn_cost: int = 2000,
     rip_existing: bool = False,
     allow_escalation: bool = False,
+    body_keepouts: bool = True,
 ) -> str:
-    """Route coupled differential pairs via Rust Dubins pose router (`route_diff.py`) LIVE into KiCad (never saves to disk)."""
+    """Route coupled differential pairs via Rust Dubins pose router (`route_diff.py`) LIVE into KiCad (never saves to disk).
+
+    body_keepouts (default True): unrelated component bodies become temporary router keepouts — inductors and
+    switching regulators block the pair on ALL copper layers (courtyard +0.5 mm), ICs/power diodes/crystals block
+    their own side + vias, larger passives block vias. If the pair fails, it is retried with magnetics-only
+    keepouts (never routed under L*/switchers). Routed vias landing inside SMD pads are rejected.
+    """
+    t_start = time.perf_counter()
+    timings: dict[str, float] = {}
+
+    def _tick(phase: str, t0: float) -> None:
+        timings[phase] = round(timings.get(phase, 0.0) + (time.perf_counter() - t0), 3)
+
+    def _elapsed() -> dict[str, float]:
+        out = dict(timings)
+        out["total"] = round(time.perf_counter() - t_start, 3)
+        return out
+
     if not net_patterns:
         return json.dumps({"status": "error", "error": "Provide differential pair net_patterns."})
     krt_err = _ensure_krt_available()
@@ -1716,6 +3082,7 @@ def autoroute_diff_pairs(
         return json.dumps({"status": "error", "error": krt_err})
 
     _, board = connect()
+    deferred_offboard_tps, _offboard_dp_hits = _scan_offboard_pads(board, net_patterns)
     proj_rules = load_project_rules_dict(board)
     net_rules = [resolve_net_rule(proj_rules, n) for n in net_patterns]
     eff_clearance = max(clearance_mm, *(float(r["clearance_mm"]) for r in net_rules))
@@ -1749,15 +3116,42 @@ def autoroute_diff_pairs(
                 if bn.lower() == canon.lower() or pat_norm in normalize_net_name(bn):
                     matched_diff_nets.add(bn)
             matched_diff_nets.add(canon)
+    matched_lower = {n.lower() for n in matched_diff_nets}
 
+    t0 = time.perf_counter()
+    body_infos: list[dict[str, Any]] = []
+    smd_pads: list[dict[str, Any]] = []
+    try:
+        body_infos, smd_pads = _collect_body_infos(board)
+    except Exception:
+        pass
+    keepouts: list[dict[str, Any]] = []
+    if body_keepouts and body_infos:
+        try:
+            keepouts = compute_body_keepouts(
+                body_infos,
+                matched_lower,
+                copper_layers=eff_layers,
+                target_vias=_target_via_points(board, matched_lower),
+                pad_margin_mm=round(eff_clearance + eff_width / 2.0 + 0.1, 3),
+            )
+        except Exception:
+            keepouts = []
+    _tick("keepouts", t0)
+
+    via_in_pad_rejected: list[dict[str, Any]] = []
+    keepouts_relaxed = False
+    t0 = time.perf_counter()
     with temp_board_snapshot(board) as in_pcb:
         out_pcb = in_pcb.parent / f"diff_{in_pcb.name}"
         before_segs, before_vias = _parse_pcb_segments_and_vias(in_pcb)
         body_in_pcb = in_pcb.parent / f"body_guarded_{in_pcb.name}"
-        body_keepouts_cnt = _build_body_avoidance_pcb_copy(
-            in_pcb, board, {n.lower() for n in matched_diff_nets}, body_in_pcb
+        route_in_pcb = (
+            body_in_pcb
+            if ((keepouts or deferred_offboard_tps) and _write_body_keepout_copy(in_pcb, body_in_pcb, keepouts, strip_refs=deferred_offboard_tps))
+            else in_pcb
         )
-        route_in_pcb = body_in_pcb if body_keepouts_cnt > 0 and body_in_pcb.exists() else in_pcb
+        _tick("snapshot", t0)
 
         cmd = [
             sys.executable,
@@ -1798,34 +3192,43 @@ def autoroute_diff_pairs(
             route_env["KICAD_PLANE_FRAGILITY_COST"] = "0"
             route_env["KICAD_POUR_GUARD"] = "0"
 
+        def _any_failure(stdout_s: str) -> bool:
+            return any(
+                (f'"{k}": [' in stdout_s and f'"{k}": []' not in stdout_s)
+                for k in ("failed_single", "failed_diff_pairs", "member_incomplete_pairs")
+            )
+
+        t0 = time.perf_counter()
         proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
         # If route.py's improvement_gate reverted all copper (0 added) on a valid reroute, retry once with gate off
         if out_pcb.exists() and '"improvement_gate": "reverted"' in (proc.stdout or ""):
             retry_env = route_env.copy()
             retry_env["KICAD_IMPROVEMENT_GATE"] = "0"
             proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=retry_env, capture_output=True, text=True, timeout=120)
-        # If component-body avoidance caused a failure, retry cleanly without temporary body keepouts
-        stdout_s = proc.stdout or ""
-        has_any_failure = any(
-            (f'"{k}": [' in stdout_s and f'"{k}": []' not in stdout_s)
-            for k in ("failed_single", "failed_diff_pairs", "member_incomplete_pairs")
-        )
+        # If full body avoidance caused a failure, retry with magnetics-only keepouts (the pair must NEVER run
+        # under a switching inductor / switcher on any layer); no keepouts at all only if none are magnetic.
+        has_any_failure = _any_failure(proc.stdout or "")
         if route_in_pcb != in_pcb and (not out_pcb.exists() or has_any_failure):
-            fallback_cmd = list(cmd)
-            fallback_cmd[2] = str(in_pcb)
-            proc = subprocess.run(fallback_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
-            stdout_s = proc.stdout or ""
-            has_any_failure = any(
-                (f'"{k}": [' in stdout_s and f'"{k}": []' not in stdout_s)
-                for k in ("failed_single", "failed_diff_pairs", "member_incomplete_pairs")
+            relaxed = [k for k in keepouts if k.get("tier") == "magnetic"]
+            relaxed_pcb = in_pcb.parent / f"body_relaxed_{in_pcb.name}"
+            relaxed_src = (
+                relaxed_pcb
+                if ((relaxed or deferred_offboard_tps) and _write_body_keepout_copy(in_pcb, relaxed_pcb, relaxed, strip_refs=deferred_offboard_tps))
+                else in_pcb
             )
+            fallback_cmd = list(cmd)
+            fallback_cmd[2] = str(relaxed_src)
+            proc = subprocess.run(fallback_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+            has_any_failure = _any_failure(proc.stdout or "")
             cmd = fallback_cmd
+            keepouts_relaxed = True
         # If fine-pitch/rotated pads choked on the +0.015 mm smoothing guardband, retry once at exact eff_clearance
         if out_pcb.exists() and route_clearance > eff_clearance and has_any_failure:
             exact_cmd = list(cmd)
             c_idx = exact_cmd.index("--clearance") + 1
             exact_cmd[c_idx] = str(round(eff_clearance, 4))
             proc = subprocess.run(exact_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+        _tick("route", t0)
         if not out_pcb.exists():
             return json.dumps(
                 {
@@ -1833,15 +3236,30 @@ def autoroute_diff_pairs(
                     "returncode": proc.returncode,
                     "stdout_tail": (proc.stdout or "")[-800:],
                     "stderr_tail": (proc.stderr or "")[-800:],
+                    "elapsed_s": _elapsed(),
                 },
                 indent=2,
             )
 
         after_segs, after_vias = _parse_pcb_segments_and_vias(out_pcb)
+        inject_nets = set(matched_diff_nets)
+        if smd_pads:
+            new_vias = _new_vias_for_nets(before_vias, after_vias, matched_lower)
+            via_in_pad_rejected = find_vias_in_smd_pads(new_vias, smd_pads)
+            if via_in_pad_rejected:
+                # Reject the whole pair (both members) so we never inject a half-coupled pair.
+                bad = {str(h["net"]).lower() for h in via_in_pad_rejected}
+                bad_bases = {b[:-1] for b in bad if b}
+                inject_nets = {n for n in inject_nets if n.lower() not in bad and n.lower()[:-1] not in bad_bases}
         copper_changed = (after_segs != before_segs) or (after_vias != before_vias)
-        if copper_changed:
+        segs_added, vias_added = 0, 0
+        if copper_changed and inject_nets:
+            t0 = time.perf_counter()
             in_shorts, in_crossings, _ = _count_short_cross_drc(in_pcb)
+            _tick("drc_pre", t0)
+            t0 = time.perf_counter()
             out_shorts, out_crossings, bad_samples = _count_short_cross_drc(out_pcb)
+            _tick("drc_post", t0)
             if out_shorts > in_shorts or out_crossings > in_crossings:
                 return json.dumps(
                     {
@@ -1853,11 +3271,14 @@ def autoroute_diff_pairs(
                         ),
                         "net_patterns": net_patterns,
                         "drc_samples": bad_samples,
+                        "via_in_pad_rejected": via_in_pad_rejected,
+                        "elapsed_s": _elapsed(),
                     },
                     indent=2,
                 )
 
-            rip_set = set(matched_diff_nets) if rip_existing else set()
+            t0 = time.perf_counter()
+            rip_set = set(inject_nets) if rip_existing else set()
             segs_added, vias_added, _, _bystander_ignored = _inject_routed_diff_into_live_board(
                 board,
                 before_segs,
@@ -1866,27 +3287,24 @@ def autoroute_diff_pairs(
                 after_vias,
                 rip_set,
                 f"KiCad Pilot Dubins Diff-Pair: {', '.join(net_patterns[:2])}",
-                allowed_nets=matched_diff_nets,
+                allowed_nets=inject_nets,
             )
-        else:
-            segs_added, vias_added = 0, 0
+            _tick("inject", t0)
 
         zones_refilled = False
         if has_zones and (segs_added or vias_added):
+            t0 = time.perf_counter()
             try:
                 board.refill_zones()
                 zones_refilled = True
+                fp_now = _live_copper_fingerprint(board)
+                if fp_now:
+                    _ROUTE_CACHE["last_refill_fp"] = fp_now
             except Exception:
                 pass
+            _tick("refill", t0)
 
-    diff_summary: dict[str, Any] = {}
-    for line in (proc.stdout or "").splitlines():
-        s = line.strip()
-        if s.startswith("JSON_SUMMARY:"):
-            try:
-                diff_summary = json.loads(s[len("JSON_SUMMARY:"):].strip())
-            except Exception:
-                pass
+    diff_summary = _parse_router_summary(proc.stdout or "")
 
     return json.dumps(
         {
@@ -1905,7 +3323,15 @@ def autoroute_diff_pairs(
             "failed_pairs": diff_summary.get("failed_diff_pairs", []),
             "partial_pairs": diff_summary.get("partial_diff_pairs", []),
             "incomplete_pairs": diff_summary.get("member_incomplete_pairs", []),
+            "body_keepouts": {
+                "enabled": bool(body_keepouts),
+                "count": len(keepouts),
+                "refs": [f"{k['ref']}:{k['tier']}:{k['mode']}" for k in keepouts][:40],
+                "relaxed_to_magnetics_only": keepouts_relaxed,
+            },
+            "via_in_pad_rejected": via_in_pad_rejected,
             "router_summary": "\n".join((proc.stdout or "").splitlines()[-8:]),
+            "elapsed_s": _elapsed(),
             "undoable": True,
         },
         indent=2,

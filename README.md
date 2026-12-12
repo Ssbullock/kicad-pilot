@@ -37,7 +37,7 @@ Before moving a single footprint or laying copper, Plan Mode analyzes schematic 
 
 ## Highlights
 
-- **Pure KiCad IPC MCP Server (`--mcp-only` = Zero SWIG):** `mcp_server.py` and all 99 tools run purely over the KiCad 9/10 IPC API (`kicad-python`) + `kicad-cli` with **zero `pcbnew` / SWIG dependency**, compatible with both `mcp` 1.x and 2.x. *(See [Architecture & KiCad API Notes](#architecture--kicad-api-notes) below regarding the optional docked UI plugin.)*
+- **Pure KiCad IPC MCP Server (`--mcp-only` = Zero SWIG):** `mcp_server.py` and all 99 tools run purely over the KiCad 9/10 IPC API (`kicad-python`) + `kicad-cli` with **zero `pcbnew` / SWIG dependency** by default (only the opt-in headless mode, `KICAD_PILOT_HEADLESS_PCB`, used by `evals/`, drives a `pcbnew` subprocess), compatible with both `mcp` 1.x and 2.x. *(See [Architecture & KiCad API Notes](#architecture--kicad-api-notes) below regarding the optional docked UI plugin.)*
 - **Non-Destructive Live IPC Editing:** Every PCB edit happens live in KiCad RAM via the KiCad 9/10 IPC API (`kicad-python`). Tools never overwrite your saved `.kicad_pcb` on disk — `Cmd+Z` / `Ctrl+Z` and **Discard Changes** always work cleanly.
 - **Hardened Local Backend & Least-Privilege Agent Execution:** Strict `Host` allowlist (anti-DNS-rebinding), `Origin`/`Referer`/`Sec-Fetch-Site` enforcement (anti-CSRF), race-safe `0600` session token (`X-KiCad-Pilot-Token`, zero cookies on `127.0.0.1`), attachment path confinement + upload size caps, and sandboxed least-privilege CLI flags (no `--dangerously-skip-permissions` by default).
 - **Native Docked `AI Chat` Panel (PCB + Schematic):** Embeds a native WebView dock pane inside KiCad's `wxAuiManager` that auto-docks in both **PCB Editor** and **Schematic Editor**, syncs live selection pills, supports `@mentions` (footprints, nets, `@DRC`, `@unrouted`), screenshot capture/paste, Stop/Cancel generation (`■`), and dark/light theme matching.
@@ -191,7 +191,7 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 ```
 
 ### Pure IPC vs. SWIG (`pcbnew`) Separation
-- **`mcp_server.py` + all 99 tools (`tools/*.py`):** 100% pure KiCad 9/10 **IPC API** (`kicad-python` / `kipy`) + `kicad-cli` — **completely free of SWIG (`pcbnew`)**. If you want a strictly SWIG-free setup, install with `./install.sh --mcp-only` and connect `kicad-pilot` directly to Claude Code, Cursor, or Codex.
+- **`mcp_server.py` + all 99 tools (`tools/*.py`):** Pure KiCad 9/10 **IPC API** (`kicad-python` / `kipy`) + `kicad-cli` — **free of SWIG (`pcbnew`) by default**. The one exception is the opt-in headless mode: setting `KICAD_PILOT_HEADLESS_PCB` (used by `evals/`) loads the board through `tools/_pcbnew_headless_worker.py`, which runs under KiCad's Python and imports `pcbnew`. If you want a strictly SWIG-free setup, install with `./install.sh --mcp-only` and connect `kicad-pilot` directly to Claude Code, Cursor, or Codex.
 - **`plugin/kicad_ai_chat_plugin.py` (optional docked UI):** Imports `pcbnew` (`pcbnew.ActionPlugin`, `pcbnew.GetBoard()`) solely because KiCad 9/10's IPC plugin API does not yet expose an in-process `wxAuiManager` dockable WebView pane hook. Once KiCad IPC adds native UI docking panes, this bridge can drop `pcbnew` completely.
 
 ---

@@ -21,13 +21,13 @@ Write-Host "==> Installing Python dependencies..."
 # 2. Verify MCP server
 & $VenvPy -c "import sys; sys.path.insert(0, r'$RepoDir'); import mcp_server; from tools import ALL_TOOLS; print(f'    Loaded kicad-pilot MCP server ({len(ALL_TOOLS)} tools)')"
 
-# 3. Write ~/.kicad-pilot/config.json
-$CfgDir = Join-Path $env:USERPROFILE ".kicad-pilot"
-New-Item -ItemType Directory -Force -Path $CfgDir | Out-Null
-@{ install_dir = $RepoDir; python = $VenvPy } | ConvertTo-Json | Set-Content (Join-Path $CfgDir "config.json") -Encoding UTF8
-
-# 4. Install docked AI Chat plugin into KiCad 10.0 / 9.0 scripting/plugins
+# 3. Install docked AI Chat plugin into KiCad 10.0 / 9.0 scripting/plugins
 if (-not $McpOnly) {
+    # Write ~/.kicad-pilot/config.json (only the plugin reads it)
+    $CfgDir = Join-Path $env:USERPROFILE ".kicad-pilot"
+    New-Item -ItemType Directory -Force -Path $CfgDir | Out-Null
+    @{ install_dir = $RepoDir; python = $VenvPy } | ConvertTo-Json | Set-Content (Join-Path $CfgDir "config.json") -Encoding UTF8
+
     $PluginSrc = Join-Path $RepoDir "plugin\kicad_ai_chat_plugin.py"
     $DocsDir = [Environment]::GetFolderPath("MyDocuments")
     $InstalledAny = $false
@@ -46,7 +46,7 @@ if (-not $McpOnly) {
     }
 }
 
-# 5. Optional KiCadRoutingTools
+# 4. Optional KiCadRoutingTools
 if ($WithRouter) {
     $VendorDir = Join-Path $RepoDir "vendor"
     $KrtDir = Join-Path $VendorDir "KiCadRoutingTools"

@@ -35,17 +35,17 @@ echo "==> Installing Python dependencies..."
 echo "==> Verifying MCP server..."
 "$VENV_PY" -c "import sys; sys.path.insert(0, '$REPO_DIR'); import mcp_server; from tools import ALL_TOOLS; print(f'    Loaded kicad-pilot MCP server ({len(ALL_TOOLS)} tools)')"
 
-# 3. Write ~/.kicad-pilot/config.json so the KiCad docked AI Chat plugin finds this install automatically
-mkdir -p "$HOME/.kicad-pilot"
-"$VENV_PY" -c "
+# 3. Install native docked AI Chat plugin into KiCad 10.0 / 9.0 scripting/plugins
+if [ "$SKIP_PLUGIN" -eq 0 ]; then
+  # Write ~/.kicad-pilot/config.json so the plugin finds this install automatically (only the plugin reads it)
+  mkdir -p "$HOME/.kicad-pilot"
+  "$VENV_PY" -c "
 import json, pathlib
 cfg = {'install_dir': '$REPO_DIR', 'python': '$VENV_PY'}
 pathlib.Path.home().joinpath('.kicad-pilot', 'config.json').write_text(json.dumps(cfg, indent=2))
 "
-echo "==> Wrote $HOME/.kicad-pilot/config.json"
+  echo "==> Wrote $HOME/.kicad-pilot/config.json"
 
-# 4. Install native docked AI Chat plugin into KiCad 10.0 / 9.0 scripting/plugins
-if [ "$SKIP_PLUGIN" -eq 0 ]; then
   PLUGIN_SRC="$REPO_DIR/plugin/kicad_ai_chat_plugin.py"
   INSTALLED_ANY=0
   if [ "$(uname -s)" = "Darwin" ]; then
@@ -91,7 +91,7 @@ if [ "$SKIP_PLUGIN" -eq 0 ]; then
   fi
 fi
 
-# 5. Optional: Install KiCadRoutingTools for Rust A* & Dubins diff-pair autorouting
+# 4. Optional: Install KiCadRoutingTools for Rust A* & Dubins diff-pair autorouting
 if [ "$WITH_ROUTER" -eq 1 ]; then
   KRT_DIR="$REPO_DIR/vendor/KiCadRoutingTools"
   KRT_LOCK="$REPO_DIR/router.lock"

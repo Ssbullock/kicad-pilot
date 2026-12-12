@@ -12,7 +12,7 @@ for arg in "$@"; do
     --mcp-only|--skip-plugin) SKIP_PLUGIN=1 ;;
     -h|--help)
       echo "Usage: ./install.sh [--with-router] [--mcp-only]"
-      echo "  --with-router   Also clone and build drandyhaas/KiCadRoutingTools (Rust A* autorouter)"
+      echo "  --with-router   Also install drandyhaas/KiCadRoutingTools (Rust A* autorouter; prebuilt binary, or cargo build)"
       echo "  --mcp-only      Install the MCP server venv only (skip KiCad docked AI Chat plugin)"
       exit 0
       ;;
@@ -98,6 +98,7 @@ if [ "$WITH_ROUTER" -eq 1 ]; then
   read_lock() { sed -n "s/^$1=//p" "$KRT_LOCK" | tr -d '\r[:space:]' | head -n1; }
   KRT_REPO="${KRT_REPO:-$(read_lock KRT_REPO)}"
   KRT_COMMIT="${KRT_COMMIT:-$(read_lock KRT_COMMIT)}"
+  KRT_TAG="${KRT_TAG:-$(read_lock KRT_TAG)}"
   if ! [[ "$KRT_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
     echo "ERROR: router.lock must pin KRT_COMMIT to a full 40-char commit SHA (got: '${KRT_COMMIT}')." >&2
     echo "       Refusing to install an unpinned KiCadRoutingTools. See router.lock for how to set it." >&2
@@ -127,15 +128,13 @@ if [ "$WITH_ROUTER" -eq 1 ]; then
   fi
   echo "==> KiCadRoutingTools pinned at $KRT_COMMIT"
   if [ -f "$KRT_DIR/requirements.txt" ]; then
-    "$VENV_PY" -m pip install -r "$KRT_DIR/requirements.txt" || true
+    # ortools is only for the router's bus step (awx/), which Pilot never runs; it needs protobuf 6, kicad-python needs <6.
+    "$VENV_PY" -m pip install -r <(grep -iv '^ortools' "$KRT_DIR/requirements.txt") || true
   fi
-  if command -v cargo >/dev/null 2>&1 && [ -d "$KRT_DIR/rust_router" ]; then
-    echo "==> Building KiCadRoutingTools Rust extension..."
-    (cd "$KRT_DIR/rust_router" && "$VENV_PY" -m pip install maturin >/dev/null && maturin develop --release) || \
-      echo "WARN: Rust build failed — pure Python router fallback will still work."
-  else
-    echo "NOTE: Rust (cargo) not found; skipping native rust_router build."
-  fi
+  # Downloads the prebuilt grid_router binary for KRT_TAG; falls back to cargo if no binary matches.
+  echo "==> Installing KiCadRoutingTools Rust router module..."
+  (cd "$KRT_DIR" && "$VENV_PY" build_router.py ${KRT_TAG:+--tag "$KRT_TAG"}) || \
+    echo "WARN: Router module install failed; autoroute tools will not work until it succeeds (install Rust from https://rustup.rs and re-run)."
 fi
 
 cat <<EOF

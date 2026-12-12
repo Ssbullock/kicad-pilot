@@ -4,7 +4,10 @@
 # KRT_COMMIT must be a full 40-character commit SHA (not a branch or tag), so every
 # install gets byte-identical router code. To bump it, test the new commit locally, then:
 #   git ls-remote https://github.com/drandyhaas/KiCadRoutingTools.git HEAD
-# and paste the SHA below. One-off override without editing this file:
+# and paste the SHA below. KRT_TAG is the release whose prebuilt grid_router binary
+# build_router.py downloads; it must match rust_router/Cargo.toml at KRT_COMMIT
+# (the router refuses a version mismatch). One-off override without editing this file:
 #   KRT_COMMIT=<sha> ./install.sh --with-router      ($env:KRT_COMMIT on Windows)
 KRT_REPO=https://github.com/drandyhaas/KiCadRoutingTools.git
-KRT_COMMIT=6708668ccdae676bdf90bb5ed707e67ad3c70270
+KRT_COMMIT=e63874dfa7dd5845fb3fb1e4b51c823b40d36faf
+KRT_TAG=v0.24.18

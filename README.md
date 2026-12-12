@@ -70,7 +70,7 @@ Before moving a single footprint or laying copper, Plan Mode analyzes schematic 
   - [Cursor](https://cursor.com)
   - [OpenAI Codex CLI](https://github.com/openai/codex) (`codex`)
   - Antigravity (`agy`)
-- *(Optional, recommended for Rust A\* & Dubins diff-pair autorouting)* [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools) — installed automatically with `--with-router`, at the exact commit pinned in [`router.lock`](router.lock) (the installer refuses to fetch an unpinned version; bump the SHA there after testing a newer upstream commit).
+- *(Optional, recommended for Rust A\* & Dubins diff-pair autorouting)* [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools) — installed automatically with `--with-router`, at the exact commit pinned in [`router.lock`](router.lock) (the installer refuses to fetch an unpinned version; bump the SHA and `KRT_TAG` there after testing a newer upstream commit). The installer runs the router's `build_router.py`, which downloads the prebuilt `grid_router` binary for that release, so no Rust toolchain is needed; it falls back to a `cargo` build only if no binary matches your platform. The router's `ortools` dependency is skipped: only its bus step (`awx/`) uses it, Pilot never calls that step, and `ortools` needs protobuf 6 while `kicad-python` needs protobuf < 6.
 
 ---
 
@@ -254,6 +254,7 @@ Schematic tools edit `.kicad_sch` on disk, while KiCad's Schematic Editor keeps 
 - **Plugin missing or WebView error on Linux**: Debian/Ubuntu ships `wx.html2` separately — install it with `sudo apt install python3-wxgtk-webview4.0` (Fedora: `sudo dnf install python3-wxpython4-webview`) and restart KiCad.
 - **"Could not connect to KiCad IPC API"**: Make sure KiCad 9/10 PCB Editor is open with a `.kicad_pcb` loaded and **Preferences → Plugins → Enable KiCad API** is checked.
 - **"KiCad PCB Editor is currently busy"**: Click the PCB canvas and press `Esc` (or close any open modal dialog such as DRC or Properties), then retry.
+- **"Rust router module not found" / "Rust router version mismatch"**: Re-run `./install.sh --with-router` (or `cd vendor/KiCadRoutingTools && ../../.venv/bin/python build_router.py --tag <KRT_TAG from router.lock>`). There is no pure-Python fallback.
 - **"KiCadRoutingTools not found"**: Run `./install.sh --with-router` (or set `KICAD_ROUTING_TOOLS_DIR` to your local checkout of [drandyhaas/KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)).
 - **Schematic PNG capture (`rsvg-convert` not found)**: Install `librsvg` (`brew install librsvg` on macOS, `sudo apt install librsvg2-bin` on Debian/Ubuntu) if you use the camera Capture button inside Schematic Editor.
 

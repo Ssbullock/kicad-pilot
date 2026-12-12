@@ -57,6 +57,7 @@ if ($WithRouter) {
     }
     $KrtRepo = if ($env:KRT_REPO) { $env:KRT_REPO } else { $Lock["KRT_REPO"] }
     $KrtCommit = if ($env:KRT_COMMIT) { $env:KRT_COMMIT } else { $Lock["KRT_COMMIT"] }
+    $KrtTag = if ($env:KRT_TAG) { $env:KRT_TAG } else { $Lock["KRT_TAG"] }
     if ($KrtCommit -cnotmatch '^[0-9a-f]{40}$') {
         throw "router.lock must pin KRT_COMMIT to a full 40-char commit SHA (got: '$KrtCommit'). Refusing to install an unpinned KiCadRoutingTools."
     }
@@ -82,6 +83,22 @@ if ($WithRouter) {
         throw "KiCadRoutingTools checkout does not match pinned commit $KrtCommit."
     }
     Write-Host "==> KiCadRoutingTools pinned at $KrtCommit"
+    $KrtReq = Join-Path $KrtDir "requirements.txt"
+    if (Test-Path $KrtReq) {
+        # ortools is only for the router's bus step (awx/), which Pilot never runs; it needs protobuf 6, kicad-python needs <6.
+        $FilteredReq = [System.IO.Path]::GetTempFileName()
+        Get-Content $KrtReq | Where-Object { $_ -notmatch '^ortools' } | Set-Content $FilteredReq
+        & $VenvPy -m pip install -r $FilteredReq
+    }
+    # Downloads the prebuilt grid_router binary for KRT_TAG; falls back to cargo if no binary matches.
+    Write-Host "==> Installing KiCadRoutingTools Rust router module..."
+    $BuildArgs = @((Join-Path $KrtDir "build_router.py"))
+    if ($KrtTag) { $BuildArgs += @("--tag", $KrtTag) }
+    Push-Location $KrtDir
+    try { & $VenvPy @BuildArgs } finally { Pop-Location }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "WARN: Router module install failed; autoroute tools will not work until it succeeds (install Rust from https://rustup.rs and re-run)."
+    }
 }
 
 Write-Host ""

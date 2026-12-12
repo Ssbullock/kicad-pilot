@@ -131,12 +131,24 @@ def pack_cluster(
     target_refs: list[str],
     gap_mm: float = 0.6,
     try_rotations: bool = True,
+    optimize_rotation: bool = True,
+    defer_test_points: bool = True,
 ) -> str:
     """Pack a cluster of passives/support parts tightly around `anchor_ref` with 4-rotation net-proximity optimization.
 
     Inspired by TSCircuit `calculate-packing`: sorts target parts largest-to-smallest, probes candidate
     positions around the inflated AABB boundary of already-packed components, tests 0/90/180/270 deg
     rotations, avoids all existing board footprints with `gap_mm`, and minimizes distance to connected nets!
+
+    Args:
+        anchor_ref: Anchor footprint to pack around (e.g. 'U3').
+        target_refs: Footprints to pack.
+        gap_mm: Courtyard gap between packed parts (default 0.6 mm).
+        try_rotations: Test 0/90/180/270 deg per part while packing (default True).
+        optimize_rotation: After packing, run `optimize_orientations` (rotations + pull-up pair swaps) on the
+            packed parts and include its summary (default True).
+        defer_test_points: Skip TP* refs (reported as `deferred_test_points`; place after routing with
+            `place_test_points`) (default True).
     """
     if not target_refs:
         return json.dumps({"status": "error", "error": "Provide at least one reference in target_refs."})
@@ -146,9 +158,21 @@ def pack_cluster(
     if anchor_ref not in by_ref:
         return json.dumps({"status": "error", "error": f"Anchor '{anchor_ref}' not found on board."})
 
+    from tools.placement import _is_test_point_ref
+
     anchor_fp = by_ref[anchor_ref]
     target_set = {r for r in target_refs if r in by_ref and r != anchor_ref}
+    deferred_tps: list[str] = []
+    if defer_test_points:
+        deferred_tps = sorted(r for r in target_set if _is_test_point_ref(r))
+        target_set -= set(deferred_tps)
+    tp_hint = (
+        "Test points deferred: route first, then call place_test_points() to put them in open space with a short stub."
+    ) if deferred_tps else None
     if not target_set:
+        if deferred_tps:
+            return json.dumps({"status": "ok", "anchor": anchor_ref, "packed_count": 0, "placed": [],
+                               "deferred_test_points": deferred_tps, "deferred_hint": tp_hint})
         return json.dumps({"status": "error", "error": "No valid target_refs found on board."})
 
     anchor_layer = anchor_fp.layer
@@ -333,9 +357,30 @@ def pack_cluster(
                     all_net_pads.setdefault(pn, []).append((cx + rdx, cy + rdy))
             placed_summary.append({"ref": ref, "x_mm": round(cx, 3), "y_mm": round(cy, 3), "rot_deg": rot})
 
+    orient_rep = None
     if to_update:
         with live_commit(board, f"KiCad Pilot: pack {len(to_update)} parts around {anchor_ref}"):
             board.update_items(to_update)
+        if optimize_rotation:
+            try:
+                from tools.placement import _optimize_orientations_core, _orientation_summary
+
+                full = _optimize_orientations_core(
+                    board,
+                    refs=[p["ref"] for p in placed_summary],
+                    include_swaps=True,
+                    commit_message=f"KiCad Pilot: optimize orientations around {anchor_ref}",
+                )
+                orient_rep = _orientation_summary(full)
+                ch_by_ref = {c["ref"]: c for c in full.get("changes", [])}
+                for p in placed_summary:
+                    ch = ch_by_ref.get(p["ref"])
+                    if ch:
+                        p["rot_deg"] = ch.get("new_rot", p["rot_deg"])
+                        if ch.get("new_pos_mm"):
+                            p["x_mm"], p["y_mm"] = ch["new_pos_mm"]
+            except Exception as exc:  # never fail packing because of the optimizer
+                orient_rep = {"error": f"optimize_orientations failed: {exc}"}
 
     return json.dumps(
         {
@@ -344,6 +389,9 @@ def pack_cluster(
             "gap_mm": gap_mm,
             "packed_count": len(placed_summary),
             "placed": placed_summary,
+            "orientation_optimization": orient_rep,
+            "deferred_test_points": deferred_tps,
+            "deferred_hint": tp_hint,
             "undoable": True,
         },
         indent=2,
@@ -483,13 +531,19 @@ def simplify_traces(
     # Pass 2: Collapse unnecessary short-hop 2-via layer jumps (< max_via_hop_mm) on non-GND nets when planar path is clear
     vias_collapsed = 0
     if collapse_short_vias and max_via_hop_mm > 0.2:
-        from tools.autoroute import _pt_seg_dist, _seg_seg_clearance_ok
+        from tools.autoroute import _extract_keepout_polys, _pt_seg_dist, _seg_hits_keepouts, _seg_seg_clearance_ok
         from tools.design_rules import load_project_rules_dict
-        from tools.ipc_client import normalize_net_name
+        from tools.ipc_client import normalize_net_name, temp_board_snapshot
 
         proj_clr = max(float(load_project_rules_dict(board).get("rules", {}).get("min_clearance_mm", 0.2)), 0.18) + 0.02
         live_tracks = [tr for tr in board.get_tracks() if isinstance(tr, Track)]
         live_vias = list(board.get_vias())
+        ko_polys: list[dict[str, Any]] = []
+        try:
+            with temp_board_snapshot(board) as simp_snap:
+                ko_polys = _extract_keepout_polys(simp_snap.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            ko_polys = []
 
         # Index foreign tracks, pads, and vias by layer
         tracks_by_layer: dict[int, list[tuple[str, float, float, float, float, float]]] = {}
@@ -507,7 +561,10 @@ def simplify_traces(
                 px, py = to_mm(p.position.x), to_mm(p.position.y)
                 pr = 0.5
                 try:
-                    if hasattr(p, "size") and p.size:
+                    if hasattr(p, "padstack") and p.padstack and p.padstack.copper_layers:
+                        sz = p.padstack.copper_layers[0].size
+                        pr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+                    elif hasattr(p, "size") and p.size:
                         pr = max(to_mm(p.size.x), to_mm(p.size.y)) * 0.5
                 except Exception:
                     pass
@@ -516,6 +573,13 @@ def simplify_traces(
                 pads_obs.append((pn, px, py, pr, plyrs))
 
         def _planar_clear(net_k: str, lyr_id: int, ax: float, ay: float, bx: float, by: float, hw: float, skip_vias: set[str]) -> bool:
+            if ko_polys:
+                try:
+                    lyr_name = board.get_layer_name(lyr_id)
+                except Exception:
+                    lyr_name = "F.Cu"
+                if _seg_hits_keepouts((ax, ay), (bx, by), lyr_name, hw, ko_polys):
+                    return False
             for tn, sx, sy, ex, ey, ohw in tracks_by_layer.get(lyr_id, ()):
                 if tn == net_k:
                     continue

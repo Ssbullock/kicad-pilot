@@ -162,6 +162,8 @@ class HeadlessBoard:
                     if c.get("clearance") is not None:
                         nc.clearance = from_mm(float(c["clearance"]))
                     if c.get("via_diameter") is not None:
+                        if not nc._proto.board.via_stack.copper_layers:
+                            nc._proto.board.via_stack.copper_layers.add()
                         nc.via_diameter = from_mm(float(c["via_diameter"]))
                     if c.get("via_drill") is not None:
                         nc.via_drill = from_mm(float(c["via_drill"]))

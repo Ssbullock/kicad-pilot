@@ -28,7 +28,7 @@ from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
-FINE_TUNE = Path("/Users/simon/Fine Tune")
+FINE_TUNE = Path(os.environ.get("KICAD_PILOT_EVAL_DIR", "~/Fine Tune")).expanduser()
 if FINE_TUNE.is_dir():
     sys.path.insert(0, str(FINE_TUNE))
 
@@ -40,7 +40,7 @@ from tools.headless_board import HeadlessBoard  # noqa: E402
 from tools.ipc_client import KICAD_CLI  # noqa: E402
 from tools.placement import _fp_bbox_mm, _get_board_edge_bbox  # noqa: E402
 
-CORPUS_DIR = Path("/Users/simon/Fine Tune/corpus/boards_scraped_set1")
+CORPUS_DIR = FINE_TUNE / "corpus" / "boards_scraped_set1"
 OUT_ROOT = REPO_ROOT / "evals" / "runs" / "task_a_pilot_v1"
 
 _PWR_RE = re.compile(r"^(\+?3\.?3v|\+?5v|\+?12v|\+?24v|vcc|vdd|vbat|vbus|vin|vout|gnd.*|agnd|dgnd|pgnd|vss)$", re.IGNORECASE)

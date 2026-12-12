@@ -3118,7 +3118,8 @@ def inspect_subcircuit_context(
     by_ref = fp_by_ref(board)
     req_set = {r.strip().lower() for r in references if r and r.strip()}
 
-    proj_rules = load_project_rules_dict(board).get("rules", {})
+    rules_bundle = load_project_rules_dict(board)
+    proj_rules = rules_bundle.get("rules", {})
     compact_rules = {
         k: proj_rules.get(k)
         for k in (
@@ -3131,6 +3132,10 @@ def inspect_subcircuit_context(
         )
         if k in proj_rules
     }
+    compact_rules["netclass_clearance_mm"] = {n: nc.get("clearance_mm") for n, nc in (rules_bundle.get("netclasses") or {}).items()}
+    clr_rules = rules_bundle.get("clearance_rules") or {}
+    if clr_rules.get("enforced") or clr_rules.get("not_enforced"):
+        compact_rules["custom_clearance_rules"] = clr_rules
 
     targets_out: list[dict[str, Any]] = []
     missing: list[str] = []

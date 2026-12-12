@@ -37,7 +37,7 @@ Before moving a single footprint or laying copper, Plan Mode analyzes schematic 
 
 ## Highlights
 
-- **Pure KiCad IPC MCP Server (`--mcp-only` = Zero SWIG):** `mcp_server.py` and all 99 tools run purely over the KiCad 9/10 IPC API (`kicad-python`) + `kicad-cli` with **zero `pcbnew` / SWIG dependency**, compatible with both `mcp` 1.x and 2.x. *(See [Architecture & KiCad API Notes](#architecture--kicad-api-notes) below regarding the optional docked UI plugin.)*
+- **Pure KiCad IPC MCP Server (`--mcp-only` = Zero SWIG):** `mcp_server.py` and all 99 tools run purely over the KiCad 9/10 IPC API (`kicad-python`) + `kicad-cli` with **zero `pcbnew` / SWIG dependency** by default (only the opt-in headless mode, `KICAD_PILOT_HEADLESS_PCB`, used by `evals/`, drives a `pcbnew` subprocess), compatible with both `mcp` 1.x and 2.x. *(See [Architecture & KiCad API Notes](#architecture--kicad-api-notes) below regarding the optional docked UI plugin.)*
 - **Non-Destructive Live IPC Editing:** Every PCB edit happens live in KiCad RAM via the KiCad 9/10 IPC API (`kicad-python`). Tools never overwrite your saved `.kicad_pcb` on disk — `Cmd+Z` / `Ctrl+Z` and **Discard Changes** always work cleanly.
 - **Hardened Local Backend & Least-Privilege Agent Execution:** Strict `Host` allowlist (anti-DNS-rebinding), `Origin`/`Referer`/`Sec-Fetch-Site` enforcement (anti-CSRF), race-safe `0600` session token (`X-KiCad-Pilot-Token`, zero cookies on `127.0.0.1`), attachment path confinement + upload size caps, and sandboxed least-privilege CLI flags (no `--dangerously-skip-permissions` by default).
 - **Native Docked `AI Chat` Panel (PCB + Schematic):** Embeds a native WebView dock pane inside KiCad's `wxAuiManager` that auto-docks in both **PCB Editor** and **Schematic Editor**, syncs live selection pills, supports `@mentions` (footprints, nets, `@DRC`, `@unrouted`), screenshot capture/paste, Stop/Cancel generation (`■`), and dark/light theme matching.
@@ -70,7 +70,7 @@ Before moving a single footprint or laying copper, Plan Mode analyzes schematic 
   - [Cursor](https://cursor.com)
   - [OpenAI Codex CLI](https://github.com/openai/codex) (`codex`)
   - Antigravity (`agy`)
-- *(Optional, recommended for Rust A\* & Dubins diff-pair autorouting)* [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools) — installed automatically with `--with-router`, at the exact commit pinned in [`router.lock`](router.lock) (the installer refuses to fetch an unpinned version; bump the SHA there after testing a newer upstream commit).
+- *(Optional, recommended for Rust A\* & Dubins diff-pair autorouting)* [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools) — installed automatically with `--with-router`, at the exact commit pinned in [`router.lock`](router.lock) (the installer refuses to fetch an unpinned version; bump the SHA and `KRT_TAG` there after testing a newer upstream commit). The installer runs the router's `build_router.py`, which downloads the prebuilt `grid_router` binary for that release, so no Rust toolchain is needed; it falls back to a `cargo` build only if no binary matches your platform. The router's `ortools` dependency is skipped: only its bus step (`awx/`) uses it, Pilot never calls that step, and `ortools` needs protobuf 6 while `kicad-python` needs protobuf < 6.
 
 ---
 
@@ -191,7 +191,7 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 ```
 
 ### Pure IPC vs. SWIG (`pcbnew`) Separation
-- **`mcp_server.py` + all 99 tools (`tools/*.py`):** 100% pure KiCad 9/10 **IPC API** (`kicad-python` / `kipy`) + `kicad-cli` — **completely free of SWIG (`pcbnew`)**. If you want a strictly SWIG-free setup, install with `./install.sh --mcp-only` and connect `kicad-pilot` directly to Claude Code, Cursor, or Codex.
+- **`mcp_server.py` + all 99 tools (`tools/*.py`):** Pure KiCad 9/10 **IPC API** (`kicad-python` / `kipy`) + `kicad-cli` — **free of SWIG (`pcbnew`) by default**. The one exception is the opt-in headless mode: setting `KICAD_PILOT_HEADLESS_PCB` (used by `evals/`) loads the board through `tools/_pcbnew_headless_worker.py`, which runs under KiCad's Python and imports `pcbnew`. If you want a strictly SWIG-free setup, install with `./install.sh --mcp-only` and connect `kicad-pilot` directly to Claude Code, Cursor, or Codex.
 - **`plugin/kicad_ai_chat_plugin.py` (optional docked UI):** Imports `pcbnew` (`pcbnew.ActionPlugin`, `pcbnew.GetBoard()`) solely because KiCad 9/10's IPC plugin API does not yet expose an in-process `wxAuiManager` dockable WebView pane hook. Once KiCad IPC adds native UI docking panes, this bridge can drop `pcbnew` completely.
 
 ---
@@ -254,6 +254,7 @@ Schematic tools edit `.kicad_sch` on disk, while KiCad's Schematic Editor keeps 
 - **Plugin missing or WebView error on Linux**: Debian/Ubuntu ships `wx.html2` separately — install it with `sudo apt install python3-wxgtk-webview4.0` (Fedora: `sudo dnf install python3-wxpython4-webview`) and restart KiCad.
 - **"Could not connect to KiCad IPC API"**: Make sure KiCad 9/10 PCB Editor is open with a `.kicad_pcb` loaded and **Preferences → Plugins → Enable KiCad API** is checked.
 - **"KiCad PCB Editor is currently busy"**: Click the PCB canvas and press `Esc` (or close any open modal dialog such as DRC or Properties), then retry.
+- **"Rust router module not found" / "Rust router version mismatch"**: Re-run `./install.sh --with-router` (or `cd vendor/KiCadRoutingTools && ../../.venv/bin/python build_router.py --tag <KRT_TAG from router.lock>`). There is no pure-Python fallback.
 - **"KiCadRoutingTools not found"**: Run `./install.sh --with-router` (or set `KICAD_ROUTING_TOOLS_DIR` to your local checkout of [drandyhaas/KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)).
 - **Schematic PNG capture (`rsvg-convert` not found)**: Install `librsvg` (`brew install librsvg` on macOS, `sudo apt install librsvg2-bin` on Debian/Ubuntu) if you use the camera Capture button inside Schematic Editor.
 

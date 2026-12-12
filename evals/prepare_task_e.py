@@ -17,13 +17,14 @@ import json
 import math
 import re
 import shutil
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
-FINE_TUNE = Path("/Users/simon/Fine Tune")
+FINE_TUNE = Path(os.environ.get("KICAD_PILOT_EVAL_DIR", "~/Fine Tune")).expanduser()
 if FINE_TUNE.is_dir():
     sys.path.insert(0, str(FINE_TUNE))
 
@@ -39,8 +40,8 @@ from tools.ipc_client import normalize_net_name, resolve_net  # noqa: E402
 from tools.placement import _get_board_edge_bbox  # noqa: E402
 from tools.routing_and_rules import pt_to_obb_dist  # noqa: E402
 
-CORPUS_DIR = Path("/Users/simon/Fine Tune/corpus/boards_scraped_set1")
-HYDRO_PCB = Path("/Users/simon/Hydropinics/HydroPCB/HydroPCB.kicad_pcb")
+CORPUS_DIR = FINE_TUNE / "corpus" / "boards_scraped_set1"
+HYDRO_PCB = Path(os.environ.get("KICAD_PILOT_HYDRO_DIR", "~/Hydropinics/HydroPCB")).expanduser() / "HydroPCB.kicad_pcb"
 OUT_ROOT = REPO_ROOT / "evals" / "runs" / "task_e_pilot_v1"
 
 _PWR_RE = re.compile(

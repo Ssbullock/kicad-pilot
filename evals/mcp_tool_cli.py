@@ -49,8 +49,9 @@ def main() -> None:
     work_pcb = trial_dir / "work.kicad_pcb"
 
     os.environ["KICAD_PILOT_HEADLESS_PCB"] = str(work_pcb)
-    if Path("/Users/simon/Fine Tune").is_dir():
-        os.environ.setdefault("VLM_RENDERER_DIR", "/Users/simon/Fine Tune")
+    fine_tune = os.path.expanduser(os.environ.get("KICAD_PILOT_EVAL_DIR", "~/Fine Tune"))
+    if Path(fine_tune).is_dir():
+        os.environ.setdefault("VLM_RENDERER_DIR", fine_tune)
 
     from tools import ALL_TOOLS
 

@@ -17,13 +17,14 @@ import json
 import math
 import re
 import shutil
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
-FINE_TUNE = Path("/Users/simon/Fine Tune")
+FINE_TUNE = Path(os.environ.get("KICAD_PILOT_EVAL_DIR", "~/Fine Tune")).expanduser()
 if FINE_TUNE.is_dir():
     sys.path.insert(0, str(FINE_TUNE))
 
@@ -46,7 +47,7 @@ _PWR_RE = re.compile(
     re.IGNORECASE,
 )
 
-HYDRO_PCB = Path("/Users/simon/Hydropinics/HydroPCB/HydroPCB.kicad_pcb")
+HYDRO_PCB = Path(os.environ.get("KICAD_PILOT_HYDRO_DIR", "~/Hydropinics/HydroPCB")).expanduser() / "HydroPCB.kicad_pcb"
 
 # Curated 5-board multi-channel benchmark (1 intact template channel -> 1..3 off-board target channels)
 TASK_B_SPECS: list[dict[str, Any]] = [

@@ -10,6 +10,7 @@ from typing import Any
 
 from kipy.board_types import BoardLayer, Track, Via, ViaType
 from kipy.geometry import Angle, Vector2
+from kipy.proto.board.board_types_pb2 import PadType
 from kipy.util.units import from_mm, to_mm
 
 from tools.ipc_client import (
@@ -778,7 +779,7 @@ def tune_trace_length(
 # ---------------------------------------------------------------------------
 
 def fanout_ic(
-    reference: str,
+    reference: str | list[str],
     via_offset_mm: float = 1.2,
     track_width_mm: float = 0.2,
     via_diameter_mm: float = 0.6,
@@ -792,8 +793,12 @@ def fanout_ic(
     Automatically skips NC / `unconnected-(...)` single-pin nets and checks clearance against all
     existing foreign tracks, vias, and pads before placing each stub and via.
 
+    Board-wide mode (a list of references, or '*' for every footprint, e.g. `reference='*', nets=['GND']`)
+    drops a plane via next to each SMD pad: through-hole pads are skipped, and with skip_already_connected
+    a pad is skipped only if a same-net via already sits within 2 x via_offset_mm.
+
     Args:
-        reference: IC footprint reference (e.g. 'U7', 'U8').
+        reference: Footprint reference (e.g. 'U7'), a list of references, or '*' for all footprints ('*' requires nets).
         via_offset_mm: Outward escape stub length from pad center to via center in mm (default 1.2).
         track_width_mm: Fanout stub trace width in mm (default 0.2).
         via_diameter_mm: Via outer diameter in mm (default 0.6).
@@ -804,9 +809,17 @@ def fanout_ic(
     """
     _, board = connect()
     all_fps = list(board.get_footprints())
-    fp = next((f for f in all_fps if f.reference_field and f.reference_field.text.value == reference), None)
-    if fp is None or not fp.definition:
+    multi = not isinstance(reference, str) or reference == "*"
+    if reference == "*":
+        if not nets:
+            return json.dumps({"status": "error", "error": "reference='*' requires nets (e.g. ['GND'])."})
+        targets = [f for f in all_fps if f.definition]
+    else:
+        wanted = [reference] if isinstance(reference, str) else list(reference)
+        targets = [f for f in all_fps if f.definition and f.reference_field and f.reference_field.text.value in wanted]
+    if not targets:
         return json.dumps({"status": "error", "error": f"Footprint '{reference}' not found."})
+    label = reference if isinstance(reference, str) else ",".join(reference)
 
     # Count total pads per net across the board so single-pin / NC nets are never fanned out
     net_pad_counts: dict[str, int] = {}
@@ -826,8 +839,6 @@ def fanout_ic(
                 opr = 0.45
             foreign_pads.append((on.lower(), opx, opy, max(opr, 0.25)))
 
-    cx, cy = to_mm(fp.position.x), to_mm(fp.position.y)
-    fp_layer = fp.layer if fp.layer in (BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu) else BoardLayer.BL_F_Cu
     net_filter = {n.strip().lower() for n in nets if n.strip()} if nets else None
 
     existing_pts_by_net: dict[str, list[tuple[float, float]]] = {}
@@ -867,7 +878,11 @@ def fanout_ic(
     v_rad = float(via_diameter_mm) * 0.5
     stub_hw = float(track_width_mm) * 0.5
 
-    for p in fp.definition.pads:
+    for fp, p in ((f, p) for f in targets for p in f.definition.pads):
+        if multi and p.pad_type != PadType.PT_SMD:
+            continue  # through-hole pads already reach both layers
+        cx, cy = to_mm(fp.position.x), to_mm(fp.position.y)
+        fp_layer = fp.layer if fp.layer in (BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu) else BoardLayer.BL_F_Cu
         if not p.net or not p.net.name:
             skipped_nc += 1
             continue
@@ -879,7 +894,10 @@ def fanout_ic(
         if net_filter is not None and pnet_l not in net_filter:
             continue
         px, py = to_mm(p.position.x), to_mm(p.position.y)
-        if skip_already_connected:
+        if skip_already_connected and multi:
+            if any(vn == pnet_l and math.hypot(px - ox, py - oy) <= via_offset_mm * 2 for vn, ox, oy, _ in placed_vias):
+                continue
+        elif skip_already_connected:
             pts_same = existing_pts_by_net.get(pnet_l, ())
             if any(math.hypot(px - ex, py - ey) <= 0.20 for ex, ey in pts_same):
                 continue
@@ -915,7 +933,7 @@ def fanout_ic(
                         blocked_reason = f"same-layer track ({tn})"
                         break
         if blocked_reason is not None:
-            skipped_blocked.append({"pad": p.number, "net": pnet, "reason": blocked_reason})
+            skipped_blocked.append({"ref": fp.reference_field.text.value, "pad": p.number, "net": pnet, "reason": blocked_reason})
             continue
 
         tr = Track()
@@ -934,20 +952,20 @@ def fanout_ic(
         v.drill_diameter = from_mm(float(via_drill_mm))
         created_vias.append(v)
         placed_vias.append((pnet_l, vx, vy, v_rad))
-        placed_details.append({"pad": p.number, "net": pnet, "via_mm": [round(vx, 3), round(vy, 3)]})
+        placed_details.append({"ref": fp.reference_field.text.value, "pad": p.number, "net": pnet, "via_mm": [round(vx, 3), round(vy, 3)]})
 
     if not created_vias:
         return json.dumps(
             {
                 "status": "no_op",
-                "note": f"No unrouted clear pads needed fanout on {reference}.",
+                "note": f"No unrouted clear pads needed fanout on {label}.",
                 "skipped_nc_or_single_pin": skipped_nc,
                 "skipped_blocked": skipped_blocked,
             },
             indent=2,
         )
 
-    with live_commit(board, f"KiCad Pilot: fanout {reference} ({len(created_vias)} vias)"):
+    with live_commit(board, f"KiCad Pilot: fanout {label} ({len(created_vias)} vias)"):
         board.create_items(created_tracks + created_vias)
 
     return json.dumps(

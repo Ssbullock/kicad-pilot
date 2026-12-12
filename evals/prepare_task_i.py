@@ -23,13 +23,14 @@ import json
 import math
 import re
 import shutil
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
-FINE_TUNE = Path("/Users/simon/Fine Tune")
+FINE_TUNE = Path(os.environ.get("KICAD_PILOT_EVAL_DIR", "~/Fine Tune")).expanduser()
 if FINE_TUNE.is_dir():
     sys.path.insert(0, str(FINE_TUNE))
 
@@ -40,8 +41,8 @@ from evals.prepare_task_a import render_board_and_zoom, run_drc_metrics  # noqa:
 from tools.headless_board import HeadlessBoard, _close_all_headless  # noqa: E402
 from tools.placement import _fp_bbox_mm, _get_board_edge_bbox  # noqa: E402
 
-CORPUS_DIR = Path("/Users/simon/Fine Tune/corpus/boards_scraped_set1")
-HYDRO_LIVE_PCB = Path("/Users/simon/Hydropinics/HydroPCB/HydroPCB.kicad_pcb")
+CORPUS_DIR = FINE_TUNE / "corpus" / "boards_scraped_set1"
+HYDRO_LIVE_PCB = Path(os.environ.get("KICAD_PILOT_HYDRO_DIR", "~/Hydropinics/HydroPCB")).expanduser() / "HydroPCB.kicad_pcb"
 HYDRO_CLEAN_REF = REPO_ROOT / "evals" / "runs" / "task_b_pilot_v3" / "HydroPCB" / "01_clean.kicad_pcb"
 OUT_ROOT = REPO_ROOT / "evals" / "runs" / "task_i_pilot_v1"
 

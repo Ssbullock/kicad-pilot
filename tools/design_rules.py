@@ -21,7 +21,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from tools.ipc_client import KICAD_CLI, connect, fp_by_ref, get_board_file_path, temp_board_snapshot
+from tools.ipc_client import KICAD_CLI, connect, fp_by_ref, get_board_file_path, normalize_net_name, temp_board_snapshot
 
 _DRC_MEM_CACHE: dict[str, dict[str, Any]] = {}
 _DRC_CACHE_DIR = Path(tempfile.gettempdir()) / "kicad_pilot_drc_cache"
@@ -137,7 +137,7 @@ def _parse_dru_custom_rules(dru_path: Path | None) -> list[dict[str, Any]]:
         return []
     text = dru_path.read_text(encoding="utf-8", errors="replace")
     rules: list[dict[str, Any]] = []
-    for m in re.finditer(r'\(rule\s+"([^"]+)"', text):
+    for m in re.finditer(r'\(rule\s+(?:"([^"]+)"|([^\s()"]+))', text):
         start = m.start()
         depth = 0
         end = start
@@ -155,7 +155,7 @@ def _parse_dru_custom_rules(dru_path: Path | None) -> list[dict[str, Any]]:
         constraints = re.findall(r"\(constraint\s+([a-zA-Z0-9_]+)\s+([^\)]+)\)", block)
         rules.append(
             {
-                "name": m.group(1),
+                "name": m.group(1) or m.group(2),
                 "severity": sev_m.group(1) if sev_m else "error",
                 "condition": cond_m.group(1) if cond_m else "",
                 "constraints": [{"type": c[0], "spec": c[1].strip()} for c in constraints],
@@ -204,6 +204,7 @@ def load_project_rules_dict(board=None) -> dict[str, Any]:
                 val = br.get(src_k)
                 if isinstance(val, (int, float)) and val > 0:
                     rules[dst_k] = round(float(val), 4)
+            min_clr_set = isinstance(br.get("min_clearance"), (int, float)) and br["min_clearance"] > 0
 
             ns = pro.get("net_settings") or {}
             for cls in ns.get("classes") or []:
@@ -226,6 +227,10 @@ def load_project_rules_dict(board=None) -> dict[str, Any]:
                     netclass_assignments[net_name] = str(cls_list[0])
                 elif isinstance(cls_list, str):
                     netclass_assignments[net_name] = cls_list
+            # KiCad usually stores min_clearance as 0: the Default net class clearance is the real floor
+            dflt_clr = next((c.get("clearance") for c in ns.get("classes") or [] if c.get("name") == "Default"), None)
+            if not min_clr_set and isinstance(dflt_clr, (int, float)) and dflt_clr > 0:
+                rules["min_clearance_mm"] = round(float(dflt_clr), 4)
         except Exception:
             pass
 
@@ -249,7 +254,46 @@ def load_project_rules_dict(board=None) -> dict[str, Any]:
         "netclass_patterns": netclass_patterns,
         "netclass_assignments": netclass_assignments,
         "custom_dru_rules": custom_dru,
+        "clearance_rules": _dru_clearance_rules(custom_dru),
     }
+
+
+_NC_TERM_RE = re.compile(r"^([AB])\.NetClass\s*==\s*'([^']+)'$")
+
+
+def _dru_clearance_rules(custom_dru: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Split `.kicad_dru` clearance rules into ones we enforce (NetClass equality conditions) and ones we don't."""
+    enforced: list[dict[str, Any]] = []
+    not_enforced: list[dict[str, Any]] = []
+    for r in custom_dru:
+        mins = []
+        for c in r.get("constraints") or []:
+            m = re.search(r"min\s+([\d.]+)\s*(mm|mils?)?", c["spec"]) if c["type"] == "clearance" else None
+            if m:
+                mins.append(float(m.group(1)) * (0.0254 if (m.group(2) or "mm").startswith("mil") else 1.0))
+        if not mins:
+            continue
+        cond = (r.get("condition") or "").strip()
+        terms = [_NC_TERM_RE.match(t.strip()) for t in cond.split("&&")] if cond else []
+        sides = {t.group(1): t.group(2) for t in terms if t}
+        if cond and (not all(terms) or len(sides) != len(terms)):
+            not_enforced.append({"name": r["name"], "condition": cond, "min_mm": max(mins)})
+            continue
+        # KiCad evaluates two-item conditions in both orders, so A/B are interchangeable here
+        enforced.append({"name": r["name"], "a": sides.get("A") or sides.get("B"), "b": sides.get("B") if "A" in sides else None, "min_mm": round(max(mins), 4)})
+    return {"enforced": enforced, "not_enforced": not_enforced}
+
+
+def net_pair_clearance_mm(rules_bundle: dict[str, Any], net_a: str, net_b: str) -> float:
+    """Required copper clearance between `net_a` and `net_b`: board floor, both net classes, enforced `.kicad_dru` rules."""
+    ra, rb = resolve_net_rule(rules_bundle, net_a), resolve_net_rule(rules_bundle, net_b)
+    ca, cb = ra["netclass"], rb["netclass"]
+    clr = max(float(ra["clearance_mm"]), float(rb["clearance_mm"]))
+    for rule in (rules_bundle.get("clearance_rules") or {}).get("enforced") or []:
+        a, b = rule["a"], rule["b"]
+        if a is None or (a == ca and b in (None, cb)) or (a == cb and b in (None, ca)):
+            clr = max(clr, float(rule["min_mm"]))
+    return round(clr, 4)
 
 
 def resolve_net_rule(rules_bundle: dict[str, Any], net_name: str) -> dict[str, float | str]:
@@ -259,7 +303,9 @@ def resolve_net_rule(rules_bundle: dict[str, Any], net_name: str) -> dict[str, f
     assignments = rules_bundle.get("netclass_assignments") or {}
     patterns = rules_bundle.get("netclass_patterns") or []
 
-    matched_cls = assignments.get(net_name)
+    matched_cls = assignments.get(net_name) or next(
+        (c for n, c in assignments.items() if normalize_net_name(n) == normalize_net_name(net_name)), None
+    )
     if not matched_cls:
         for pat in patterns:
             if fnmatch.fnmatchcase(net_name, pat["pattern"]) or fnmatch.fnmatch(net_name.lower(), pat["pattern"].lower()):

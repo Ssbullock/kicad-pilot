@@ -21,13 +21,13 @@ Write-Host "==> Installing Python dependencies..."
 # 2. Verify MCP server
 & $VenvPy -c "import sys; sys.path.insert(0, r'$RepoDir'); import mcp_server; from tools import ALL_TOOLS; print(f'    Loaded kicad-pilot MCP server ({len(ALL_TOOLS)} tools)')"
 
-# 3. Write ~/.kicad-pilot/config.json
-$CfgDir = Join-Path $env:USERPROFILE ".kicad-pilot"
-New-Item -ItemType Directory -Force -Path $CfgDir | Out-Null
-@{ install_dir = $RepoDir; python = $VenvPy } | ConvertTo-Json | Set-Content (Join-Path $CfgDir "config.json") -Encoding UTF8
-
-# 4. Install docked AI Chat plugin into KiCad 10.0 / 9.0 scripting/plugins
+# 3. Install docked AI Chat plugin into KiCad 10.0 / 9.0 scripting/plugins
 if (-not $McpOnly) {
+    # Write ~/.kicad-pilot/config.json (only the plugin reads it)
+    $CfgDir = Join-Path $env:USERPROFILE ".kicad-pilot"
+    New-Item -ItemType Directory -Force -Path $CfgDir | Out-Null
+    @{ install_dir = $RepoDir; python = $VenvPy } | ConvertTo-Json | Set-Content (Join-Path $CfgDir "config.json") -Encoding UTF8
+
     $PluginSrc = Join-Path $RepoDir "plugin\kicad_ai_chat_plugin.py"
     $DocsDir = [Environment]::GetFolderPath("MyDocuments")
     $InstalledAny = $false
@@ -46,7 +46,7 @@ if (-not $McpOnly) {
     }
 }
 
-# 5. Optional KiCadRoutingTools
+# 4. Optional KiCadRoutingTools
 if ($WithRouter) {
     $VendorDir = Join-Path $RepoDir "vendor"
     $KrtDir = Join-Path $VendorDir "KiCadRoutingTools"
@@ -57,6 +57,7 @@ if ($WithRouter) {
     }
     $KrtRepo = if ($env:KRT_REPO) { $env:KRT_REPO } else { $Lock["KRT_REPO"] }
     $KrtCommit = if ($env:KRT_COMMIT) { $env:KRT_COMMIT } else { $Lock["KRT_COMMIT"] }
+    $KrtTag = if ($env:KRT_TAG) { $env:KRT_TAG } else { $Lock["KRT_TAG"] }
     if ($KrtCommit -cnotmatch '^[0-9a-f]{40}$') {
         throw "router.lock must pin KRT_COMMIT to a full 40-char commit SHA (got: '$KrtCommit'). Refusing to install an unpinned KiCadRoutingTools."
     }
@@ -82,6 +83,22 @@ if ($WithRouter) {
         throw "KiCadRoutingTools checkout does not match pinned commit $KrtCommit."
     }
     Write-Host "==> KiCadRoutingTools pinned at $KrtCommit"
+    $KrtReq = Join-Path $KrtDir "requirements.txt"
+    if (Test-Path $KrtReq) {
+        # ortools is only for the router's bus step (awx/), which Pilot never runs; it needs protobuf 6, kicad-python needs <6.
+        $FilteredReq = [System.IO.Path]::GetTempFileName()
+        Get-Content $KrtReq | Where-Object { $_ -notmatch '^ortools' } | Set-Content $FilteredReq
+        & $VenvPy -m pip install -r $FilteredReq
+    }
+    # Downloads the prebuilt grid_router binary for KRT_TAG; falls back to cargo if no binary matches.
+    Write-Host "==> Installing KiCadRoutingTools Rust router module..."
+    $BuildArgs = @((Join-Path $KrtDir "build_router.py"))
+    if ($KrtTag) { $BuildArgs += @("--tag", $KrtTag) }
+    Push-Location $KrtDir
+    try { & $VenvPy @BuildArgs } finally { Pop-Location }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "WARN: Router module install failed; autoroute tools will not work until it succeeds (install Rust from https://rustup.rs and re-run)."
+    }
 }
 
 Write-Host ""

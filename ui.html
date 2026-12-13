@@ -943,11 +943,11 @@
   .mention-token { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-weight: 600; }
   .mention-detail { color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-  /* Compact floating Agent / Engine Popover (fits content, does not span full window) */
+  /* Model / effort picker popover (opens upward from #agentTrigger) */
   .agent-popover {
     position: absolute;
     left: 10px;
-    width: 225px;
+    width: min(300px, calc(100vw - 24px));
     max-width: calc(100% - 20px);
     bottom: calc(100% + 4px);
     background: var(--popover-bg);
@@ -957,35 +957,136 @@
     display: none;
     z-index: 60;
     overflow: hidden;
+    transform-origin: 0 100%;
   }
-  .agent-popover.visible { display: block; }
-  .agent-pop-list {
-    max-height: 250px;
-    overflow-y: auto;
-    padding: 4px;
+  .agent-popover.visible { display: block; animation: agentPopIn 150ms cubic-bezier(0.23, 1, 0.32, 1); }
+  @keyframes agentPopIn { from { opacity: 0; transform: scale(0.97); } }
+  @keyframes agentPopFade { from { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .agent-popover.visible { animation-name: agentPopFade; } }
+  .agent-tabs {
+    display: flex;
+    gap: 2px;
+    margin: 6px 6px 2px 6px;
+    padding: 2px;
+    background: var(--composer-bg);
+    border: 1px solid var(--composer-border);
+    border-radius: 8px;
   }
-  .agent-group-label {
-    padding: 6px 8px 3px 8px;
-    font-size: 10px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
+  .agent-tabs[hidden] { display: none; }
+  .agent-tab {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 4px 5px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
     color: var(--muted);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
   }
+  .agent-tab > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .agent-tab[aria-selected="true"] { background: var(--surface-hover); color: var(--text); }
+  .agent-tab.unavail { opacity: 0.5; }
+  .agent-tab:focus-visible, .agent-option:focus-visible, .agent-other:focus-visible, .effort-val:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .agent-pop-list { max-height: 240px; overflow-y: auto; padding: 4px; }
   .agent-option {
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
-    padding: 7px 9px;
+    padding: 6px 9px;
     border-radius: 8px;
     cursor: pointer;
-    font-size: 12px;
+    outline: none;
   }
-  .agent-option:hover:not(.disabled) { background: var(--surface-hover); }
   .agent-option.active { background: var(--active-row); }
   .agent-option.disabled { opacity: 0.42; cursor: not-allowed; }
-  .agent-opt-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .agent-opt-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .agent-opt-name, .agent-opt-desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .agent-opt-name { font-size: 13px; font-weight: 500; }
+  .agent-opt-desc { font-size: 11px; color: var(--muted); }
+  .agent-opt-check { flex-shrink: 0; width: 14px; height: 14px; color: var(--accent); }
+  .agent-other {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 9px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .agent-other-plus { width: 14px; text-align: center; font-size: 14px; line-height: 1; }
+  @media (hover: hover) and (pointer: fine) {
+    .agent-option:hover:not(.disabled):not(.active), .agent-other:hover { background: var(--surface-hover); }
+    .agent-tab:hover:not([aria-selected="true"]) { color: var(--text); }
+  }
+  .agent-custom-row { padding: 4px 5px 6px 5px; }
+  .agent-custom-input {
+    width: 100%; box-sizing: border-box; font: inherit; font-size: 12px; padding: 5px 8px;
+    background: var(--composer-bg); color: var(--text);
+    border: 1px solid var(--accent); border-radius: 7px; outline: none;
+  }
+  .agent-custom-err { color: var(--err-fg); font-size: 11px; margin: 4px 2px 0 2px; }
+  .agent-custom-err:empty { display: none; }
+  .agent-empty { padding: 22px 14px; text-align: center; }
+  .agent-empty-title { font-size: 12.5px; font-weight: 500; }
+  .agent-empty-sub { margin-top: 3px; font-size: 11px; color: var(--muted); }
+  .agent-effort { border-top: 1px solid var(--border); padding: 9px 14px 11px 14px; font-size: 11px; }
+  .agent-effort[hidden], .agent-effort [hidden] { display: none; }
+  .effort-head { display: flex; justify-content: space-between; align-items: baseline; color: var(--muted); margin-bottom: 6px; }
+  .effort-val { color: var(--text); font: inherit; font-weight: 600; background: none; border: none; padding: 0 2px; border-radius: 4px; }
+  button.effort-val { cursor: pointer; }
+  .effort-slider { position: relative; height: 18px; --thumb: 14px; --p: 0; }
+  .effort-rail {
+    position: absolute; left: calc(var(--thumb) / 2); right: calc(var(--thumb) / 2); top: 50%;
+    height: 3px; margin-top: -1.5px; border-radius: 2px; background: var(--chip-border); pointer-events: none;
+  }
+  .effort-fill { position: absolute; left: 0; top: 0; bottom: 0; width: calc(var(--p) * 100%); border-radius: 2px; background: var(--accent); }
+  .effort-tick {
+    position: absolute; top: 50%; width: 5px; height: 5px; border-radius: 50%;
+    transform: translate(-50%, -50%); background: var(--chip-border);
+  }
+  .effort-tick.on { background: var(--accent); }
+  .effort-slider.auto .effort-fill { opacity: 0; }
+  .effort-slider.auto .effort-tick.on { background: var(--chip-border); }
+  .effort-range {
+    position: relative; display: block; width: 100%; height: 18px; margin: 0;
+    background: transparent; -webkit-appearance: none; appearance: none; cursor: pointer; outline: none;
+  }
+  .effort-range::-webkit-slider-runnable-track { height: 18px; background: transparent; border: none; }
+  .effort-range::-moz-range-track { height: 18px; background: transparent; border: none; }
+  .effort-range::-webkit-slider-thumb {
+    -webkit-appearance: none; width: var(--thumb); height: var(--thumb); margin-top: 2px; border-radius: 50%;
+    background: #ffffff; border: 2px solid var(--accent); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  }
+  .effort-range::-moz-range-thumb {
+    box-sizing: border-box; width: var(--thumb); height: var(--thumb); border-radius: 50%;
+    background: #ffffff; border: 2px solid var(--accent); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  }
+  .effort-slider.auto .effort-range::-webkit-slider-thumb { border-color: var(--chip-border); opacity: 0.7; }
+  .effort-slider.auto .effort-range::-moz-range-thumb { border-color: var(--chip-border); opacity: 0.7; }
+  .effort-range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--active-row); }
+  .effort-range:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 3px var(--active-row); }
+  .effort-labels { position: relative; height: 14px; margin: 3px 7px 0 7px; }
+  .effort-label {
+    position: absolute; top: 0; transform: translateX(-50%); font-size: 10px; color: var(--muted);
+    white-space: nowrap; cursor: pointer; user-select: none;
+  }
+  .effort-label.cur { color: var(--text); }
+  .effort-hint { margin-top: 6px; color: var(--muted); }
   .agent-dot {
     width: 7px;
     height: 7px;
@@ -995,9 +1096,6 @@
   .dot-agy { background: #38bdf8; }
   .dot-claude { background: #f59e0b; }
   .dot-codex { background: #a78bfa; }
-  .agent-opt-name { font-weight: 500; white-space: nowrap; }
-  .agent-opt-tier { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .agent-opt-check { color: var(--accent); font-weight: 700; font-size: 12px; flex-shrink: 0; }
 
   .composer {
     background: var(--composer-bg);
@@ -1438,9 +1536,20 @@
 
   <div class="composer-wrap">
     <div id="mentionMenu" class="mention-menu"></div>
-    <div id="agentPopover" class="agent-popover">
-      <div class="popover-section-hdr"><span>Routing Agent</span></div>
+    <div id="agentPopover" class="agent-popover" role="dialog" aria-label="Model and effort">
+      <div id="agentTabs" class="agent-tabs" role="tablist" aria-label="Provider" hidden></div>
       <div id="agentPopList" class="agent-pop-list"></div>
+      <div id="agentEffort" class="agent-effort" hidden>
+        <div class="effort-head"><span>Effort</span><span id="agentEffortVal" class="effort-val"></span></div>
+        <div id="agentEffortSlider">
+          <div id="agentEffortTrack" class="effort-slider">
+            <div class="effort-rail"><div class="effort-fill"></div><div id="agentEffortTicks"></div></div>
+            <input id="agentEffortRange" class="effort-range" type="range" min="0" max="1" step="1" aria-label="Effort" />
+          </div>
+          <div id="agentEffortLabels" class="effort-labels"></div>
+        </div>
+        <div id="agentEffortHint" class="effort-hint"></div>
+      </div>
     </div>
     <div id="planCard" class="plan-card"></div>
     <div id="composerBox" class="composer">
@@ -1453,7 +1562,7 @@
           <button id="modeToggleBtn" class="mode-toggle" title="Toggle Plan Mode (Shift+Tab) — read-only board planning">
             <span class="mode-dot"></span><span id="modeToggleLabel">Agent</span>
           </button>
-          <button id="agentTrigger" class="agent-trigger" title="Switch agent or speed tier">
+          <button id="agentTrigger" class="agent-trigger" title="Switch model or effort" aria-haspopup="dialog" aria-expanded="false">
             <span id="agentDot" class="agent-dot dot-agy"></span>
             <span id="agentTriggerLabel" class="agent-trigger-label">Claude Code<span class="agent-trigger-tier">Sonnet</span></span>
             <span class="chevron">▾</span>
@@ -1565,7 +1674,11 @@ const state = {
   confirmDeleteId: null,
   showArchived: false,
   agents: [],
-  selectedAgentId: localStorage.getItem('kicad_agent_profile') || 'agy:smart',
+  providers: null, // from /agents; null on older servers (falls back to `agents`)
+  legacy: {}, // old saved id -> {agent, effort}, from /agents
+  customFor: null, // provider id whose custom-model input is open
+  popProvider: null, // provider tab shown in the picker
+  selectedAgentId: localStorage.getItem('kicad_agent_profile') || null,
   busy: false,
   abortCtrl: null,
   selectedRefs: [],
@@ -2000,6 +2113,8 @@ function closeAllPopovers() {
   state.confirmDeleteId = null;
   document.getElementById('convoPopover').classList.remove('visible');
   document.getElementById('agentPopover').classList.remove('visible');
+  document.getElementById('agentTrigger').setAttribute('aria-expanded', 'false');
+  if (state.customFor) { state.customFor = null; renderAgentSelector(); }
 }
 
 function renderConvoPopover() {
@@ -2147,50 +2262,270 @@ async function selectConvoById(localId) {
 // ---------------------------------------------------------------------------
 // Custom Floating Agent / Tier Popover
 // ---------------------------------------------------------------------------
-function renderAgentSelector() {
-  const meta = AGENT_META[state.selectedAgentId] || AGENT_META['agy:smart'];
-  const dotEl = document.getElementById('agentDot');
-  dotEl.className = `agent-dot ${meta.dot}`;
-  document.getElementById('agentTriggerLabel').innerHTML =
-    `${esc(meta.name)}<span class="agent-trigger-tier">${esc(meta.tier)}</span>`;
+const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_INFO = {
+  low:    { name: 'Low',    short: 'Low',   hint: 'Fastest replies, light reasoning' },
+  medium: { name: 'Medium', short: 'Med',   hint: 'Balanced speed and depth' },
+  high:   { name: 'High',   short: 'High',  hint: 'Deeper reasoning for harder tasks' },
+  xhigh:  { name: 'XHigh',  short: 'XHigh', hint: 'Very deep reasoning, slower' },
+  max:    { name: 'Max',    short: 'Max',   hint: 'Deepest reasoning, slowest and costliest' },
+};
+const effortInfo = e => EFFORT_INFO[e] || { name: String(e), short: String(e), hint: '' };
+const CUSTOM_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:\/\[\]-]{0,99}$/; // same as server
+const PROVIDER_DOT = { claude: 'dot-claude', codex: 'dot-codex', agy: 'dot-agy' };
+const CUSTOM_PLACEHOLDER = { claude: 'claude-opus-5-5', codex: 'gpt-6-luna', agy: 'gemini-4-neon' };
+const CHECK_SVG = '<svg class="agent-opt-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>';
 
+function loadEffortMap() {
+  try { return JSON.parse(localStorage.getItem('kicad_agent_effort')) || {}; } catch (_) { return {}; }
+}
+function storeEffort(id, level) { // level null = back to the model default ("Auto")
+  const m = loadEffortMap();
+  if (level == null) delete m[id]; else m[id] = level;
+  localStorage.setItem('kicad_agent_effort', JSON.stringify(m));
+}
+
+// "provider:model" -> {provider, model, dot} or null if not selectable.
+function resolveAgent(id) {
+  const i = String(id || '').indexOf(':');
+  const leg = state.legacy && state.legacy[id];
+  if (i < 1 || (leg && leg.agent !== id)) return null; // legacy ids that map elsewhere are migrated, never custom
+  const pid = id.slice(0, i), mid = id.slice(i + 1);
+  const provider = (state.providers || []).find(p => p.id === pid);
+  if (!provider || !provider.available) return null;
+  let model = (provider.models || []).find(m => m.id === mid);
+  if (!model && provider.allow_custom_model && CUSTOM_MODEL_RE.test(mid)) {
+    model = { id: mid, label: mid, description: 'Custom model', efforts: EFFORT_ORDER, default_effort: null, custom: true };
+  }
+  return model ? { provider, model, dot: PROVIDER_DOT[pid] || 'dot-agy' } : null;
+}
+
+// Stored level if supported, else the model default, else null ("Auto": the CLI picks).
+function effortFor(sel) {
+  const efforts = (sel && sel.model.efforts) || [];
+  const stored = loadEffortMap()[state.selectedAgentId];
+  if (efforts.includes(stored)) return stored;
+  return efforts.includes(sel && sel.model.default_effort) ? sel.model.default_effort : null;
+}
+
+function renderAgentTrigger() {
+  const trig = document.getElementById('agentTrigger');
+  const dotEl = document.getElementById('agentDot');
+  const lbl = document.getElementById('agentTriggerLabel');
+  const sel = resolveAgent(state.selectedAgentId);
+  if (sel) {
+    const eff = effortFor(sel);
+    const name = eff ? effortInfo(eff).name : '';
+    dotEl.className = `agent-dot ${sel.dot}`;
+    lbl.innerHTML = `${esc(sel.model.label)}${name ? `<span class="agent-trigger-tier"> · ${esc(name)}</span>` : ''}`;
+    trig.title = `${sel.provider.name} · ${sel.model.label}${name ? ` · ${name} effort` : ''}`;
+    return;
+  }
+  const meta = AGENT_META[state.selectedAgentId];
+  dotEl.className = `agent-dot ${meta ? meta.dot : 'dot-agy'}`;
+  lbl.innerHTML = meta ? `${esc(meta.name)}<span class="agent-trigger-tier">${esc(meta.tier)}</span>` : 'Choose model';
+  trig.title = 'Switch model or effort';
+}
+
+function selectAgent(id) {
+  state.selectedAgentId = id;
+  state.customFor = null;
+  localStorage.setItem('kicad_agent_profile', id);
+  renderAgentSelector(`[data-id="${CSS.escape(id)}"]`);
+}
+
+function renderEffortSlider() {
+  const box = document.getElementById('agentEffort');
+  const sel = resolveAgent(state.selectedAgentId);
+  box.hidden = !sel;
+  if (!sel) return;
+  const efforts = sel.model.efforts || [];
+  const hint = document.getElementById('agentEffortHint');
+  document.getElementById('agentEffortSlider').hidden = !efforts.length;
+  if (!efforts.length) {
+    document.getElementById('agentEffortVal').textContent = '';
+    hint.textContent = 'This model sets its own effort.';
+    return;
+  }
+  const range = document.getElementById('agentEffortRange');
+  const track = document.getElementById('agentEffortTrack');
+  const n = efforts.length;
+  const pos = i => (n > 1 ? (i / (n - 1)) * 100 : 0);
+  document.getElementById('agentEffortTicks').innerHTML =
+    efforts.map((e, i) => `<span class="effort-tick" style="left:${pos(i)}%"></span>`).join('');
+  const labels = document.getElementById('agentEffortLabels');
+  labels.innerHTML = efforts.map((e, i) =>
+    `<span class="effort-label" data-i="${i}" style="left:${pos(i)}%">${esc(effortInfo(e).short)}</span>`).join('');
+  range.max = n - 1;
+
+  const show = () => {
+    const cur = effortFor(sel);
+    const auto = cur === null;
+    const i = auto ? Math.floor((n - 1) / 2) : efforts.indexOf(cur);
+    const info = auto ? { name: 'Auto', hint: 'Let the CLI pick its default' } : effortInfo(cur);
+    range.value = i;
+    range.setAttribute('aria-valuetext', info.name);
+    track.style.setProperty('--p', String(pos(i) / 100));
+    track.classList.toggle('auto', auto);
+    track.querySelectorAll('.effort-tick').forEach((t, k) => t.classList.toggle('on', k <= i));
+    labels.querySelectorAll('.effort-label').forEach((l, k) => l.classList.toggle('cur', !auto && k === i));
+    hint.textContent = info.hint;
+    // Level name doubles as "reset to default" once the user picked a level.
+    const stored = efforts.includes(loadEffortMap()[state.selectedAgentId]);
+    const def = efforts.includes(sel.model.default_effort) ? effortInfo(sel.model.default_effort).name : 'Auto';
+    document.getElementById('agentEffortVal').outerHTML = stored && info.name !== def
+      ? `<button id="agentEffortVal" class="effort-val" type="button" title="Reset to ${esc(def)}">${esc(info.name)}</button>`
+      : `<span id="agentEffortVal" class="effort-val">${esc(info.name)}</span>`;
+    const v = document.getElementById('agentEffortVal');
+    if (v.tagName === 'BUTTON') v.onclick = (e) => { e.stopPropagation(); commit(null); range.focus(); };
+  };
+  const commit = (level) => { storeEffort(state.selectedAgentId, level); show(); renderAgentTrigger(); };
+  range.oninput = () => commit(efforts[+range.value]);
+  // A click on the (dimmed) middle stop while on Auto fires no input event; take it as a pick.
+  range.onpointerup = () => { if (effortFor(sel) === null) commit(efforts[+range.value]); };
+  labels.onclick = (e) => {
+    const l = e.target.closest('.effort-label');
+    if (l) { commit(efforts[+l.dataset.i]); range.focus(); }
+  };
+  show();
+}
+
+function agentRow(label, desc, active, extra = '', cls = '') {
+  return `<div class="agent-option${active ? ' active' : ''}${cls}" role="option" aria-selected="${active}" tabindex="-1" ${extra}>
+    <span class="agent-opt-text"><span class="agent-opt-name">${esc(label)}</span>${desc
+      ? `<span class="agent-opt-desc" title="${esc(desc)}">${esc(desc)}</span>` : ''}</span>${active ? CHECK_SVG : ''}</div>`;
+}
+
+const AGENT_POP_FOCUS = ['.agent-custom-input', '#agentPopList .agent-option.active', '#agentPopList .agent-option', '.agent-tab[aria-selected="true"]'];
+
+// focusSel: CSS selector (or list, first match wins) inside the popover to focus after re-rendering (only while it's open).
+function renderAgentSelector(focusSel) {
+  renderAgentTrigger();
+  renderEffortSlider();
+  const pop = document.getElementById('agentPopover');
+  const tabs = document.getElementById('agentTabs');
   const list = document.getElementById('agentPopList');
-  const groups = {};
-  (state.agents || []).forEach(a => {
-    const m = AGENT_META[a.id] || { group: 'Other', name: a.label, tier: '', dot: 'dot-agy' };
-    (groups[m.group] = groups[m.group] || []).push({ ...a, meta: m });
-  });
   const html = [];
-  Object.entries(groups).forEach(([gname, items]) => {
-    html.push(`<div class="agent-group-label">${esc(gname)}</div>`);
-    items.forEach(a => {
-      const act = a.id === state.selectedAgentId ? ' active' : '';
-      const dis = a.available ? '' : ' disabled';
-      const sub = a.available ? a.meta.tier : 'Not installed';
-      const chk = a.id === state.selectedAgentId ? '✓' : '';
-      html.push(
-        `<div class="agent-option${act}${dis}" data-id="${esc(a.id)}" data-avail="${a.available ? '1' : '0'}">
-          <span class="agent-opt-left">
-            <span class="agent-dot ${a.meta.dot}"></span>
-            <span class="agent-opt-name">${esc(a.meta.name)}</span>
-            <span class="agent-opt-tier">${esc(sub)}</span>
-          </span>
-          <span class="agent-opt-check">${chk}</span>
-        </div>`
-      );
+  tabs.hidden = !state.providers;
+  if (state.providers) {
+    const cur = resolveAgent(state.selectedAgentId);
+    if (!state.providers.some(p => p.id === state.popProvider)) {
+      state.popProvider = cur ? cur.provider.id : (state.providers[0] || {}).id;
+    }
+    tabs.innerHTML = state.providers.map(p => {
+      const on = p.id === state.popProvider;
+      return `<button type="button" class="agent-tab${p.available ? '' : ' unavail'}" role="tab" id="agentTab-${esc(p.id)}"
+        aria-selected="${on}" aria-controls="agentPopList" tabindex="${on ? 0 : -1}" data-provider="${esc(p.id)}"
+        ${p.available ? '' : 'title="Not installed"'}><span class="agent-dot ${PROVIDER_DOT[p.id] || 'dot-agy'}"></span><span>${esc(p.name)}</span></button>`;
+    }).join('');
+    list.setAttribute('role', 'tabpanel');
+    list.setAttribute('aria-labelledby', `agentTab-${state.popProvider}`);
+    const p = state.providers.find(x => x.id === state.popProvider);
+    if (p && !p.available) {
+      html.push(`<div class="agent-empty"><div class="agent-empty-title">${esc(p.name)} isn't installed</div>
+        <div class="agent-empty-sub">Install its CLI and restart AI Chat.</div></div>`);
+    } else if (p) {
+      html.push(`<div role="listbox" aria-label="${esc(p.name)} models">`);
+      (p.models || []).forEach(m => {
+        const id = `${p.id}:${m.id}`;
+        html.push(agentRow(m.label, m.description, id === state.selectedAgentId, `data-id="${esc(id)}"`));
+      });
+      if (cur && cur.provider.id === p.id && cur.model.custom) {
+        html.push(agentRow(cur.model.label, 'Custom model', true, `data-id="${esc(state.selectedAgentId)}"`));
+      }
+      html.push('</div>');
+      if (p.allow_custom_model) {
+        html.push(state.customFor === p.id
+          ? `<div class="agent-custom-row" data-provider="${esc(p.id)}">
+              <input class="agent-custom-input" aria-label="Custom model id" spellcheck="false" autocomplete="off"
+                placeholder="Model id, e.g. ${esc(CUSTOM_PLACEHOLDER[p.id] || 'model-name')}" />
+              <div class="agent-custom-err" role="alert"></div></div>`
+          : `<button type="button" class="agent-other" data-custom="${esc(p.id)}"><span class="agent-other-plus" aria-hidden="true">+</span>Other model…</button>`);
+      }
+    }
+  } else {
+    // Older server without `providers`: plain flat list of the old tiers.
+    list.removeAttribute('aria-labelledby');
+    list.setAttribute('role', 'listbox');
+    (state.agents || []).forEach(a => {
+      const m = AGENT_META[a.id] || { name: a.label, tier: '' };
+      html.push(agentRow(m.name, a.available ? m.tier : 'Not installed', a.id === state.selectedAgentId,
+        `data-id="${esc(a.id)}" data-avail="${a.available ? '1' : '0'}"${a.available ? '' : ' aria-disabled="true"'}`,
+        a.available ? '' : ' disabled'));
     });
-  });
+  }
   list.innerHTML = html.join('');
-  list.querySelectorAll('.agent-option').forEach(el => {
-    el.onclick = () => {
-      if (el.dataset.avail !== '1') return;
-      state.selectedAgentId = el.dataset.id;
-      localStorage.setItem('kicad_agent_profile', state.selectedAgentId);
-      renderAgentSelector();
-      closeAllPopovers();
+  // Roving tabindex: the selected row (else the first) is the list's tab stop.
+  const rows = list.querySelectorAll('.agent-option');
+  const stop = list.querySelector('.agent-option.active') || rows[0];
+  if (stop) stop.tabIndex = 0;
+
+  list.querySelectorAll('.agent-option[data-id]').forEach(el => {
+    el.onclick = (e) => {
+      e.stopPropagation(); // list is re-rendered; keep the outside-click handler from seeing a detached target
+      if (el.dataset.avail === '0') return;
+      selectAgent(el.dataset.id);
+      if (!state.providers) closeAllPopovers();
     };
   });
+  const other = list.querySelector('.agent-other');
+  if (other) other.onclick = (e) => {
+    e.stopPropagation();
+    state.customFor = other.dataset.custom;
+    renderAgentSelector('.agent-custom-input');
+  };
+  const row = list.querySelector('.agent-custom-row');
+  if (row) {
+    const inp = row.querySelector('input'), err = row.querySelector('.agent-custom-err');
+    inp.oninput = () => { err.textContent = ''; };
+    inp.onkeydown = (e) => {
+      e.stopPropagation(); // don't trigger global shortcuts (Escape closes the popover) while typing
+      if (e.key === 'Escape') { state.customFor = null; renderAgentSelector('.agent-other'); return; }
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const v = inp.value.trim();
+      if (!CUSTOM_MODEL_RE.test(v)) { err.textContent = 'Use letters, digits and . _ : / [ ] - (max 100).'; return; }
+      selectAgent(`${row.dataset.provider}:${v}`);
+    };
+  }
+  if (focusSel && pop.classList.contains('visible')) {
+    const f = [].concat(focusSel).map(q => pop.querySelector(q)).find(Boolean);
+    if (f) f.focus();
+  }
 }
+
+// Tabs: click or Left/Right/Home/End switch the listed provider (not the selection).
+document.getElementById('agentTabs').addEventListener('click', (e) => {
+  const t = e.target.closest('.agent-tab');
+  if (!t) return;
+  e.stopPropagation();
+  state.popProvider = t.dataset.provider;
+  state.customFor = null;
+  renderAgentSelector(`.agent-tab[data-provider="${CSS.escape(t.dataset.provider)}"]`);
+});
+document.getElementById('agentTabs').addEventListener('keydown', (e) => {
+  const tabs = [...document.querySelectorAll('#agentTabs .agent-tab')];
+  const i = tabs.indexOf(document.activeElement);
+  const j = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[e.key];
+  if (i < 0 || j === undefined) return;
+  e.preventDefault();
+  tabs[(j + tabs.length) % tabs.length].click();
+});
+// List: Up/Down/Home/End move focus over rows (+ "Other model…"), Enter/Space picks.
+document.getElementById('agentPopList').addEventListener('keydown', (e) => {
+  const items = [...document.querySelectorAll('#agentPopList .agent-option, #agentPopList .agent-other')];
+  const i = items.indexOf(document.activeElement);
+  if (i < 0) return;
+  if ((e.key === 'Enter' || e.key === ' ') && items[i].classList.contains('agent-option')) {
+    e.preventDefault();
+    items[i].click();
+    return;
+  }
+  const j = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: items.length - 1 }[e.key];
+  if (j === undefined) return;
+  e.preventDefault();
+  items[Math.max(0, Math.min(items.length - 1, j))].focus();
+});
 
 // ---------------------------------------------------------------------------
 // Messages & Review Changes
@@ -2659,13 +2994,35 @@ function checkMentionTrigger() {
 async function loadAgents() {
   try {
     const data = await (await fetch('/agents')).json();
+    const providers = Array.isArray(data.providers) ? data.providers : null;
+    const prevSel = state.selectedAgentId;
+    const same = JSON.stringify([data.agents, providers, data.legacy]) === JSON.stringify([state.agents, state.providers, state.legacy]);
     state.agents = data.agents || [];
-    const cur = state.agents.find(a => a.id === state.selectedAgentId && a.available);
-    if (!cur) {
-      const fallback = state.agents.find(a => a.available);
-      if (fallback) state.selectedAgentId = fallback.id;
+    state.providers = providers;
+    state.legacy = data.legacy || {};
+    if (state.providers) {
+      const leg = state.legacy[state.selectedAgentId];
+      if (leg && leg.agent && leg.agent !== state.selectedAgentId) { // migrate an old saved id, keeping any effort already stored for the new id
+        if (leg.effort && !loadEffortMap()[leg.agent]) storeEffort(leg.agent, leg.effort);
+        state.selectedAgentId = leg.agent;
+        localStorage.setItem('kicad_agent_profile', leg.agent);
+      }
+      if (!resolveAgent(state.selectedAgentId)) {
+        const firstOk = state.providers.find(p => p.available && p.default_model);
+        const fb = [data.default, firstOk && `${firstOk.id}:${firstOk.default_model}`].find(id => resolveAgent(id));
+        if (fb) { state.selectedAgentId = fb; localStorage.setItem('kicad_agent_profile', fb); }
+      }
+    } else {
+      const cur = state.agents.find(a => a.id === state.selectedAgentId && a.available);
+      if (!cur) {
+        const fallback = state.agents.find(a => a.available);
+        if (fallback) state.selectedAgentId = fallback.id;
+      }
     }
-    renderAgentSelector();
+    if (!same || state.selectedAgentId !== prevSel) { // unchanged re-fetch: keep focus and any half-typed custom id
+      const pop = document.getElementById('agentPopover');
+      renderAgentSelector(pop.contains(document.activeElement) ? AGENT_POP_FOCUS : undefined);
+    }
   } catch (_) {}
 }
 
@@ -2948,6 +3305,7 @@ async function sendPrompt() {
         editor: activeEditor,
         client_id: CLIENT_ID,
         agent: state.selectedAgentId,
+        effort: state.providers ? effortFor(resolveAgent(state.selectedAgentId)) : null,
         mode: state.mode,
       }),
     });
@@ -3032,10 +3390,19 @@ document.getElementById('archivedToggle').onclick = (e) => {
 };
 document.getElementById('agentTrigger').onclick = (e) => {
   e.stopPropagation();
+  const trig = e.currentTarget;
   const pop = document.getElementById('agentPopover');
   const open = !pop.classList.contains('visible');
   closeAllPopovers();
-  if (open) pop.classList.add('visible');
+  if (!open) return;
+  const cur = resolveAgent(state.selectedAgentId);
+  if (cur) state.popProvider = cur.provider.id;
+  pop.classList.add('visible');
+  trig.setAttribute('aria-expanded', 'true');
+  // Scale from the trigger's own position, not the popover's corner.
+  pop.style.transformOrigin = `${trig.getBoundingClientRect().left + trig.offsetWidth / 2 - pop.getBoundingClientRect().left}px 100%`;
+  renderAgentSelector(AGENT_POP_FOCUS);
+  loadAgents(); // discovery may finish after page load
 };
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.topbar') && !e.target.closest('.agent-popover') && !e.target.closest('#agentTrigger')) {
@@ -3043,7 +3410,10 @@ document.addEventListener('click', (e) => {
   }
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeAllPopovers();
+  if (e.key !== 'Escape') return;
+  const agentOpen = document.getElementById('agentPopover').classList.contains('visible');
+  closeAllPopovers();
+  if (agentOpen) document.getElementById('agentTrigger').focus();
 });
 
 document.getElementById('sendBtn').onclick = () => {

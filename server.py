@@ -14,12 +14,14 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
+import contextlib
 import hmac
 import json
 import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -485,6 +487,188 @@ AGENT_PROFILES = [
 PROFILE_BY_ID = {p["id"]: p for p in AGENT_PROFILES}
 DEFAULT_PROFILE_ID = next((p["id"] for p in AGENT_PROFILES if p["available"]), "claude:sonnet")
 
+# --- Model / effort selection -------------------------------------------------
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$")  # no leading "-": never parsed as a flag
+_PROVIDER_DEFAULT_MODEL = {"claude": "sonnet", "codex": "", "agy": "gemini-4-neon"}
+_AGY_SUFFIX_RE = re.compile(r"^(.+)-(low|medium|high|xhigh|max)$")
+MODELS_CACHE_FILE = Path(os.environ.get("KICAD_PILOT_MODELS_CACHE", str(Path.home() / ".kicad-pilot" / "models_cache.json"))).expanduser()
+
+
+def _m(mid: str, label: str, desc: str = "", efforts: list[str] | None = None, default_effort: str | None = None) -> dict[str, Any]:
+    return {"id": mid, "label": label, "description": desc, "efforts": list(EFFORTS) if efforts is None else efforts, "default_effort": default_effort}
+
+
+# Claude aliases always track the latest model of that family; no CLI call needed.
+_CLAUDE_MODELS = [
+    _m("fable", "Fable", "Latest Fable model"),
+    _m("opus", "Opus", "Latest Opus: strongest reasoning"),
+    _m("sonnet", "Sonnet", "Latest Sonnet: balanced speed and quality"),
+    _m("haiku", "Haiku", "Latest Haiku: fastest"),  # verified: --effort accepted
+]
+_CODEX_FALLBACK = [_m("default", "Default", "Codex CLI default model")]
+_AGY_FALLBACK = [
+    _m("gemini-4-neon", "Gemini 4 Neon", efforts=["low", "medium", "high", "xhigh"], default_effort="medium"),
+    _m("gemini-4-hydrogen", "Gemini 4 Hydrogen", efforts=["low", "medium", "high", "xhigh"], default_effort="medium"),
+]
+_discovered: dict[str, list[dict[str, Any]]] = {}
+
+
+def _parse_codex_models(data: Any) -> list[dict[str, Any]]:
+    """`codex debug models` JSON -> model list (hidden entries skipped, efforts limited to EFFORTS)."""
+    out = [_CODEX_FALLBACK[0]]
+    for m in (data or {}).get("models") or []:
+        if not isinstance(m, dict) or m.get("visibility") in ("hide", "hidden") or not _MODEL_RE.match(str(m.get("slug") or "")):
+            continue
+        effs = [e.get("effort") for e in m.get("supported_reasoning_levels") or [] if isinstance(e, dict)]
+        dflt = m.get("default_reasoning_level")
+        out.append(_m(m["slug"], str(m.get("display_name") or m["slug"]), str(m.get("description") or ""),
+                      [e for e in EFFORTS if e in effs], dflt if dflt in EFFORTS else None))
+    return out
+
+
+def _parse_agy_models(text: str) -> list[dict[str, Any]]:
+    """`agy models` prints `<id>\t<label>` lines with the effort baked into the id (`<base>-<effort>`).
+    Those are grouped into one model per base with `efforts`; unsuffixed ids stay single models."""
+    out: dict[str, dict[str, Any]] = {}
+    for line in text.splitlines():
+        mid, _, label = line.partition("\t")
+        mid, label = mid.strip(), label.strip()
+        if not label or not _MODEL_RE.match(mid):
+            continue
+        sm = _AGY_SUFFIX_RE.match(mid)
+        if not sm:
+            out[mid] = _m(mid, label, efforts=[])
+            continue
+        g = out.setdefault(sm[1], _m(sm[1], re.sub(r"\s*\([^)]*\)$", "", label), efforts=[]))
+        g["efforts"].append(sm[2])
+    for g in out.values():
+        g["efforts"] = [e for e in EFFORTS if e in g["efforts"]]
+        if g["efforts"]:
+            g["default_effort"] = "medium" if "medium" in g["efforts"] else g["efforts"][len(g["efforts"]) // 2]
+    return list(out.values())
+
+
+def _agy_model_args(model: str, effort: str | None) -> tuple[str, str | None]:
+    """(--model, --effort) for agy: grouped bases fold the effort into the model id; others pass through."""
+    g = next((m for m in (_discovered.get("agy") or _AGY_FALLBACK) if m["id"] == model and m["efforts"]), None)
+    if g is None:
+        return model, effort
+    return f"{model}-{effort if effort in g['efforts'] else g['default_effort']}", None
+
+
+def _load_models_cache() -> dict[str, list[dict[str, Any]]]:
+    """Cache file -> {provider: models}; anything with the wrong shape is dropped."""
+    try:
+        raw = json.loads(MODELS_CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    def ok(m: Any) -> bool:
+        return (isinstance(m, dict) and isinstance(m.get("id"), str) and bool(_MODEL_RE.match(m["id"]))
+                and isinstance(m.get("efforts"), list) and all(e in EFFORTS for e in m["efforts"])
+                and m.get("default_effort") in (None, *EFFORTS))
+    out = {}
+    for k in ("codex", "agy"):
+        good = [m for m in raw[k] if ok(m)] if isinstance(raw.get(k), list) else []
+        if good:
+            out[k] = good
+    return out
+
+
+def _refresh_models_sync() -> None:
+    """Query the CLIs (slow: runs in a background thread) and cache the result."""
+    def run(bin_: str | None, *args: str) -> str | None:
+        if not bin_:
+            return None
+        # New session so a timeout can kill grandchildren that would keep the pipe open.
+        p = subprocess.Popen([bin_, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                             text=True, start_new_session=True)
+        try:
+            out, _ = p.communicate(timeout=10)
+            return out if p.returncode == 0 else None
+        except Exception:
+            with contextlib.suppress(Exception):
+                os.killpg(p.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                p.communicate(timeout=2)
+            return None
+    fresh: dict[str, list[dict[str, Any]]] = {}
+    try:
+        fresh["codex"] = _parse_codex_models(json.loads(run(CODEX_BIN, "debug", "models") or ""))
+    except Exception:
+        pass
+    fresh["agy"] = _parse_agy_models(run(AGY_BIN, "models") or "")
+    fresh = {k: v for k, v in fresh.items() if len(v) > (1 if k == "codex" else 0)}
+    _discovered.update(fresh)
+    if fresh:
+        try:
+            MODELS_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(MODELS_CACHE_FILE, "w", encoding="utf-8") as fh:
+                json.dump({**_load_models_cache(), **fresh}, fh)
+        except Exception:
+            pass
+
+
+def _start_model_discovery() -> None:
+    if os.environ.get("KICAD_PILOT_SKIP_MODEL_DISCOVERY"):
+        return
+    import threading
+    _discovered.update(_load_models_cache())  # instant: stale-but-useful until the CLIs answer
+    threading.Thread(target=_refresh_models_sync, daemon=True, name="model-discovery").start()
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app: Any) -> AsyncIterator[None]:
+    _start_model_discovery()
+    yield
+
+
+def _providers_payload() -> list[dict[str, Any]]:
+    return [
+        {"id": "claude", "name": "Claude Code", "available": bool(CLAUDE_BIN), "default_model": "sonnet",
+         "allow_custom_model": True, "models": _CLAUDE_MODELS},
+        {"id": "codex", "name": "Codex", "available": bool(CODEX_BIN), "default_model": "default",
+         "allow_custom_model": True, "models": _discovered.get("codex") or _CODEX_FALLBACK},
+        {"id": "agy", "name": "Antigravity", "available": bool(AGY_BIN), "default_model": _PROVIDER_DEFAULT_MODEL["agy"],
+         "allow_custom_model": True, "models": _discovered.get("agy") or _AGY_FALLBACK},
+    ]
+
+
+def _parse_agent(agent: Any, effort: Any = None) -> tuple[str, str, str | None]:
+    """Untrusted body fields -> (provider, model, effort). Never raises; bad input falls back to defaults."""
+    agent = str(agent or "").strip()
+    if agent in ("fast", "smart", "deep"):
+        agent = f"agy:{agent}"
+    prof = PROFILE_BY_ID.get(agent)  # legacy ids and full agy ids (`agy:gemini-4-neon-medium`) pass through as-is
+    if prof is None:
+        provider, _, model = agent.partition(":")
+        if provider not in _PROVIDER_DEFAULT_MODEL:
+            prof = PROFILE_BY_ID[DEFAULT_PROFILE_ID]
+        elif model == "default" and provider == "codex":
+            prof = PROFILE_BY_ID["codex:default"]
+        else:
+            model = model if _MODEL_RE.match(model) else _PROVIDER_DEFAULT_MODEL[provider]
+            prof = {"provider": provider, "model": model}
+    eff = str(effort).strip().lower() if isinstance(effort, str) else None
+    return prof["provider"], prof["model"], eff if eff in EFFORTS else None
+
+
+def _codex_argv(bin_: str, prompt: str, model: str, effort: str | None, thread_id: str | None, unsafe: bool) -> list[str]:
+    cmd = [bin_, "exec"]
+    if not unsafe:
+        cmd.extend(["--sandbox", "read-only"])  # before `resume`: the subcommand has no --sandbox of its own
+    if thread_id:
+        cmd.append("resume")
+    if model:
+        cmd.extend(["-m", model])
+    if effort:
+        cmd.extend(["-c", f"model_reasoning_effort={effort}"])
+    cmd.extend(["--json", "--"])
+    cmd.extend([thread_id, prompt] if thread_id else [prompt])
+    return cmd
+
 _turn_lock = asyncio.Lock()
 _active_local_id: str | None = None
 _conversations: dict[str, dict[str, Any]] = {}
@@ -584,6 +768,7 @@ def _ensure_active_convo() -> dict[str, Any]:
         c = _conversations[_active_local_id]
         c.setdefault("changes", [])
         c.setdefault("claude_session_id", None)
+        c.setdefault("codex_thread_id", None)
         c.setdefault("archived", False)
         return c
     new_id = str(uuid.uuid4())[:8]
@@ -591,6 +776,7 @@ def _ensure_active_convo() -> dict[str, Any]:
         "local_id": new_id,
         "agy_conversation_id": None,
         "claude_session_id": None,
+        "codex_thread_id": None,
         "title": "New chat",
         "archived": False,
         "updated_at": time.time(),
@@ -975,7 +1161,11 @@ async def health(_request: Request) -> JSONResponse:
 
 
 async def list_agents(_request: Request) -> JSONResponse:
-    return JSONResponse({"default": DEFAULT_PROFILE_ID, "agents": AGENT_PROFILES})
+    legacy = {}
+    for p in AGENT_PROFILES:
+        m = _AGY_SUFFIX_RE.match(p["model"]) if p["provider"] == "agy" else None
+        legacy[p["id"]] = {"agent": f"agy:{m[1]}", "effort": m[2]} if m else {"agent": p["id"], "effort": None}
+    return JSONResponse({"default": DEFAULT_PROFILE_ID, "agents": AGENT_PROFILES, "providers": _providers_payload(), "legacy": legacy})
 
 
 import re
@@ -1616,12 +1806,14 @@ async def _stream_agy(
     assistant_msg: dict[str, Any],
     prompt_text: str,
     model_id: str,
+    effort: str | None = None,
 ) -> AsyncIterator[str]:
     if not AGY_BIN:
         yield f"data: {json.dumps({'type': 'error', 'text': 'Antigravity CLI (agy) not found.'})}\n\n"
         return
 
     agy_cid = convo.get("agy_conversation_id")
+    model_id, effort = _agy_model_args(model_id, effort)
     cmd = [
         AGY_BIN,
         "--model",
@@ -1630,6 +1822,8 @@ async def _stream_agy(
         "stream-json",
         "--disable-slash-commands",
     ]
+    if effort:
+        cmd.extend(["--effort", effort])
     if ALLOW_UNSAFE_PERMISSIONS:
         cmd.append("--dangerously-skip-permissions")
     else:
@@ -1812,6 +2006,7 @@ async def _stream_claude(
     assistant_msg: dict[str, Any],
     prompt_text: str,
     model_id: str,
+    effort: str | None = None,
 ) -> AsyncIterator[str]:
     if not CLAUDE_BIN:
         yield f"data: {json.dumps({'type': 'error', 'text': 'Claude Code CLI (claude) not found on PATH.'})}\n\n"
@@ -1831,6 +2026,8 @@ async def _stream_claude(
         "--model",
         model_id or "sonnet",
     ]
+    if effort:
+        cmd.extend(["--effort", effort])
     if ALLOW_UNSAFE_PERMISSIONS:
         cmd.append("--dangerously-skip-permissions")
     else:
@@ -1945,19 +2142,27 @@ async def _stream_claude(
         yield f"data: {json.dumps({'type': 'error', 'text': result_error or err or f'claude exited ({proc.returncode})'})}\n\n"
 
 
+# What `codex exec resume <id>` prints when the id is unknown (strings from the codex binary).
+_CODEX_SESSION_GONE_RE = re.compile(r"no saved session found|session not found|thread not found|no rollout found|no conversation found", re.I)
+
+
 async def _stream_codex(
     convo: dict[str, Any],
     assistant_msg: dict[str, Any],
     prompt_text: str,
+    model_id: str = "",
+    effort: str | None = None,
 ) -> AsyncIterator[str]:
     if not CODEX_BIN:
         yield f"data: {json.dumps({'type': 'error', 'text': 'Codex CLI not installed on this machine (npm i -g @openai/codex).'})}\n\n"
         return
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
-    cmd = [CODEX_BIN, "exec"]
-    if not ALLOW_UNSAFE_PERMISSIONS:
-        cmd.extend(["--sandbox", "read-only"])
-    cmd.extend(["--json", "--", f"{_build_system_preamble(work_cwd)}\n\nUser: {prompt_text}"])
+    thread_id = convo.get("codex_thread_id")
+    cmd = _codex_argv(
+        CODEX_BIN,
+        prompt_text if thread_id else f"{_build_system_preamble(work_cwd)}\n\nUser: {prompt_text}",
+        model_id, effort, thread_id, ALLOW_UNSAFE_PERMISSIONS,
+    )
     global _active_proc
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -1979,6 +2184,9 @@ async def _stream_codex(
         except json.JSONDecodeError:
             continue
         ev_t = ev.get("type")
+        if ev_t == "thread.started" and ev.get("thread_id"):
+            convo["codex_thread_id"] = ev["thread_id"]
+            continue
         if ev_t in ("error", "turn.failed"):
             err_obj = ev.get("error")
             msg = err_obj.get("message") if isinstance(err_obj, dict) else (ev.get("message") or err_obj)
@@ -1994,6 +2202,8 @@ async def _stream_codex(
         _active_proc = None
     if (proc.returncode != 0 or result_error) and not _cancel_requested:
         err = (await proc.stderr.read()).decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        if thread_id and not assistant_msg["text"] and _CODEX_SESSION_GONE_RE.search(f"{result_error}\n{err}"):
+            convo["codex_thread_id"] = None  # session gone: next turn starts a fresh thread (not on cancel/429/network)
         yield f"data: {json.dumps({'type': 'error', 'text': result_error or err or f'codex exited ({proc.returncode})'})}\n\n"
 
 
@@ -2204,10 +2414,7 @@ async def chat(request: Request) -> StreamingResponse:
     editor = (body.get("editor") or "pcb").strip().lower()
     client_id = str(body.get("client_id") or "")
     req_mode = str(body.get("mode") or "").strip().lower()
-    profile_id = (body.get("agent") or body.get("model") or DEFAULT_PROFILE_ID).strip()
-    if profile_id in ("fast", "smart", "deep"):
-        profile_id = f"agy:{profile_id}"
-    profile = PROFILE_BY_ID.get(profile_id, PROFILE_BY_ID[DEFAULT_PROFILE_ID])
+    provider, model, effort = _parse_agent(body.get("agent") or body.get("model") or DEFAULT_PROFILE_ID, body.get("effort"))
 
     if not message and not attachments:
         return JSONResponse({"error": "Empty message"}, status_code=400)
@@ -2331,14 +2538,14 @@ async def chat(request: Request) -> StreamingResponse:
             global _cancel_requested
             _cancel_requested = False
             try:
-                if profile["provider"] == "claude":
-                    async for chunk in _relay(_stream_claude(convo, assistant_msg, full_prompt, profile["model"])):
+                if provider == "claude":
+                    async for chunk in _relay(_stream_claude(convo, assistant_msg, full_prompt, model, effort)):
                         yield chunk
-                elif profile["provider"] == "codex":
-                    async for chunk in _relay(_stream_codex(convo, assistant_msg, full_prompt)):
+                elif provider == "codex":
+                    async for chunk in _relay(_stream_codex(convo, assistant_msg, full_prompt, model, effort)):
                         yield chunk
                 else:
-                    async for chunk in _relay(_stream_agy(convo, assistant_msg, full_prompt, profile["model"])):
+                    async for chunk in _relay(_stream_agy(convo, assistant_msg, full_prompt, model, effort)):
                         yield chunk
                 yield _emit({"type": "elapsed", "seconds": round(time.time() - t0, 1)})
             except Exception as exc:
@@ -2686,6 +2893,7 @@ async def dock_bridge_reload_schematic(_request: Request) -> JSONResponse:
 
 
 app = Starlette(
+    lifespan=_lifespan,
     middleware=[Middleware(LocalSecurityMiddleware)],
     routes=[
         Route("/", serve_ui, methods=["GET"]),

@@ -250,12 +250,14 @@ def inspect_schematic_part(reference: str) -> str:
 
     target = reference.strip().upper()
     found_sym = None
+    found_sheet: Path | None = None
     pins: list[dict[str, str]] = []
     for sp in sheets:
         d = _extract_schematic_data(sp)
         for s in d["symbols"]:
             if s["reference"].upper() == target:
                 found_sym = s
+                found_sheet = sp
                 pins = d["lib_pins"].get(s["lib_id"], [])
                 break
         if found_sym:
@@ -263,6 +265,23 @@ def inspect_schematic_part(reference: str) -> str:
 
     if not found_sym:
         return json.dumps({"status": "error", "error": f"Symbol '{reference}' not found in schematic."})
+
+    # Compute exact schematic pin world coordinates & rotation
+    sch_rot = 0.0
+    sch_pin_xy: dict[str, tuple[float, float]] = {}
+    if found_sheet is not None:
+        try:
+            from tools.schematic_edit import _block_ref, _iter_top_blocks, _symbol_world_pins
+            raw_s = found_sheet.read_text(encoding="utf-8", errors="replace")
+            blk = next(
+                (b for _, _, t, b in _iter_top_blocks(raw_s) if t == "symbol" and _block_ref(b).upper() == target),
+                None,
+            )
+            if blk:
+                sch_rot, wpins = _symbol_world_pins(raw_s, blk)
+                sch_pin_xy = {p["number"]: (p["x_mm"], p["y_mm"]) for p in wpins}
+        except Exception:
+            pass
 
     # Enrich pins with live PCB net names if KiCad PCB Editor is open!
     pcb_nets_by_pad: dict[str, str] = {}
@@ -280,12 +299,17 @@ def inspect_schematic_part(reference: str) -> str:
         pass
 
     enriched_pins = [
-        {**p, "pcb_net": pcb_nets_by_pad.get(p["number"], "")}
+        {
+            **p,
+            "pcb_net": pcb_nets_by_pad.get(p["number"], ""),
+            **({"x_mm": sch_pin_xy[p["number"]][0], "y_mm": sch_pin_xy[p["number"]][1]} if p["number"] in sch_pin_xy else {}),
+        }
         for p in sorted(pins, key=lambda x: (int(x["number"]) if x["number"].isdigit() else 9999, x["number"]))
     ]
     return json.dumps(
         {
             **found_sym,
+            "rotation_deg": sch_rot,
             "pcb_pos_mm": pcb_pos,
             "pins": enriched_pins[:80],
         },

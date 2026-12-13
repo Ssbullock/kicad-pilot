@@ -212,8 +212,103 @@ def _collect_circuit_block_indices(
 ) -> list[int]:
     """Collect block indices for `target_refs` plus connected wires, junctions, labels, and power symbols."""
     selected_syms: list[int] = []
+def _symbol_world_pins(raw: str, sym_blk: str) -> tuple[float, list[dict[str, Any]]]:
+    """Return (rotation_deg, [{'number', 'name', 'x_mm', 'y_mm'}, ...]) for a placed symbol block."""
+    m_lib = re.search(r'\(lib_id\s+"([^"]+)"\)', sym_blk)
+    m_at = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)", sym_blk)
+    if not m_lib or not m_at:
+        return 0.0, []
+    lib_id = m_lib.group(1)
+    sx, sy = float(m_at.group(1)), float(m_at.group(2))
+    rot = float(m_at.group(3)) if m_at.group(3) else 0.0
+    m_mir = re.search(r"\(mirror\s+([xy])\)", sym_blk)
+    mirror = m_mir.group(1) if m_mir else ""
+
+    # Locate lib_symbols definition for lib_id
+    ls_start = raw.find("(lib_symbols")
+    if ls_start < 0:
+        return rot, []
+    pat = f'(symbol "{lib_id}"'
+    pos = raw.find(pat, ls_start)
+    if pos < 0:
+        return rot, []
+    depth = 0
+    end = pos
+    for k in range(pos, len(raw)):
+        ch = raw[k]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end = k + 1
+                break
+    lib_blk = raw[pos:end]
+
+    rad = math.radians(rot)
+    c, s = math.cos(rad), math.sin(rad)
+    pins_out: list[dict[str, Any]] = []
+    seen_nums: set[str] = set()
+    for pm in re.finditer(r"\(pin\s+[a-zA-Z0-9_]+\s+[a-zA-Z0-9_]+", lib_blk):
+        d2 = 0
+        pend = pm.start()
+        for k in range(pm.start(), len(lib_blk)):
+            ch = lib_blk[k]
+            if ch == "(":
+                d2 += 1
+            elif ch == ")":
+                d2 -= 1
+                if d2 == 0:
+                    pend = k + 1
+                    break
+        pblk = lib_blk[pm.start():pend]
+        pat_m = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)", pblk)
+        num_m = re.search(r'\(number\s+"([^"]*)"', pblk)
+        name_m = re.search(r'\(name\s+"([^"]*)"', pblk)
+        if not pat_m or not num_m:
+            continue
+        pnum = num_m.group(1)
+        if pnum in seen_nums:
+            continue
+        seen_nums.add(pnum)
+        lx, ly = float(pat_m.group(1)), float(pat_m.group(2))
+        if mirror == "x":
+            ly = -ly
+        elif mirror == "y":
+            lx = -lx
+        # KiCad schematic lib Y points UP, sheet Y points DOWN
+        rx = lx * c - ly * s
+        ry = lx * s + ly * c
+        wx = round(sx + rx, 3)
+        wy = round(sy - ry, 3)
+        pins_out.append({"number": pnum, "name": name_m.group(1) if name_m else "", "x_mm": wx, "y_mm": wy})
+    pins_out.sort(key=lambda p: (int(p["number"]) if p["number"].isdigit() else 9999, p["number"]))
+    return rot, pins_out
+
+
+def _find_sheet_for_refs(sheets: list[Path], target_set: set[str]) -> Path | None:
+    """Locate the schematic sheet containing any ref in `target_set` (including `#PWR*` power symbols)."""
+    for sh in sheets:
+        raw = sh.read_text(encoding="utf-8", errors="replace")
+        if _all_refs_in_sheet(_iter_top_blocks(raw)) & target_set:
+            return sh
+    return None
+
+
+def _collect_circuit_block_indices(
+    blocks: list[tuple[int, int, str, str]],
+    target_refs: set[str],
+    include_connected_wires: bool,
+    include_power_symbols: bool,
+    include_labels: bool,
+    raw: str = "",
+    for_delete: bool = False,
+) -> list[int]:
+    selected_syms: list[int] = []
     other_sym_pts: list[tuple[float, float]] = []
+    other_pin_pts: list[tuple[float, float]] = []
     seed_pts: list[tuple[float, float]] = []
+    seed_pin_pts: list[tuple[float, float]] = []
 
     for idx, (_, _, tag, blk) in enumerate(blocks):
         if tag != "symbol":
@@ -224,8 +319,14 @@ def _collect_circuit_block_indices(
             selected_syms.append(idx)
             if org:
                 seed_pts.append(org)
+            if raw:
+                _, wpins = _symbol_world_pins(raw, blk)
+                seed_pin_pts.extend((p["x_mm"], p["y_mm"]) for p in wpins)
         elif org and not r.startswith("#"):
             other_sym_pts.append(org)
+            if raw:
+                _, wpins = _symbol_world_pins(raw, blk)
+                other_pin_pts.extend((p["x_mm"], p["y_mm"]) for p in wpins)
 
     if not selected_syms:
         return []
@@ -234,25 +335,119 @@ def _collect_circuit_block_indices(
     if not include_connected_wires:
         return sorted(chosen)
 
-    # Bounding box around target symbols with tight pin reach (6.35mm = 250 mil covers standard 2-pin leads)
-    xs = [p[0] for p in seed_pts]
-    ys = [p[1] for p in seed_pts]
+    all_seed = seed_pts + seed_pin_pts
+    xs = [p[0] for p in all_seed]
+    ys = [p[1] for p in all_seed]
     sym_box = (min(xs) - 7.0, min(ys) - 7.0, max(xs) + 7.0, max(ys) + 7.0)
 
     def _in_box(pt: tuple[float, float], box: tuple[float, float, float, float]) -> bool:
         return box[0] <= pt[0] <= box[2] and box[1] <= pt[1] <= box[3]
 
+    def _on_seed_pin(pt: tuple[float, float]) -> bool:
+        return any(math.hypot(pt[0] - sp[0], pt[1] - sp[1]) <= 0.25 for sp in seed_pin_pts)
+
+    def _on_other_pin(pt: tuple[float, float]) -> bool:
+        if other_pin_pts:
+            return any(math.hypot(pt[0] - op[0], pt[1] - op[1]) <= 0.25 for op in other_pin_pts)
+        return any(math.hypot(pt[0] - ox, pt[1] - oy) < 3.5 for ox, oy in other_sym_pts)
+
     def _near_other_sym(pt: tuple[float, float]) -> bool:
+        if _on_seed_pin(pt):
+            return False
+        if other_pin_pts:
+            return _on_other_pin(pt)
         return any(math.hypot(pt[0] - ox, pt[1] - oy) < 4.5 for ox, oy in other_sym_pts)
 
-    # Seed wires whose endpoints lie inside `sym_box` and aren't pinned to an unrelated component
     wire_indices = [i for i, (_, _, tag, _) in enumerate(blocks) if tag == "wire"]
     wire_pts_map = {i: _block_wire_pts(blocks[i][3]) for i in wire_indices}
 
+    def _pt_on_seg(pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float], tol: float = 0.2) -> bool:
+        vx, vy = b[0] - a[0], b[1] - a[1]
+        l2 = vx * vx + vy * vy
+        if l2 < 1e-9:
+            return math.hypot(pt[0] - a[0], pt[1] - a[1]) <= tol
+        t = max(0.0, min(1.0, ((pt[0] - a[0]) * vx + (pt[1] - a[1]) * vy) / l2))
+        return math.hypot(pt[0] - (a[0] + t * vx), pt[1] - (a[1] + t * vy)) <= tol
+
+    if for_delete and raw:
+        # Exact shared-rail-safe deletion: keep any wire/junction/power/label connected to a surviving symbol's pin!
+        surviving_wires: set[int] = set()
+        surv_frontier: list[tuple[float, float]] = list(other_pin_pts)
+        for wi in wire_indices:
+            pts = wire_pts_map[wi]
+            if len(pts) >= 2 and any(_pt_on_seg(op, pts[0], pts[-1]) for op in other_pin_pts):
+                surviving_wires.add(wi)
+                surv_frontier.extend(pts)
+        changed = True
+        while changed:
+            changed = False
+            for wi in wire_indices:
+                if wi in surviving_wires:
+                    continue
+                pts = wire_pts_map[wi]
+                if len(pts) < 2:
+                    continue
+                if any(_pt_on_seg(fp, pts[0], pts[-1]) for fp in surv_frontier) or any(
+                    _pt_on_seg(p, wire_pts_map[sw][0], wire_pts_map[sw][-1])
+                    for p in pts
+                    for sw in surviving_wires
+                    if len(wire_pts_map[sw]) >= 2
+                ):
+                    surviving_wires.add(wi)
+                    surv_frontier.extend(pts)
+                    changed = True
+
+        # Only delete wires that touch a deleted symbol's pin/box AND are NOT part of any surviving symbol's net!
+        del_frontier: list[tuple[float, float]] = list(seed_pin_pts)
+        for wi in wire_indices:
+            if wi in surviving_wires:
+                continue
+            pts = wire_pts_map[wi]
+            if any(_on_seed_pin(p) or _in_box(p, sym_box) for p in pts):
+                chosen.add(wi)
+                del_frontier.extend(pts)
+        changed = True
+        while changed:
+            changed = False
+            for wi in wire_indices:
+                if wi in chosen or wi in surviving_wires:
+                    continue
+                pts = wire_pts_map[wi]
+                if any(math.hypot(p[0] - fp[0], p[1] - fp[1]) <= 0.2 for p in pts for fp in del_frontier):
+                    chosen.add(wi)
+                    del_frontier.extend(pts)
+                    changed = True
+
+        def _touches_surviving(pt: tuple[float, float]) -> bool:
+            return any(
+                len(wire_pts_map[sw]) >= 2 and _pt_on_seg(pt, wire_pts_map[sw][0], wire_pts_map[sw][-1], tol=0.35)
+                for sw in surviving_wires
+            ) or _on_other_pin(pt)
+
+        for idx, (_, _, tag, blk) in enumerate(blocks):
+            if idx in chosen:
+                continue
+            org = _block_origin(blk)
+            if org is None or _touches_surviving(org):
+                continue
+            touches_del = any(math.hypot(org[0] - fp[0], org[1] - fp[1]) <= 0.35 for fp in del_frontier)
+            if tag == "junction" and touches_del:
+                chosen.add(idx)
+            elif include_labels and tag in ("label", "global_label", "hierarchical_label") and touches_del:
+                chosen.add(idx)
+            elif include_power_symbols and tag == "symbol" and _block_ref(blk).startswith("#") and touches_del:
+                chosen.add(idx)
+        return sorted(chosen)
+
+    # Seed wires whose endpoints lie directly on a target symbol's pin (falling back to sym_box only if pins unavailable)
     frontier_pts: list[tuple[float, float]] = []
     for wi in wire_indices:
         pts = wire_pts_map[wi]
-        if any(_in_box(p, sym_box) for p in pts) and not any(_near_other_sym(p) for p in pts):
+        if seed_pin_pts:
+            if any(_on_seed_pin(p) for p in pts) and not any(_on_other_pin(p) for p in pts):
+                chosen.add(wi)
+                frontier_pts.extend(pts)
+        elif any(_in_box(p, sym_box) for p in pts) and not any(_near_other_sym(p) for p in pts):
             chosen.add(wi)
             frontier_pts.extend(pts)
 
@@ -290,7 +485,6 @@ def _collect_circuit_block_indices(
         elif include_labels and tag in ("label", "global_label", "hierarchical_label") and (touches_wire or near_seed):
             chosen.add(idx)
         elif include_power_symbols and tag == "symbol" and _block_ref(blk).startswith("#"):
-            # Power symbol pin is right at its origin (at X Y)
             if touches_wire or any(math.hypot(org[0] - p[0], org[1] - p[1]) <= 4.0 for p in all_pts):
                 chosen.add(idx)
 
@@ -624,17 +818,14 @@ def move_schematic_circuit(
         return json.dumps({"status": "error", "error": "Provide at least one reference."})
     _, sheets = _find_project_schematics()
     target_set = set(references)
-    sch_path = next(
-        (sh for sh in sheets if any(s["reference"] in target_set for s in _extract_schematic_data(sh)["symbols"])),
-        None,
-    )
+    sch_path = _find_sheet_for_refs(sheets, target_set)
     if sch_path is None:
         return json.dumps({"status": "error", "error": f"None of {references} found in project schematics."})
 
     raw = sch_path.read_text(encoding="utf-8")
     blocks = _iter_top_blocks(raw)
     chosen = _collect_circuit_block_indices(
-        blocks, target_set, include_connected_wires, include_power_symbols, include_labels
+        blocks, target_set, include_connected_wires, include_power_symbols, include_labels, raw=raw
     )
     if not chosen:
         return json.dumps({"status": "error", "error": "No matching schematic blocks found."})
@@ -669,17 +860,14 @@ def delete_schematic_items(
         return json.dumps({"status": "error", "error": "Provide at least one reference."})
     _, sheets = _find_project_schematics()
     target_set = set(references)
-    sch_path = next(
-        (sh for sh in sheets if any(s["reference"] in target_set for s in _extract_schematic_data(sh)["symbols"])),
-        None,
-    )
+    sch_path = _find_sheet_for_refs(sheets, target_set)
     if sch_path is None:
         return json.dumps({"status": "error", "error": f"None of {references} found in project schematics."})
 
     raw = sch_path.read_text(encoding="utf-8")
     blocks = _iter_top_blocks(raw)
     chosen = _collect_circuit_block_indices(
-        blocks, target_set, include_connected_wires=delete_connected_wires, include_power_symbols=delete_connected_wires, include_labels=delete_connected_wires
+        blocks, target_set, include_connected_wires=delete_connected_wires, include_power_symbols=delete_connected_wires, include_labels=delete_connected_wires, raw=raw, for_delete=True
     )
     if not chosen:
         return json.dumps({"status": "error", "error": "No matching schematic items found."})
@@ -759,7 +947,9 @@ def add_schematic_symbol(
         insert_pos = nl + 1 if nl >= 0 else insert_pos
 
     backup = _backup_schematic(sch_path)
-    write_schematic(sch_path, raw[:insert_pos] + "\t" + nb + "\n" + raw[insert_pos:])
+    new_raw = raw[:insert_pos] + "\t" + nb + "\n" + raw[insert_pos:]
+    write_schematic(sch_path, new_raw)
+    rot_deg, pins_xy = _symbol_world_pins(new_raw, nb)
     return json.dumps(
         {
             "status": "ok",
@@ -767,6 +957,8 @@ def add_schematic_symbol(
             "backup": str(backup),
             "added_reference": new_ref,
             "at_mm": [_snap_grid(org[0] + dx), _snap_grid(org[1] + dy)],
+            "rotation_deg": rot_deg,
+            "pins_xy_mm": pins_xy,
             "value": value,
             "erc_after": _run_erc_count(sch_path),
             "next_step": "Click File -> Revert in KiCad Schematic Editor to refresh the canvas.",
@@ -898,7 +1090,8 @@ def add_schematic_wires_batch(
 
     Args:
         wires: List of dicts, each with `x1_mm`, `y1_mm`, `x2_mm`, `y2_mm`, and optional
-            `label_name` (str) and `label_kind` ('label' | 'global_label' | 'hierarchical_label').
+            `label_name` (str), `label_kind` ('label' | 'global_label' | 'hierarchical_label'),
+            and `label_at` ('end' | 'start' | 'mid'; default 'end' places the label at `(x2_mm, y2_mm)`).
         sheet_name: Optional target sheet filename substring (defaults to root schematic).
     """
     if not wires:
@@ -926,10 +1119,17 @@ def add_schematic_wires_batch(
         label_name = w.get("label_name")
         if label_name:
             lk = w.get("label_kind") if w.get("label_kind") in ("label", "global_label", "hierarchical_label") else "label"
+            lat = str(w.get("label_at") or "end").lower()
+            if lat == "start":
+                lx, ly = x1, y1
+            elif lat == "mid":
+                lx, ly = _snap_grid(0.5 * (x1 + x2)), _snap_grid(0.5 * (y1 + y2))
+            else:
+                lx, ly = x2, y2
             shape_line = "\t\t(shape bidirectional)\n" if lk != "label" else ""
             snippets.append(
                 f'\t({lk} "{label_name}"\n{shape_line}'
-                f'\t\t(at {x2:g} {y2:g} 0)\n'
+                f'\t\t(at {lx:g} {ly:g} 0)\n'
                 f'\t\t(effects (font (size 1.27 1.27)) (justify left bottom))\n'
                 f'\t\t(uuid "{uuid.uuid4()}")\n\t)'
             )

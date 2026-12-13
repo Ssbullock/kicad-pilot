@@ -1549,10 +1549,31 @@ def compute_body_keepouts(
         side = str(info.get("layer") or "F.Cu")
         if side not in ("F.Cu", "B.Cu"):
             side = "F.Cu"
+        val_fp_l = f"{info.get('value') or ''} {info.get('footprint') or ''}".lower()
+        is_rf_or_mcu = any(k in val_fp_l for k in ("esp32", "wroom", "wrover", "nrf52", "stm32", "rp2040", "atmega", "mcu"))
+        has_high_voltage_power = any(
+            re.search(r"(^|[+_/ -])(12v|24v|vin|vbat|vmot|vbus|pvdd)($|[+_/ -])", t)
+            for t in targets
+        )
+        # Check if a related IC has multiple pads sharing the same pin number & target net (e.g. SOT-223 LDO tab + leg)
+        same_pin_target = False
+        if related:
+            pin_net_counts: dict[tuple[str, str], int] = {}
+            for p in pads:
+                pn = str(p.get("net") or "").lower()
+                if pn in targets:
+                    k = (str(p.get("number") or ""), pn)
+                    pin_net_counts[k] = pin_net_counts.get(k, 0) + 1
+                    if pin_net_counts[k] >= 2:
+                        same_pin_target = True
+                        break
         if tier == "magnetic":
             ko_layers, block_tracks = list(layers_all), True
+        elif tier == "ic" and (not related) and is_rf_or_mcu and has_high_voltage_power:
+            # Never route noisy high-current power trunks (+12V/VIN/VBAT/VMOT) under an MCU/RF module on ANY layer!
+            ko_layers, block_tracks = list(layers_all), True
         elif tier == "ic":
-            ko_layers, block_tracks = [side], True
+            ko_layers, block_tracks = [side], (not same_pin_target)
         else:
             ko_layers, block_tracks = [side], False
         out.append(
@@ -2147,20 +2168,13 @@ def autoroute_nets(
     # (prevents false-positive in_shorts AND prevents stale F.Cu pours from forcing unnecessary vias).
     # Skipped entirely in fast mode, and skipped when copper is unchanged since the last refill.
     has_zones = False
+    # Skip redundant pre-route zone refill (Rust router routes from pads/tracks, not zone fills;
+    # post-route refill handles zone updates once after copper is committed).
     zones_refilled_pre = False
     try:
         has_zones = bool(board.get_zones())
     except Exception:
         has_zones = False
-    if has_zones and not fast and (not fp0 or _ROUTE_CACHE["last_refill_fp"] != fp0):
-        t0 = time.perf_counter()
-        try:
-            board.refill_zones()
-            zones_refilled_pre = True
-            _ROUTE_CACHE["last_refill_fp"] = fp0 or None
-        except Exception:
-            pass
-        _tick("refill", t0)
     zones_fresh = (not has_zones) or (bool(fp0) and _ROUTE_CACHE["last_refill_fp"] == fp0)
     need_islands = has_zones and not fast
 

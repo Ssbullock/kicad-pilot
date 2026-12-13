@@ -476,7 +476,7 @@ def test_pre_gate_reused_and_refill_skipped_when_fingerprint_unchanged(monkeypat
     r1 = json.loads(ar.autoroute_nets(["SIG1"]))
     assert r1["status"] == "ok" and r1["gate_cache_hit"] is False
     assert len(h.gate_calls) == 2  # pre + post
-    assert b.refills == 2  # pre + post
+    assert b.refills == 1  # post-only (pre-route refill skipped)
     for k in ("snapshot", "drc_pre", "route", "inject", "drc_post", "total"):
         assert k in r1["elapsed_s"]
 
@@ -485,13 +485,13 @@ def test_pre_gate_reused_and_refill_skipped_when_fingerprint_unchanged(monkeypat
     assert r2["gate_cache_hit"] is True  # previous post-route gate reused
     assert r2["zone_refill_skipped_unchanged"] is True
     assert len(h.gate_calls) == 3  # only call 2's post gate ran
-    assert b.refills == 3  # call 2: no pre refill, one post refill
+    assert b.refills == 2  # call 2: post-only refill
 
-    # External copper edit -> fingerprint miss -> pre gate + pre refill run again
+    # External copper edit -> fingerprint miss -> pre gate runs again, still post-only refill
     b.add_track("SW", 45, 50, 46, 51)
     r3 = json.loads(ar.autoroute_nets(["SIG1"]))
     assert r3["gate_cache_hit"] is False
-    assert len(h.gate_calls) == 5 and b.refills == 5
+    assert len(h.gate_calls) == 5 and b.refills == 3
 
 
 def test_fast_mode_skips_refill_and_islands_but_keeps_gate(monkeypatch, tmp_path):

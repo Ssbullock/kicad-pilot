@@ -773,8 +773,47 @@ def simplify_traces(
                 board.remove_items(rm_items)
                 board.create_items(add_items)
 
+    # Pass 3: Prune orphaned / zombie single-layer vias (non-GND vias whose connected tracks only touch <= 1 copper layer
+    # and have no same-net copper pour on another layer — e.g. leftover artifacts after moving a route from B.Cu to F.Cu!)
+    zombie_vias_removed = 0
+    try:
+        cur_tracks = [tr for tr in board.get_tracks() if isinstance(tr, Track)]
+        cur_vias = list(board.get_vias())
+        zone_layers_by_net: dict[str, set[int]] = {}
+        if hasattr(board, "get_zones"):
+            for z in board.get_zones():
+                if z.net and z.net.name:
+                    zn = z.net.name.lower()
+                    for zl in (getattr(z, "layers", []) or []):
+                        zone_layers_by_net.setdefault(zn, set()).add(int(zl))
+        zombie_vias: list[Any] = []
+        for vv in cur_vias:
+            nn = vv.net.name if vv.net and vv.net.name else ""
+            nn_l = nn.lower()
+            if not nn or "gnd" in nn_l:
+                continue
+            if filter_set and nn_l not in filter_set:
+                continue
+            vx, vy = to_mm(vv.position.x), to_mm(vv.position.y)
+            touched_layers: set[int] = set(zone_layers_by_net.get(nn_l, set()))
+            for tr in cur_tracks:
+                if not tr.net or tr.net.name.lower() != nn_l:
+                    continue
+                sx, sy = to_mm(tr.start.x), to_mm(tr.start.y)
+                ex, ey = to_mm(tr.end.x), to_mm(tr.end.y)
+                if min(math.hypot(vx - sx, vy - sy), math.hypot(vx - ex, vy - ey)) <= 0.15:
+                    touched_layers.add(int(tr.layer))
+            if len(touched_layers) <= 1:
+                zombie_vias.append(vv)
+        if zombie_vias:
+            with live_commit(board, f"KiCad Pilot: prune {len(zombie_vias)} orphaned single-layer via(s)"):
+                board.remove_items(zombie_vias)
+            zombie_vias_removed = len(zombie_vias)
+    except Exception:
+        pass
+
     zones_refilled = False
-    if refill_zones and (to_remove or to_create or vias_collapsed > 0) and hasattr(board, "get_zones") and board.get_zones():
+    if refill_zones and (to_remove or to_create or vias_collapsed > 0 or zombie_vias_removed > 0) and hasattr(board, "get_zones") and board.get_zones():
         try:
             board.refill_zones()
             zones_refilled = True
@@ -787,6 +826,7 @@ def simplify_traces(
             "collinear_merges": merged_count,
             "slivers_removed": zero_removed,
             "short_hop_vias_collapsed": vias_collapsed,
+            "zombie_vias_removed": zombie_vias_removed,
             "segments_removed": len(to_remove),
             "segments_created": len(to_create),
             "net_reduction": len(to_remove) - len(to_create),

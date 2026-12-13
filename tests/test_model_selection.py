@@ -169,9 +169,8 @@ def test_codex_argv_new_and_resume() -> None:
     assert new == ["codex", "exec", "--sandbox", "read-only", "-m", "gpt-a", "-c", "model_reasoning_effort=high", "--json", "--", "P"]
     assert "-m" not in server._codex_argv("codex", "P", "", None, None, False)
     res = server._codex_argv("codex", "P", "", "low", "T1", False)
-    assert res[:3] == ["codex", "exec", "resume"] and res[-3:] == ["--", "T1", "P"]
-    assert 'sandbox_mode="read-only"' in res and "--sandbox" not in res
-    assert "sandbox_mode" not in " ".join(server._codex_argv("codex", "P", "", None, "T1", True))
+    assert res[:5] == ["codex", "exec", "--sandbox", "read-only", "resume"] and res[-3:] == ["--", "T1", "P"]
+    assert "--sandbox" not in server._codex_argv("codex", "P", "", None, "T1", True)
 
 
 def _resume_stream(tmp_path: Path, events: list[dict], cancel: bool = False) -> dict:
@@ -189,7 +188,7 @@ def test_codex_thread_id_captured_and_resumed(tmp_path: Path) -> None:
     assert convo["codex_thread_id"] == "abc-123"
     argv = _run_stream(lambda c, m: server._stream_codex(c, m, "hi", "", None), convo, tmp_path,
                        [{"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}])
-    assert argv[1:3] == ["exec", "resume"] and "abc-123" in argv
+    assert "resume" in argv and "abc-123" in argv
 
 
 def test_codex_thread_id_cleared_only_when_session_gone(tmp_path: Path) -> None:

@@ -654,12 +654,10 @@ def _parse_agent(agent: Any, effort: Any = None) -> tuple[str, str, str | None]:
 
 def _codex_argv(bin_: str, prompt: str, model: str, effort: str | None, thread_id: str | None, unsafe: bool) -> list[str]:
     cmd = [bin_, "exec"]
+    if not unsafe:
+        cmd.extend(["--sandbox", "read-only"])  # before `resume`: the subcommand has no --sandbox of its own
     if thread_id:
-        cmd.append("resume")  # resume has no --sandbox flag; use the config key
-        if not unsafe:
-            cmd.extend(["-c", 'sandbox_mode="read-only"'])
-    elif not unsafe:
-        cmd.extend(["--sandbox", "read-only"])
+        cmd.append("resume")
     if model:
         cmd.extend(["-m", model])
     if effort:

@@ -3662,9 +3662,15 @@ def _optimize_orientations_core(
             if pn and not pn.lower().startswith("unconnected-"):
                 net_pads.setdefault(pn, []).append(gid)
     routable_nets = {n for n, ids in net_pads.items() if len({P_part[g] for g in ids}) >= 2}
-    _supply_re = re.compile(r"^(\+?\d+(\.\d+)?v.*|vcc.*|vdd.*|vin.*|vbus|gnd.*|vss)$", re.IGNORECASE)
+    _gnd_re = re.compile(r"^(gnd.*|vss.*|agnd.*|dgnd.*|pgnd.*)$", re.IGNORECASE)
+    _pwr_rail_re = re.compile(r"^(\+?\d+(\.\d+)?v.*|vcc.*|vdd.*|vin.*|vbus.*)$", re.IGNORECASE)
+    routed_power_nets: set[str] = set()
     for _n, _gids in net_pads.items():
-        if len(_gids) >= 6 or _supply_re.match(_n.strip()):
+        if _gnd_re.match(_n.strip()):
+            plane_nets.add(_n)
+        elif _n not in plane_nets and _pwr_rail_re.match(_n.strip()):
+            routed_power_nets.add(_n)
+        elif len(_gids) >= 12 and _n not in routed_power_nets:
             plane_nets.add(_n)
     routable_pids = [g for n in routable_nets for g in net_pads[n]]
 
@@ -3697,7 +3703,11 @@ def _optimize_orientations_core(
                 wires[(min(g, j), max(g, j))] = P_net[g]
 
     def _wire_weight(net: str) -> float:
-        return _ORIENT_PLANE_NET_WEIGHT if net in plane_nets else 1.0
+        if net in plane_nets:
+            return _ORIENT_PLANE_NET_WEIGHT
+        if net in routed_power_nets:
+            return 0.85
+        return 1.0
 
     def _global_totals() -> tuple[float, int, float]:
         segs = [(n, (PX[a], PY[a]), (PX[b], PY[b])) for (a, b), n in wires.items()]
@@ -3793,6 +3803,30 @@ def _optimize_orientations_core(
                 )
         crossings += _count_airwire_crossings(inc_list)
         cost += _ORIENT_CROSS_PENALTY_MM * crossings
+
+        # Self-pad-loop penalty: penalize any non-plane airwire (including routed power rails like +3.3V/+12V!)
+        # that passes directly over ANOTHER pad of the same part (prevents power-over-GND loops that trap F.Cu GND islands!)
+        for k, (npads, _nbb) in geoms.items():
+            if len(npads) < 2:
+                continue
+            kpids = part_pids[k]
+            for idx_a, gid_a in enumerate(kpids):
+                net_a = P_net[gid_a]
+                if not net_a or net_a in plane_nets:
+                    continue
+                tgt_b = _nearest(gid_a, override)
+                if tgt_b is None:
+                    continue
+                ax, ay = _xy(gid_a)
+                bx, by = _xy(tgt_b)
+                if math.hypot(bx - ax, by - ay) < 0.2:
+                    continue
+                for idx_o, (ox, oy, orad, _opn) in enumerate(npads):
+                    if idx_o == idx_a:
+                        continue
+                    if _pt_seg_dist_mm(ox, oy, ax, ay, bx, by) < (orad + 0.35):
+                        cost += 4.5
+                        break
 
         # Courtyard overlap / Edge.Cuts / foreign copper penalties
         S = list(poses.keys())

@@ -222,16 +222,24 @@ def sync_firmware_pinout(
                 break
 
     rows = []
+    seen_pin_rows: set[tuple[str, str]] = set()
     defines = []
     for p in sorted(fp.definition.pads, key=lambda pad: (len(str(pad.number)), str(pad.number))):
-        pnum = str(p.number)
+        pnum = str(p.number).strip()
+        if not pnum:
+            continue  # skip unnumbered mechanical/fiducial pads
         pname = pin_names.get(pnum, "")
         net = (p.net.name if p.net and p.net.name else "").replace("{slash}", "/")
+        if (pnum, net) in seen_pin_rows:
+            continue  # deduplicate multi-pad thermal pins (e.g. ESP32-S3 pad 41 GND)
+        seen_pin_rows.add((pnum, net))
         rows.append({"pin": pnum, "sch_name": pname, "net": net})
         if net and not re.search(r"^(gnd|vcc|vdd|3v3|5v|12v|unconnected)", net, re.IGNORECASE):
             m = re.search(r"(?:GPIO|IO)(\d+)", pname, re.IGNORECASE)
             if m:
-                macro = "PIN_" + re.sub(r"[^A-Z0-9]+", "_", net.lstrip("/").upper()).strip("_")
+                # Preserve differential/polarity signs (+ -> _P, - -> _N) so pairs like EC+/EC- never collide!
+                norm_net = net.lstrip("/").upper().replace("+", "_P").replace("-", "_N")
+                macro = "PIN_" + re.sub(r"[^A-Z0-9]+", "_", norm_net).strip("_")
                 defines.append(f"#define {macro:<28} {int(m.group(1))}  // {mcu_ref} pin {pnum} ({pname})")
 
     md_lines = [

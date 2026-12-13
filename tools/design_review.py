@@ -86,7 +86,9 @@ def audit_decoupling(max_distance_mm: float = 8.0) -> str:
                                 "y": to_mm(p.position.y),
                             }
                         )
-        elif ref.startswith("U") and ref[1:2].isdigit():
+        elif (ref.startswith("U") and ref[1:2].isdigit()) or (
+            re.match(r"^(PS|VR)\d+", ref, re.IGNORECASE)
+        ):
             ics.append(fp)
 
     findings: list[dict[str, Any]] = []
@@ -151,7 +153,42 @@ def audit_decoupling(max_distance_mm: float = 8.0) -> str:
                     }
                 )
 
-    verdict = "FAIL" if fails else ("UNDECIDED" if (passes == 0 and undecided == 0) else "PASS")
+    # Cap-centric displaced/orphan check: flag bypass caps sitting > max_distance_mm from ANY IC/module power pin on that rail
+    all_ic_pwr_pts_by_rail: dict[str, list[tuple[str, float, float]]] = {}
+    for fp in ics:
+        ic_ref = fp.reference_field.text.value
+        for p in fp.definition.pads:
+            net = p.net.name if p.net and p.net.name else ""
+            if _is_power_net(net):
+                all_ic_pwr_pts_by_rail.setdefault(net, []).append((ic_ref, to_mm(p.position.x), to_mm(p.position.y)))
+
+    orphaned_caps: list[dict[str, Any]] = []
+    seen_cap_refs: set[str] = set()
+    for rail, clist in sorted(caps_by_rail.items()):
+        ic_pts = all_ic_pwr_pts_by_rail.get(rail) or []
+        if not ic_pts:
+            continue
+        for c in clist:
+            if c["ref"] in seen_cap_refs:
+                continue
+            nearest_ic, nearest_d = min(
+                ((ir, math.hypot(c["x"] - ix, c["y"] - iy)) for ir, ix, iy in ic_pts),
+                key=lambda item: item[1],
+            )
+            if nearest_d > max_distance_mm:
+                seen_cap_refs.add(c["ref"])
+                orphaned_caps.append(
+                    {
+                        "cap": c["ref"],
+                        "value": c["value"],
+                        "rail": rail,
+                        "nearest_ic": nearest_ic,
+                        "distance_mm": round(nearest_d, 2),
+                        "issue": f"Bypass cap {c['ref']} ({c['value']}) on {rail} is {round(nearest_d, 2)} mm from nearest IC {nearest_ic} (> {max_distance_mm} mm limit).",
+                    }
+                )
+
+    verdict = "FAIL" if (fails or orphaned_caps) else ("UNDECIDED" if (passes == 0 and undecided == 0) else "PASS")
     return json.dumps(
         {
             "verdict": verdict,
@@ -159,6 +196,7 @@ def audit_decoupling(max_distance_mm: float = 8.0) -> str:
             "ics_checked": len(ics),
             "power_pins_passing": passes,
             "power_pins_failing": fails,
+            "orphaned_decoupling_caps": orphaned_caps[:20],
             "issues": findings[:30],
         },
         indent=2,
@@ -185,12 +223,17 @@ def audit_pullups_and_buses() -> str:
         if ref.startswith("R") and ref[1:2].isdigit():
             resistor_nets[ref] = r_nets
 
-    target_re = re.compile(r"(sda|scl|i2c|nrst|reset|rst|en$|irq|int$|alert|fault|pgood)", re.IGNORECASE)
+    target_re = re.compile(
+        r"(sda|scl|i2c|nrst|reset|rst|alert|fault|pgood|(?:^|[-_(/])(?:en|irq|int)(?:$|[-_)/]))",
+        re.IGNORECASE,
+    )
     results: list[dict[str, Any]] = []
     fails = 0
     passes = 0
 
     for net, pads in sorted(net_pads.items()):
+        if net.lower().startswith("unconnected-") or len({r for r, _, _ in pads}) <= 1:
+            continue
         if not target_re.search(net) or _is_power_net(net) or _is_gnd_net(net):
             continue
         pullups = []
@@ -372,35 +415,53 @@ def audit_bom_health() -> str:
     unannotated = 0
     val_mismatches = 0
 
-    for ref, s in sorted(syms.items()):
-        if "?" in ref:
-            unannotated += 1
-            issues.append({"ref": ref, "issue": "Unannotated symbol reference ('?')"})
-        if not s.get("footprint"):
-            missing_fp += 1
-            issues.append({"ref": ref, "issue": "Missing footprint assignment in schematic"})
-        props = {k.lower(): v for k, v in (s.get("properties") or {}).items()}
-        has_part_id = any(
-            props.get(k) for k in ("lcsc", "lcsc part", "lcsc#", "mpn", "manufacturer_part_number", "part number", "digikey")
-        )
-        if not has_part_id:
-            missing_lcsc_or_mpn += 1
-        if ref in pcb_fps:
-            pcb_val = pcb_fps[ref].value_field.text.value if pcb_fps[ref].value_field else ""
-            if pcb_val and s.get("value") and pcb_val != s["value"]:
-                val_mismatches += 1
-                issues.append({"ref": ref, "issue": f"Value mismatch: SCH='{s['value']}' vs PCB='{pcb_val}'"})
+    placeholder_vals = {"", "?", "tbd", "todo", "xxx", "r", "c", "l", "value", "~", "unassigned"}
+    placeholder_count = 0
 
-    verdict = "FAIL" if (unannotated or missing_fp or val_mismatches) else (
+    if syms:
+        for ref, s in sorted(syms.items()):
+            if "?" in ref:
+                unannotated += 1
+                issues.append({"ref": ref, "issue": "Unannotated symbol reference ('?')"})
+            if not s.get("footprint"):
+                missing_fp += 1
+                issues.append({"ref": ref, "issue": "Missing footprint assignment in schematic"})
+            props = {k.lower(): v for k, v in (s.get("properties") or {}).items()}
+            has_part_id = any(
+                props.get(k) for k in ("lcsc", "lcsc part", "lcsc#", "mpn", "manufacturer_part_number", "part number", "digikey")
+            )
+            if not has_part_id:
+                missing_lcsc_or_mpn += 1
+            if ref in pcb_fps:
+                pcb_val = pcb_fps[ref].value_field.text.value if pcb_fps[ref].value_field else ""
+                if pcb_val and s.get("value") and pcb_val != s["value"]:
+                    val_mismatches += 1
+                    issues.append({"ref": ref, "issue": f"Value mismatch: SCH='{s['value']}' vs PCB='{pcb_val}'"})
+    else:
+        # PCB-only fallback: audit live PCB footprints directly for unannotated refs & missing/placeholder BOM values
+        for ref, fp in sorted(pcb_fps.items()):
+            if re.match(r"^(H|MH|FID|TP|LOGO)\d*$", ref, re.IGNORECASE):
+                continue
+            if "?" in ref:
+                unannotated += 1
+                issues.append({"ref": ref, "issue": "Unannotated footprint reference ('?')"})
+            pcb_val = (fp.value_field.text.value.strip() if fp.value_field and fp.value_field.text else "")
+            if pcb_val.lower() in placeholder_vals:
+                placeholder_count += 1
+                issues.append({"ref": ref, "issue": f"Missing or placeholder BOM value: '{pcb_val or '<empty>'}'"})
+
+    verdict = "FAIL" if (unannotated or missing_fp or val_mismatches or placeholder_count) else (
         "UNDECIDED" if missing_lcsc_or_mpn else "PASS"
     )
     return json.dumps(
         {
             "verdict": verdict,
+            "audit_scope": "schematic_and_pcb" if syms else "pcb_only",
             "schematic_symbol_count": len(syms),
             "pcb_footprint_count": len(pcb_fps),
             "unannotated_count": unannotated,
             "missing_footprint_count": missing_fp,
+            "placeholder_value_count": placeholder_count,
             "value_mismatch_count": val_mismatches,
             "missing_mpn_or_lcsc_count": missing_lcsc_or_mpn,
             "issues": issues[:30],

@@ -294,7 +294,11 @@ def audit_placement(
         if not fp.definition:
             continue
         fp_n = str(fp.definition.id.name).lower() if fp.definition.id else ""
-        has_tht = any("TH" in str(getattr(p, "pad_type", "")).upper() and "NPTH" not in str(getattr(p, "pad_type", "")).upper() for p in fp.definition.pads)
+        has_tht = any(
+            getattr(p, "pad_type", None) == 1
+            or ("TH" in str(getattr(p, "pad_type", "")).upper() and "NPTH" not in str(getattr(p, "pad_type", "")).upper())
+            for p in fp.definition.pads
+        )
         if (has_tht and (ref[:1].upper() in ("J", "P", "L") or ref.upper().startswith("PS"))) or any(
             k in fp_n for k in ("cp_elec", "radial", "barrel", "pj-", "srr1260", "terminalblock", "bnc")
         ):

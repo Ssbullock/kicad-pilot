@@ -42,9 +42,11 @@ from tools.snapshots import (
     MUTATING_KICAD_TOOLS,
     MUTATING_SCHEMATIC_TOOLS,
     apply_revert_on_board as _apply_revert_on_board,
+    build_batch_revert_context as _build_batch_revert_context,
     capture_board_snapshot as _capture_board_snapshot,
     compute_revert_payload as _compute_revert_payload,
     decompose_revert_into_changes as _decompose_revert_into_changes,
+    filter_change_for_batch_revert as _filter_change_for_batch_revert,
     has_pcb_revert_data as _has_pcb_revert_data,
     has_revert_data as _has_revert_data,
     is_change_reverted_on_board as _is_change_reverted_on_board,
@@ -76,6 +78,7 @@ BASE_DIR = Path(__file__).resolve().parent
 UI_HTML_FILE = BASE_DIR / "ui.html"
 MCP_CONFIG_FILE = BASE_DIR / ".mcp_runtime_config.json"
 HISTORY_FILE = BASE_DIR / ".conversations.json"
+TURN_BASELINES_FILE = BASE_DIR / ".turn_baselines.json"
 ATTACHMENTS_DIR = BASE_DIR / ".attachments"
 ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -510,8 +513,32 @@ def _collect_changes_for_tool(fn: str, args: dict[str, Any], rev: dict[str, Any]
     return []
 
 
+def _load_turn_baselines() -> None:
+    global _turn_baseline_snaps
+    if TURN_BASELINES_FILE.exists():
+        try:
+            data = json.loads(TURN_BASELINES_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _turn_baseline_snaps = {str(k): v for k, v in data.items() if isinstance(v, dict)}
+        except Exception:
+            _turn_baseline_snaps = {}
+
+
+def _save_turn_baselines() -> None:
+    try:
+        while len(_turn_baseline_snaps) > 20:
+            oldest_k = next(iter(_turn_baseline_snaps))
+            _turn_baseline_snaps.pop(oldest_k, None)
+        tmp = TURN_BASELINES_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(_turn_baseline_snaps), encoding="utf-8")
+        os.replace(tmp, TURN_BASELINES_FILE)
+    except Exception:
+        pass
+
+
 def _load_history() -> None:
     global _conversations, _active_local_id
+    _load_turn_baselines()
     if HISTORY_FILE.exists():
         try:
             data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
@@ -1219,6 +1246,9 @@ async def accept_all_changes(request: Request) -> JSONResponse:
                 continue  # keep this change pending + staged
         _mark_change_resolved(ch, "accepted")
         accepted += 1
+    if msg_id and not blocked_errors and msg_id in _turn_baseline_snaps:
+        _turn_baseline_snaps.pop(msg_id, None)
+        _save_turn_baselines()
     _save_history()
     pub = [_public_change(ch) for ch in convo["changes"]]
     _broadcast_event({"type": "changes_updated", "local_id": convo["local_id"], "changes": pub})
@@ -1287,9 +1317,14 @@ async def reject_all_changes(request: Request) -> JSONResponse:
     # Atomic turn-level exact revert: if rejecting an entire response that has a saved pre-turn baseline snapshot
     # (and no individual row in that response was already accepted), diff pre-turn baseline vs live board in ONE shot!
     # This eliminates multi-step UUID mismatches and false "Discarded in KiCad" skips completely.
-    all_msg_rows = [c for c in all_cur if msg_id and c.get("msg_id") == msg_id]
+    eff_msg_id = msg_id
+    if not eff_msg_id and targets:
+        target_msg_ids = {c.get("msg_id") for c in targets if c.get("msg_id")}
+        if len(target_msg_ids) == 1:
+            eff_msg_id = next(iter(target_msg_ids))
+    all_msg_rows = [c for c in all_cur if eff_msg_id and c.get("msg_id") == eff_msg_id]
     any_accepted_in_msg = any(c.get("status") == "accepted" for c in all_msg_rows)
-    base_snap = _turn_baseline_snaps.get(msg_id) if (msg_id and not any_accepted_in_msg) else None
+    base_snap = _turn_baseline_snaps.get(eff_msg_id) if (eff_msg_id and not any_accepted_in_msg) else None
 
     if base_snap is not None and has_pcb_targets and targets:
         # 1) Restore earliest pre-turn `.kicad_sch` snapshots if any schematic files were edited.
@@ -1328,7 +1363,7 @@ async def reject_all_changes(request: Request) -> JSONResponse:
         zones_refilled = False
         if _has_revert_data(net_rev):
             res = await asyncio.to_thread(
-                _apply_revert_on_board, {"label": f"revert response {msg_id}", "revert": net_rev}, True
+                _apply_revert_on_board, {"label": f"revert response {eff_msg_id}", "revert": net_rev}, True
             )
             if res.get("ok"):
                 zones_refilled = bool(res.get("zones_refilled"))
@@ -1339,7 +1374,8 @@ async def reject_all_changes(request: Request) -> JSONResponse:
             for ch in targets:
                 _mark_change_resolved(ch, "rejected", reason="Rejected")
                 reverted += 1
-            _turn_baseline_snaps.pop(msg_id, None)
+            _turn_baseline_snaps.pop(eff_msg_id, None)
+            _save_turn_baselines()
         _save_history()
         pub = [_public_change(ch) for ch in convo["changes"]]
         _broadcast_event({"type": "changes_updated", "local_id": convo["local_id"], "changes": pub})
@@ -1354,7 +1390,10 @@ async def reject_all_changes(request: Request) -> JSONResponse:
             }
         )
 
-    # Fallback: per-row reverse replay (only skip via live_snap when rejecting a single isolated change)
+    # Fallback: per-row reverse replay (only skip via live_snap when rejecting a single isolated change).
+    # Precompute cross-step UUID relationships so recreating tracks/vias that were created and later
+    # ripped/simplified within the same rejected batch never leaves orphaned new-UUID items behind.
+    batch_ctx = _build_batch_revert_context(targets) if len(targets) > 1 else None
     live_snap = await asyncio.to_thread(_capture_board_snapshot) if (len(targets) == 1 and has_pcb_targets) else None
     for ch in reversed(targets):
         if live_snap is not None and _is_change_reverted_on_board(ch, live_snap):
@@ -1367,7 +1406,12 @@ async def reject_all_changes(request: Request) -> JSONResponse:
             reverted += 1
             continue
         is_pcb = _has_pcb_revert_data(ch)
-        res = await asyncio.to_thread(_apply_revert_on_board, ch, False)
+        eff_ch = _filter_change_for_batch_revert(ch, batch_ctx) if batch_ctx is not None else ch
+        if batch_ctx is not None and not _has_revert_data(eff_ch.get("revert")):
+            _mark_change_resolved(ch, "rejected", reason="Rejected")
+            reverted += 1
+            continue
+        res = await asyncio.to_thread(_apply_revert_on_board, eff_ch, False)
         if res.get("ok"):
             _mark_change_resolved(ch, "rejected", reason="Rejected")
             reverted += 1
@@ -1471,7 +1515,7 @@ KICAD_SYSTEM_PREAMBLE = (
     "Finish with ONE call to `fix_gnd_islands_and_thermals(references=[...])` to auto-stitch isolated pour islands and tie starved thermals instead of hand-placing dozens of stubs. "
     "When replicating a routed channel onto off-board targets, call `replicate_channel(source_refs, target_refs)` "
     "(omit `anchor_offset_mm` so it auto-stacks each target channel cleanly inside `Edge.Cuts` adjacent to the source). "
-    "Never pass `GND` / pour-connected ground nets to `autoroute_nets` (pours + `fix_gnd_islands_and_thermals` handle them); for small local edits leave board-wide rails to local power taps, and for full-board P&R route power trunks first per rule (11). "
+    "Never pass `GND` / pour-connected ground nets to `autoroute_nets` (pours + `fix_gnd_islands_and_thermals` handle them); for small local edits leave board-wide rails to local power taps, and for full-board P&R follow rule (11). "
     "(7) If the user attached screenshot image paths, inspect them with `read_file` before answering. "
     "(8) VISUAL SELF-CHECK & LAYOUT QUALITY GATE: After completing a multi-step placement or routing task, "
     "call `render_board_view(mode='routed', box_mm=[...], include_drc_hotspots=True)` tightly cropped to the modified region "
@@ -1493,14 +1537,16 @@ KICAD_SYSTEM_PREAMBLE = (
     "`fix_gnd_islands_and_thermals`, `tidy_silkscreen`, and resolve ALL `starved_thermal` / `items_not_allowed` / `unrouted` errors before finishing. "
     "(11) HUMAN-GRADE FULL-BOARD P&R ORDER: "
     "(a) Configure ALL netclasses in ONE `set_net_classes([...])` call. "
-    "(b) Place parts (test points `TP*` are deferred automatically), then run `optimize_orientations` on each placed zone so 2-pin/3-pin parts "
-    "(fuses, bulk caps, LDOs, pull-up pairs) are rotated/swapped to face their connections — never accept a part whose airwire loops back over its own pad. "
-    "(c) Route power trunks FIRST (widest netclass: VIN/+12V feeding loads, then +5V/+3.3V) along the most direct central corridor; never run pulsed/high-current "
-    "trunks along the board edge under analog probe/sensor connectors. Then diff pairs, then sensitive analog, then general signals. "
+    "(b) Place parts (test points `TP*` are deferred automatically) while preserving existing isolated ground islands & driven guard rings "
+    "(never delete a guard ring or cram parts onto its moat border; keep >= 4 mm clearance between isolation bridges and neighboring ICs/pull-ups). "
+    "Keep symmetric subcircuit pairs (dual FETs, I2C pull-ups, multi-channel diodes/connectors) aligned with matching orientation and power-pin polarity, "
+    "then run `optimize_orientations` on each placed zone so 2-pin/3-pin parts face their connections — never accept a part whose airwire loops back over its own pad. "
+    "(c) Route coupled diff pairs and short local analog/subcircuit nets (e.g. FET-to-resistor, sensor-to-pull-up, probe-to-AFE) FIRST so wide power trunks never wall off local passives; "
+    "then route power trunks (VIN/+12V -> +5V -> +3.3V) along clean straight corridors outside local analog/sensor zones; then general signals. "
     "(d) Keep I2C/USB/analog away from switching regulators and inductors; `autoroute_nets`/`autoroute_diff_pairs` already apply body keepouts "
     "(no foreign tracks/vias under L*/buck ICs on any layer, no vias or same-side traces under ICs/LDOs/op-amps/sensors) — do not disable them. "
     "(e) SPEED: pass 10-20 signal nets per `autoroute_nets` call with `fast=True` during the main routing wave, then `refill_zones` + ONE `run_live_drc` at the end of the wave. "
-    "If `autoroute_nets` returns `unchanged_failure`, do NOT retry the same call — move/rotate a part or use `allow_blocker_shove=True`. "
+    "If `autoroute_nets` returns `failed_nets` or `unchanged_failure`, NEVER re-call `autoroute_nets` blindly on the same nets — read `unrouted_diagnostics` and move/shove the blocker or route an escape stub. "
     "Batch vias in ONE `add_vias` call and mark several plan phases at once with `update_plan_phase(phase_ids=[...])`. "
     "(f) After routing, place test points with `place_test_points` (open space, short stub) — never drop a TP in a routing corridor. "
     "Be fast, concise, and execute directly."
@@ -2278,9 +2324,7 @@ async def chat(request: Request) -> StreamingResponse:
                 pre_turn_snap = await asyncio.to_thread(_capture_board_snapshot)
                 if pre_turn_snap is not None:
                     _turn_baseline_snaps[assistant_msg_id] = pre_turn_snap
-                    if len(_turn_baseline_snaps) > 20:
-                        oldest_k = next(iter(_turn_baseline_snaps))
-                        _turn_baseline_snaps.pop(oldest_k, None)
+                    _save_turn_baselines()
             except Exception:
                 pass
 

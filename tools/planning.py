@@ -329,14 +329,16 @@ def build_routing_guidance(
         return d
 
     order = [
-        _step(1, "power_trunks", power, "Widest netclasses first; +12V/VIN/VBAT trunks feeding loads (pumps/motors) before logic rails. Short, wide, direct."),
-        _step(2, "diff_pairs", diff, "Route as coupled pairs (route_diff_pair / autoroute_diff_pairs), length-match, no stubs, continuous reference plane."),
-        _step(3, "sensitive_analog", analog, "Short, guarded, away from switching nodes; reference to quiet ground; cross noisy nets at 90 degrees."),
-        _step(4, "general_signals", general, "Remaining digital/control signals (batch with autoroute_nets).", cap=8),
+        _step(1, "diff_pairs", diff, "Route coupled differential pairs first (autoroute_diff_pairs): continuous reference plane, no 2-via under-pad hops."),
+        _step(2, "sensitive_analog", analog, "Route short local analog/sensor connections (e.g. Q5->R11, J8->R14->U5, U9->R20/R21) BEFORE wide global power trunks so power buses never wall off local subcircuits."),
+        _step(3, "power_trunks", power, "Widest netclasses (+12V/VIN/VBAT -> +5V -> +3.3V); route as clean straight buses outside local analog/sensor corridors."),
+        _step(4, "general_signals", general, "Remaining digital/control signals (batch with autoroute_nets, then run simplify_traces).", cap=8),
     ]
 
     guidance: list[str] = [
-        "Routing order: power trunks -> diff pairs -> sensitive analog -> general signals; pours/stitching last.",
+        "Routing order: diff pairs -> short local analog/subcircuit nets -> power trunks -> general signals; finish with simplify_traces, pours/stitching, tidy_silkscreen, and DRC.",
+        "Preserve existing isolated ground islands & driven guard rings (never delete a guard ring or cram parts onto its moat border); keep >= 4 mm clearance between isolation bridges and neighboring ICs/pull-ups.",
+        "Keep symmetric subcircuit pairs (e.g. dual FETs Q5/Q6, I2C pull-ups R17/R19 & R20/R21, diode/connector channels D5-D8/J3-J6) aligned with matching orientation and power-pin polarity so buses stay straight and planar.",
     ]
     hc_nets = [n for n in power if _power_rank(n)[1] == 0][:6]
     if analog_conns:

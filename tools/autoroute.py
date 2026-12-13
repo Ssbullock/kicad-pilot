@@ -1962,7 +1962,7 @@ def autoroute_nets(
     layers: list[str] | None = None,
     rip_existing: bool = False,
     bus: bool = False,
-    via_cost: int = 140,
+    via_cost: int = 260,
     power_nets: list[str] | None = None,
     power_widths_mm: list[float] | None = None,
     allow_blocker_shove: bool = False,
@@ -2172,8 +2172,8 @@ def autoroute_nets(
         # Strongly penalize routing signals through poured inner power/GND planes (e.g. cogless In1.Cu +BATT)
         layer_costs = [6.0 if lyr in poured_plane_layers else 1.0 for lyr in eff_layers]
     elif is_two_layer and "B.Cu" in poured_plane_layers and eff_layers == ["F.Cu", "B.Cu"]:
-        # On 2-layer boards with a B.Cu ground plane, keep traces predominantly on F.Cu so B.Cu stays continuous
-        layer_costs = [1.0, 2.2]
+        # On 2-layer boards with a B.Cu ground plane, prefer F.Cu while avoiding pointless 2-via hops back to F.Cu
+        layer_costs = [1.0, 1.5]
 
     # Auto-inherit declared KiCad NetClass track widths for every target net (enforces consistent net widths!)
     eff_power_nets: list[str] = list(power_nets or [])
@@ -2202,7 +2202,7 @@ def autoroute_nets(
 
     min_pad_pitch = _min_target_pad_pitch_mm(board, allowed_nets)
     grid_step_mm = 0.05 if (min_pad_pitch is not None and min_pad_pitch <= 0.85) else 0.1
-    same_net_pad_clr = 0.15 if grid_step_mm <= 0.05 else 0.25
+    same_net_pad_clr = 0.25 if grid_step_mm <= 0.05 else 0.35
 
     # Add 0.015 mm smoothing/45°-diagonal grid-quantization clearance guardband so 0.05 mm grids never fall 4 µm short of DRC
     guardband_mm = 0.015
@@ -2355,11 +2355,36 @@ def autoroute_nets(
             route_env["KICAD_POUR_GUARD"] = "0"
 
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
-        # If fine-pitch/rotated pads choked on the smoothing guardband or oversized track width, retry cleanly!
+        # Hard wall-clock budget across primary + retries so a physically blocked net never stalls 3x120s!
+        max_route_wall_s = 55.0 if len(allowed_nets) >= 8 else 38.0
+        route_deadline = t0 + max_route_wall_s
+        timed_out_budget = False
+
+        def _run_krt(run_cmd: list[str], run_env: dict[str, str], min_timeout_s: float = 12.0) -> subprocess.CompletedProcess:
+            nonlocal timed_out_budget
+            rem = route_deadline - time.perf_counter()
+            if rem < 4.0:
+                timed_out_budget = True
+                return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="wall_budget_exhausted")
+            try:
+                return subprocess.run(
+                    run_cmd,
+                    cwd=str(KRT_ROOT),
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(min_timeout_s, rem),
+                )
+            except subprocess.TimeoutExpired:
+                timed_out_budget = True
+                return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="router_timeout")
+
+        proc = _run_krt(cmd, route_env, min_timeout_s=18.0)
+        # If fine-pitch/rotated pads choked on the smoothing guardband or oversized track width, retry cleanly
+        # ONLY if we still have >= 10s left in our wall-clock budget.
         min_board_w = float(proj_rules["rules"]["min_track_width_mm"])
         had_failure = '"failed": 0' not in (proc.stdout or "")
-        if out_pcb.exists() and had_failure:
+        if out_pcb.exists() and had_failure and not timed_out_budget and (route_deadline - time.perf_counter()) >= 10.0:
             retry_cmd = list(cmd)
             changed_retry = False
             if min_pad_pitch is not None and min_pad_pitch <= 0.85 and eff_width > min_board_w + 0.01:
@@ -2383,13 +2408,20 @@ def autoroute_nets(
                 route_clearance = round(eff_clearance, 4)
                 changed_retry = True
             if changed_retry:
-                proc = subprocess.run(retry_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+                proc = _run_krt(retry_cmd, route_env, min_timeout_s=10.0)
         if not out_pcb.exists():
             _tick("route", t0)
+            unr_diag = _diagnose_unrouted_endpoints(
+                board, target_nets=set(allowed_nets), clearance_mm=eff_clearance, via_diam_mm=eff_via_size
+            )
             return json.dumps(
                 {
-                    "status": "error",
+                    "status": "timeout" if timed_out_budget else "error",
                     "returncode": proc.returncode,
+                    "timed_out": timed_out_budget,
+                    "failed_nets": sorted(allowed_nets),
+                    "unrouted_diagnostics": unr_diag,
+                    "next_step": "Inspect unrouted_diagnostics and shove/move the blocking trace/component or route manually — do NOT blindly re-call autoroute_nets on the same blocked net.",
                     "stdout_tail": (proc.stdout or "")[-800:],
                     "stderr_tail": (proc.stderr or "")[-800:],
                     "elapsed_s": _elapsed(),
@@ -2400,9 +2432,10 @@ def autoroute_nets(
         route_summary: dict[str, Any] = _parse_router_summary(proc.stdout or "")
 
         # Graceful keepout fallback: nets that failed under full body keepouts get ONE retry (failed nets only,
-        # starting from the first pass's output so successful copper is kept) with magnetics-only keepouts.
+        # starting from the first pass's output so successful copper is kept) with magnetics-only keepouts,
+        # ONLY if >= 10s remain in our wall-clock budget.
         first_failed = _router_failed_nets(route_summary)
-        if route_in_pcb != in_pcb and first_failed:
+        if route_in_pcb != in_pcb and first_failed and not timed_out_budget and (route_deadline - time.perf_counter()) >= 10.0:
             relaxed = [k for k in keepouts if k.get("tier") == "magnetic"]
             try:
                 out_txt = out_pcb.read_text(encoding="utf-8", errors="replace")
@@ -2415,7 +2448,7 @@ def autoroute_nets(
                 rcmd[c_idx] = str(route_clearance)
                 w_idx = rcmd.index("--track-width") + 1
                 rcmd[w_idx] = str(round(eff_width, 4))
-                rproc = subprocess.run(rcmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+                rproc = _run_krt(rcmd, route_env, min_timeout_s=10.0)
                 if relax_out.exists():
                     r_summary = _parse_router_summary(rproc.stdout or "")
                     still_failed = set(_router_failed_nets(r_summary))
@@ -3006,9 +3039,18 @@ def autoroute_nets(
             "elapsed_s": _elapsed(),
             "undoable": True,
             **(
-                {"next_step": "Wave mode: call refill_zones once and run a full DRC after the last fast autoroute call."}
-                if fast
-                else {}
+                {
+                    "next_step": (
+                        "Blocked net(s) detected: inspect unrouted_diagnostics and shove/move the blocking trace or component, "
+                        "or route an escape via route_segments_batch — do NOT blindly re-call autoroute_nets on the same blocked net."
+                    )
+                }
+                if failed_nets
+                else (
+                    {"next_step": "Wave mode: call refill_zones once and run a full DRC after the last fast autoroute call."}
+                    if fast
+                    else {}
+                )
             ),
         },
         indent=2,
@@ -3050,7 +3092,7 @@ def autoroute_diff_pairs(
     via_size_mm: float = 0.6,
     via_drill_mm: float = 0.3,
     layers: list[str] | None = None,
-    via_cost: int = 300,
+    via_cost: int = 500,
     same_net_pad_clearance_mm: float = 0.25,
     turn_cost: int = 2000,
     rip_existing: bool = False,
@@ -3199,16 +3241,33 @@ def autoroute_diff_pairs(
             )
 
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+        dp_deadline = t0 + 45.0
+        dp_timed_out = False
+
+        def _run_dp(run_cmd: list[str], run_env: dict[str, str], min_t: float = 12.0) -> subprocess.CompletedProcess:
+            nonlocal dp_timed_out
+            rem = dp_deadline - time.perf_counter()
+            if rem < 4.0:
+                dp_timed_out = True
+                return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="wall_budget_exhausted")
+            try:
+                return subprocess.run(
+                    run_cmd, cwd=str(KRT_ROOT), env=run_env, capture_output=True, text=True, timeout=max(min_t, rem)
+                )
+            except subprocess.TimeoutExpired:
+                dp_timed_out = True
+                return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="router_timeout")
+
+        proc = _run_dp(cmd, route_env, min_t=18.0)
         # If route.py's improvement_gate reverted all copper (0 added) on a valid reroute, retry once with gate off
-        if out_pcb.exists() and '"improvement_gate": "reverted"' in (proc.stdout or ""):
+        if out_pcb.exists() and not dp_timed_out and '"improvement_gate": "reverted"' in (proc.stdout or "") and (dp_deadline - time.perf_counter()) >= 10.0:
             retry_env = route_env.copy()
             retry_env["KICAD_IMPROVEMENT_GATE"] = "0"
-            proc = subprocess.run(cmd, cwd=str(KRT_ROOT), env=retry_env, capture_output=True, text=True, timeout=120)
+            proc = _run_dp(cmd, retry_env, min_t=10.0)
         # If full body avoidance caused a failure, retry with magnetics-only keepouts (the pair must NEVER run
         # under a switching inductor / switcher on any layer); no keepouts at all only if none are magnetic.
         has_any_failure = _any_failure(proc.stdout or "")
-        if route_in_pcb != in_pcb and (not out_pcb.exists() or has_any_failure):
+        if route_in_pcb != in_pcb and not dp_timed_out and (not out_pcb.exists() or has_any_failure) and (dp_deadline - time.perf_counter()) >= 10.0:
             relaxed = [k for k in keepouts if k.get("tier") == "magnetic"]
             relaxed_pcb = in_pcb.parent / f"body_relaxed_{in_pcb.name}"
             relaxed_src = (
@@ -3218,16 +3277,16 @@ def autoroute_diff_pairs(
             )
             fallback_cmd = list(cmd)
             fallback_cmd[2] = str(relaxed_src)
-            proc = subprocess.run(fallback_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+            proc = _run_dp(fallback_cmd, route_env, min_t=10.0)
             has_any_failure = _any_failure(proc.stdout or "")
             cmd = fallback_cmd
             keepouts_relaxed = True
         # If fine-pitch/rotated pads choked on the +0.015 mm smoothing guardband, retry once at exact eff_clearance
-        if out_pcb.exists() and route_clearance > eff_clearance and has_any_failure:
+        if out_pcb.exists() and not dp_timed_out and route_clearance > eff_clearance and has_any_failure and (dp_deadline - time.perf_counter()) >= 10.0:
             exact_cmd = list(cmd)
             c_idx = exact_cmd.index("--clearance") + 1
             exact_cmd[c_idx] = str(round(eff_clearance, 4))
-            proc = subprocess.run(exact_cmd, cwd=str(KRT_ROOT), env=route_env, capture_output=True, text=True, timeout=120)
+            proc = _run_dp(exact_cmd, route_env, min_t=10.0)
         _tick("route", t0)
         if not out_pcb.exists():
             return json.dumps(

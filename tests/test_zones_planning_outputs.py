@@ -684,11 +684,12 @@ def test_build_routing_guidance_order_and_isolation_notes() -> None:
     g = build_routing_guidance(fp_info, net_to_refs, {"+3V3": 0.5, "+12V": 1.2, "+5V": 0.8})
     assert g["deferred_test_points"] == ["TP1", "TP2"]
     cats = [s["category"] for s in g["routing_order"]]
-    assert cats == ["power_trunks", "diff_pairs", "sensitive_analog", "general_signals"]
-    power = g["routing_order"][0]["nets"]
+    assert cats == ["diff_pairs", "sensitive_analog", "power_trunks", "general_signals"]
+    by_cat = {s["category"]: s["nets"] for s in g["routing_order"]}
+    power = by_cat["power_trunks"]
     assert power[0] == "+12V" and "GND" not in power and power.index("+5V") < power.index("+3V3")
-    assert set(g["routing_order"][1]["nets"]) == {"USB_D+", "USB_D-"}
-    assert set(g["routing_order"][2]["nets"]) >= {"PH_PROBE", "EC_IN"}
+    assert set(by_cat["diff_pairs"]) == {"USB_D+", "USB_D-"}
+    assert set(by_cat["sensitive_analog"]) >= {"PH_PROBE", "EC_IN"}
     assert "TP_ONLY" not in json.dumps(g["routing_order"])
     txt = " ".join(g["routing_guidance"])
     assert "J3" in txt and "J4" in txt and "+12V" in txt and "edge" in txt
@@ -757,7 +758,7 @@ def test_analyze_board_defers_test_points(tmp_path: Path, monkeypatch: pytest.Mo
     assert an["deferred_test_points"] == ["TP1", "TP2"]
     for blk in an["functional_blocks"]:
         assert "TP1" not in blk["refs"] and "TP2" not in blk["refs"]
-    assert [s["category"] for s in an["recommended_routing_order"]][0] == "power_trunks"
+    assert [s["category"] for s in an["recommended_routing_order"]][0] == "diff_pairs"
     assert an["routing_guidance"]
     assert planning._LAST_PLAN_DIR == tmp_path / ".kicad-pilot"
 

@@ -16,7 +16,7 @@ import json
 import math
 from typing import Any
 
-from kipy.board_types import Track
+from kipy.board_types import Track, ZoneType
 from kipy.geometry import Angle, Vector2
 from kipy.util.units import from_mm, to_mm
 
@@ -116,14 +116,27 @@ def check_routing_congestion(grid_cols: int = 8, grid_rows: int = 6) -> str:
     )
 
 
-def _fp_dims_mm(fp) -> tuple[float, float]:
+def _fp_bbox_mm(board, fp) -> tuple[float, float, float, float]:
+    """Return exact (x0, y0, x1, y1) bounding box in mm via board.get_item_bounding_box(fp)."""
     try:
-        bb = fp.bounding_box()
+        bb = board.get_item_bounding_box(fp)
         if bb is not None and to_mm(bb.size.x) > 0.2 and to_mm(bb.size.y) > 0.2:
-            return (to_mm(bb.size.x), to_mm(bb.size.y))
+            x0, y0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
+            return (x0, y0, x0 + to_mm(bb.size.x), y0 + to_mm(bb.size.y))
     except Exception:
         pass
-    return (2.2, 1.4)
+    # Fallback: pad extents + margin
+    if fp.definition and fp.definition.pads:
+        xs = [to_mm(p.position.x) for p in fp.definition.pads]
+        ys = [to_mm(p.position.y) for p in fp.definition.pads]
+        return (min(xs) - 0.6, min(ys) - 0.6, max(xs) + 0.6, max(ys) + 0.6)
+    cx, cy = to_mm(fp.position.x), to_mm(fp.position.y)
+    return (cx - 1.1, cy - 0.7, cx + 1.1, cy + 0.7)
+
+
+def _fp_dims_mm(board, fp) -> tuple[float, float]:
+    x0, y0, x1, y1 = _fp_bbox_mm(board, fp)
+    return (max(0.4, x1 - x0), max(0.4, y1 - y0))
 
 
 def pack_cluster(
@@ -184,14 +197,33 @@ def pack_cluster(
         if ref in target_set:
             continue
         if fp.layer == anchor_layer:
-            w, h = _fp_dims_mm(fp)
-            cx, cy = to_mm(fp.position.x), to_mm(fp.position.y)
-            occupied.append((cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0))
+            occupied.append(_fp_bbox_mm(board, fp))
         if ref == anchor_ref and fp.definition:
             for p in fp.definition.pads:
                 n = p.net.name if p.net and p.net.name else ""
                 if n and "gnd" not in n.lower():
                     anchor_pads_by_net.setdefault(n, []).append((to_mm(p.position.x), to_mm(p.position.y)))
+
+    # Gather rule-area keepout zones (e.g. RF antenna keepouts on anchor_layer or all layers)
+    # so packed parts never land inside them
+    keepout_boxes: list[tuple[float, float, float, float]] = []
+    for z in board.get_zones():
+        is_ko = (
+            getattr(z, "type", None) == ZoneType.ZT_RULE_AREA
+            or (callable(getattr(z, "is_rule_area", None)) and z.is_rule_area())
+        )
+        if not is_ko:
+            continue
+        z_layers = list(getattr(z, "layers", []) or [])
+        if z_layers and anchor_layer not in z_layers:
+            continue
+        try:
+            zbb = board.get_item_bounding_box(z)
+            if zbb and to_mm(zbb.size.x) > 0.2 and to_mm(zbb.size.y) > 0.2:
+                zx0, zy0 = to_mm(zbb.pos.x), to_mm(zbb.pos.y)
+                keepout_boxes.append((zx0, zy0, zx0 + to_mm(zbb.size.x), zy0 + to_mm(zbb.size.y)))
+        except Exception:
+            pass
 
     # Detect tall THT anchors (connectors, inductors, electrolytics, DC-DC SIPs) to enforce DFA clearance >= 1.5 mm
     def _is_tall_tht(fp_obj) -> bool:
@@ -210,9 +242,7 @@ def pack_cluster(
     tall_boxes: list[tuple[float, float, float, float]] = []
     for ref, fp in by_ref.items():
         if ref not in target_set and fp.layer == anchor_layer and _is_tall_tht(fp):
-            w_t, h_t = _fp_dims_mm(fp)
-            cx_t, cy_t = to_mm(fp.position.x), to_mm(fp.position.y)
-            tall_boxes.append((cx_t - w_t / 2.0, cy_t - h_t / 2.0, cx_t + w_t / 2.0, cy_t + h_t / 2.0))
+            tall_boxes.append(_fp_bbox_mm(board, fp))
 
     # Build board-wide net-anchor pad lookup so rotations align pads toward actual connected pads (not just anchor center!)
     all_net_pads: dict[str, list[tuple[float, float]]] = {}
@@ -227,14 +257,15 @@ def pack_cluster(
     from tools.placement import _rotate_offset_kicad, _get_board_edge_bbox
     edge_bb = _get_board_edge_bbox(board)
 
-    ax, ay = to_mm(anchor_fp.position.x), to_mm(anchor_fp.position.y)
-    aw, ah = _fp_dims_mm(anchor_fp)
-    packed_boxes: list[tuple[float, float, float, float]] = [(ax - aw / 2.0, ay - ah / 2.0, ax + aw / 2.0, ay + ah / 2.0)]
+    anchor_box = _fp_bbox_mm(board, anchor_fp)
+    ax = 0.5 * (anchor_box[0] + anchor_box[2])
+    ay = 0.5 * (anchor_box[1] + anchor_box[3])
+    packed_boxes: list[tuple[float, float, float, float]] = [anchor_box]
 
     # Sort target parts largest-area first (calculate-packing greedy rule)
     ordered = sorted(
         target_set,
-        key=lambda r: (_fp_dims_mm(by_ref[r])[0] * _fp_dims_mm(by_ref[r])[1]),
+        key=lambda r: (_fp_dims_mm(board, by_ref[r])[0] * _fp_dims_mm(board, by_ref[r])[1]),
         reverse=True,
     )
 
@@ -242,6 +273,9 @@ def pack_cluster(
         x0, y0, x1, y1 = box
         if edge_bb is not None:
             if x0 < edge_bb[0] + 0.5 or x1 > edge_bb[2] - 0.5 or y0 < edge_bb[1] + 0.5 or y1 > edge_bb[3] - 0.5:
+                return False
+        for kx0, ky0, kx1, ky1 in keepout_boxes:
+            if (x0 - 0.2) < kx1 and (x1 + 0.2) > kx0 and (y0 - 0.2) < ky1 and (y1 + 0.2) > ky0:
                 return False
         for ox0, oy0, ox1, oy1 in occupied:
             if (x0 - gap_mm) < ox1 and (x1 + gap_mm) > ox0 and (y0 - gap_mm) < oy1 and (y1 + gap_mm) > oy0:
@@ -269,7 +303,7 @@ def pack_cluster(
 
     for ref in ordered:
         fp = by_ref[ref]
-        w0, h0 = _fp_dims_mm(fp)
+        w0, h0 = _fp_dims_mm(board, fp)
         orig_rot = float(fp.orientation.degrees) % 360.0
         orig_x, orig_y = to_mm(fp.position.x), to_mm(fp.position.y)
         part_is_tall = _is_tall_tht(fp)
@@ -302,8 +336,9 @@ def pack_cluster(
             # Probe perimeter around every already-packed box (respecting tall-THT gap when probing around anchor)
             for b_idx, (bx0, by0, bx1, by1) in enumerate(packed_boxes):
                 eff_g = max(gap_mm, 1.5) if (b_idx == 0 and anchor_is_tall and not part_is_tall) else gap_mm
-                xs = [bx0 + (bx1 - bx0) * t for t in (0.0, 0.25, 0.5, 0.75, 1.0)]
-                ys = [by0 + (by1 - by0) * t for t in (0.0, 0.25, 0.5, 0.75, 1.0)]
+                steps = (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0) if b_idx == 0 else (0.0, 0.25, 0.5, 0.75, 1.0)
+                xs = [bx0 + (bx1 - bx0) * t for t in steps]
+                ys = [by0 + (by1 - by0) * t for t in steps]
                 probes = (
                     [(px, by0 - eff_g - h / 2.0) for px in xs]
                     + [(px, by1 + eff_g + h / 2.0) for px in xs]
@@ -359,6 +394,7 @@ def pack_cluster(
 
     orient_rep = None
     if to_update:
+        pre_opt_state = {fp.reference_field.text.value: (fp.position, fp.orientation) for fp in to_update if fp.reference_field}
         with live_commit(board, f"KiCad Pilot: pack {len(to_update)} parts around {anchor_ref}"):
             board.update_items(to_update)
         if optimize_rotation:
@@ -371,14 +407,38 @@ def pack_cluster(
                     include_swaps=True,
                     commit_message=f"KiCad Pilot: optimize orientations around {anchor_ref}",
                 )
-                orient_rep = _orientation_summary(full)
-                ch_by_ref = {c["ref"]: c for c in full.get("changes", [])}
+                # Guard: if a 90° post-pack rotation caused any courtyard overlap against static obstacles or keepouts, revert it!
+                re_by_ref = fp_by_ref(board)
+                static_obs = [
+                    _fp_bbox_mm(board, ofp)
+                    for oref, ofp in re_by_ref.items()
+                    if oref not in target_set and ofp.layer == anchor_layer
+                ]
+                reverted: list[Any] = []
                 for p in placed_summary:
-                    ch = ch_by_ref.get(p["ref"])
-                    if ch:
-                        p["rot_deg"] = ch.get("new_rot", p["rot_deg"])
-                        if ch.get("new_pos_mm"):
-                            p["x_mm"], p["y_mm"] = ch["new_pos_mm"]
+                    r = p["ref"]
+                    fp_now = re_by_ref.get(r)
+                    if fp_now is None or r not in pre_opt_state:
+                        continue
+                    bx0, by0, bx1, by1 = _fp_bbox_mm(board, fp_now)
+                    collides = any(
+                        (bx0 - 0.05) < ox1 and (bx1 + 0.05) > ox0 and (by0 - 0.05) < oy1 and (by1 + 0.05) > oy0
+                        for ox0, oy0, ox1, oy1 in static_obs + keepout_boxes
+                    )
+                    if collides:
+                        fp_now.position, fp_now.orientation = pre_opt_state[r]
+                        reverted.append(fp_now)
+                if reverted:
+                    with live_commit(board, f"KiCad Pilot: revert colliding post-pack rotations around {anchor_ref}"):
+                        board.update_items(reverted)
+                orient_rep = _orientation_summary(full)
+                re_by_ref2 = fp_by_ref(board)
+                for p in placed_summary:
+                    fp_f = re_by_ref2.get(p["ref"])
+                    if fp_f is not None:
+                        p["x_mm"] = round(to_mm(fp_f.position.x), 3)
+                        p["y_mm"] = round(to_mm(fp_f.position.y), 3)
+                        p["rot_deg"] = float(fp_f.orientation.degrees) % 360.0
             except Exception as exc:  # never fail packing because of the optimizer
                 orient_rep = {"error": f"optimize_orientations failed: {exc}"}
 
@@ -403,6 +463,7 @@ def simplify_traces(
     min_jog_mm: float = 0.12,
     collapse_short_vias: bool = True,
     max_via_hop_mm: float = 3.5,
+    refill_zones: bool = True,
 ) -> str:
     """Post-route trace simplification solver (TSCircuit AutoroutingPipelineSolver11_Simplification + via collapse).
 
@@ -415,16 +476,27 @@ def simplify_traces(
     filter_set = {n.lower() for n in (net_names or [])}
     eps = 0.02
 
-    # Group tracks by (net_name, layer, rounded_width)
+    # Group tracks by (net_name, layer, rounded_width) AND count cross-width junctions per (net, layer)
+    # so merging/sliver cleanup never orphans a T-junction of a different track width!
     groups: dict[tuple[str, int, float], list[Track]] = {}
+    net_layer_pt_deg: dict[tuple[str, int, int, int], int] = {}
+
+    def _key(x: float, y: float) -> tuple[int, int]:
+        return (round(x * 20), round(y * 20))
+
     for tr in board.get_tracks():
         if not isinstance(tr, Track):
             continue
         nname = tr.net.name if tr.net and tr.net.name else ""
+        lyr_id = int(tr.layer)
+        sk = _key(to_mm(tr.start.x), to_mm(tr.start.y))
+        ek = _key(to_mm(tr.end.x), to_mm(tr.end.y))
+        net_layer_pt_deg[(nname, lyr_id, sk[0], sk[1])] = net_layer_pt_deg.get((nname, lyr_id, sk[0], sk[1]), 0) + 1
+        net_layer_pt_deg[(nname, lyr_id, ek[0], ek[1])] = net_layer_pt_deg.get((nname, lyr_id, ek[0], ek[1]), 0) + 1
         if filter_set and nname.lower() not in filter_set:
             continue
         w = round(to_mm(tr.width), 3)
-        groups.setdefault((nname, int(tr.layer), w), []).append(tr)
+        groups.setdefault((nname, lyr_id, w), []).append(tr)
 
     # Collect pad/via pins so we never merge across a pad or via junction!
     protected_pts: set[tuple[int, int]] = set()
@@ -435,8 +507,11 @@ def simplify_traces(
     for v in board.get_vias():
         protected_pts.add((round(to_mm(v.position.x) * 20), round(to_mm(v.position.y) * 20)))
 
-    def _key(x: float, y: float) -> tuple[int, int]:
-        return (round(x * 20), round(y * 20))
+    # Protect degree-1 endpoints of same-net/same-layer tracks so merging a wide bus never orphans a mid-segment tap!
+    deg1_pts_by_net_layer: dict[tuple[str, int], list[tuple[float, float]]] = {}
+    for (nname, lyr_id, kx, ky), cnt in net_layer_pt_deg.items():
+        if cnt == 1:
+            deg1_pts_by_net_layer.setdefault((nname, lyr_id), []).append((kx / 20.0, ky / 20.0))
 
     to_remove: list[Track] = []
     to_create: list[Track] = []
@@ -446,11 +521,16 @@ def simplify_traces(
     for (nname, layer_id, width_mm), trks in groups.items():
         if len(trks) < 2:
             continue
+        deg1_here = deg1_pts_by_net_layer.get((nname, layer_id), ())
         segs: dict[str, tuple[tuple[float, float], tuple[float, float], Track]] = {}
         for tr in trks:
             s = (to_mm(tr.start.x), to_mm(tr.start.y))
             e = (to_mm(tr.end.x), to_mm(tr.end.y))
-            if math.hypot(e[0] - s[0], e[1] - s[1]) < min_jog_mm * 0.25:
+            seg_len = math.hypot(e[0] - s[0], e[1] - s[1])
+            sk, ek = _key(*s), _key(*e)
+            deg_s = net_layer_pt_deg.get((nname, layer_id, sk[0], sk[1]), 0)
+            deg_e = net_layer_pt_deg.get((nname, layer_id, ek[0], ek[1]), 0)
+            if seg_len < 1e-4 or (seg_len < min_jog_mm * 0.25 and (deg_s <= 1 or deg_e <= 1) and sk not in protected_pts and ek not in protected_pts):
                 to_remove.append(tr)
                 zero_removed += 1
                 continue
@@ -469,7 +549,9 @@ def simplify_traces(
                 adj.setdefault(_key(*e), []).append(sid)
 
             for pt_k, sids in list(adj.items()):
-                if len(sids) != 2 or pt_k in protected_pts:
+                if len(sids) != 2 or pt_k in protected_pts or net_layer_pt_deg.get((nname, layer_id, pt_k[0], pt_k[1]), 0) != 2:
+                    continue
+                if deg1_here and any(math.hypot(pt_k[0] / 20.0 - dx1, pt_k[1] / 20.0 - dy1) <= width_mm * 1.1 for dx1, dy1 in deg1_here):
                     continue
                 id1, id2 = sids[0], sids[1]
                 if id1 not in virtual_segs or id2 not in virtual_segs:
@@ -487,7 +569,7 @@ def simplify_traces(
                 else:
                     b = s2
 
-                # Collinear test via cross product normalized by lengths
+                # Strict collinearity + max midpoint deviation (< 0.005 mm) so long buses never drift off mid-segment T-junctions
                 v1x, v1y = mid[0] - a[0], mid[1] - a[1]
                 v2x, v2y = b[0] - mid[0], b[1] - mid[1]
                 l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
@@ -495,7 +577,9 @@ def simplify_traces(
                     continue
                 cross = abs(v1x * v2y - v1y * v2x) / (l1 * l2)
                 dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
-                if cross < 0.015 and dot > 0.99:
+                lab = math.hypot(b[0] - a[0], b[1] - a[1])
+                mid_dev = abs((b[0] - a[0]) * (mid[1] - a[1]) - (b[1] - a[1]) * (mid[0] - a[0])) / max(lab, 1e-6)
+                if cross < 0.002 and dot > 0.999 and mid_dev < 0.005:
                     # Merge id1 + id2 into single straight segment a -> b!
                     if id1 in segs:
                         replaced_orig_ids.add(id1)
@@ -689,6 +773,14 @@ def simplify_traces(
                 board.remove_items(rm_items)
                 board.create_items(add_items)
 
+    zones_refilled = False
+    if refill_zones and (to_remove or to_create or vias_collapsed > 0) and hasattr(board, "get_zones") and board.get_zones():
+        try:
+            board.refill_zones()
+            zones_refilled = True
+        except Exception:
+            pass
+
     return json.dumps(
         {
             "status": "ok",
@@ -698,6 +790,7 @@ def simplify_traces(
             "segments_removed": len(to_remove),
             "segments_created": len(to_create),
             "net_reduction": len(to_remove) - len(to_create),
+            "zones_refilled": zones_refilled,
             "undoable": True,
         },
         indent=2,

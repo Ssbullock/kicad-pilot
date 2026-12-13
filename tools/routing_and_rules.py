@@ -1303,12 +1303,13 @@ def check_diff_pair_skew(positive_net: str, negative_net: str, max_skew_mm: floa
     )
 
 
-def apply_teardrops(enabled: bool = True, selected_only: bool = False) -> str:
+def apply_teardrops(enabled: bool = True, selected_only: bool = False, refill_zones: bool = True) -> str:
     """Enable or disable native KiCad teardrops on vias (all or selected) in a single Cmd+Z commit.
 
     Args:
         enabled: True to enable teardrops, False to disable.
         selected_only: Apply only to currently selected vias if True, else all vias on board.
+        refill_zones: Automatically refill copper zones after updating teardrops (default True).
     """
     _, board = connect()
     vias = (
@@ -1326,7 +1327,24 @@ def apply_teardrops(enabled: bool = True, selected_only: bool = False) -> str:
     with live_commit(board, f"KiCad Pilot: {'enable' if enabled else 'disable'} teardrops on {len(vias)} vias"):
         board.update_items(vias)
 
-    return json.dumps({"status": "ok", "vias_updated": len(vias), "teardrops_enabled": enabled, "undoable": True}, indent=2)
+    zones_refilled = False
+    if refill_zones and hasattr(board, "get_zones") and board.get_zones():
+        try:
+            board.refill_zones()
+            zones_refilled = True
+        except Exception:
+            pass
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "vias_updated": len(vias),
+            "teardrops_enabled": enabled,
+            "zones_refilled": zones_refilled,
+            "undoable": True,
+        },
+        indent=2,
+    )
 
 
 def round_tracks(net_name: str = "", selected_only: bool = True, fillet_mm: float = 0.5) -> str:

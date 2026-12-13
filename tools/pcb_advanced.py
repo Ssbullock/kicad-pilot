@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import subprocess
+import zipfile
 from pathlib import Path
 from typing import Any
 
-from kipy.board_types import BoardLayer, Track, Via, ViaType
+from kipy.board_types import BoardLayer, Track, Via, ViaType, ZoneType
 from kipy.geometry import Angle, Vector2
 from kipy.proto.board.board_types_pb2 import PadType
 from kipy.util.units import from_mm, to_mm
@@ -249,46 +251,113 @@ def tidy_silkscreen(
 
     edge_bb = _get_board_edge_bbox(board)
 
-    # Gather all pads & vias with radii as silkscreen keep-off obstacles
-    obstacles: list[tuple[float, float, float]] = []
+    # Gather all pads (real rotated AABB from padstack) & vias as silkscreen keep-off obstacles
+    # Tuple: (x0, y0, x1, y1, layer_mask) where layer_mask is 0 for all layers (THT/via) or int(fp.layer)
+    pad_boxes: list[tuple[float, float, float, float, int]] = []
+    fp_body_boxes: dict[str, tuple[float, float, float, float, int]] = {}
     for fp in fps:
+        ref_k = fp.reference_field.text.value if fp.reference_field else ""
+        fp_lyr = int(fp.layer)
+        try:
+            fbb = board.get_item_bounding_box(fp)
+            if fbb is not None and to_mm(fbb.size.x) > 0.05 and to_mm(fbb.size.y) > 0.05:
+                bx0, by0 = to_mm(fbb.pos.x), to_mm(fbb.pos.y)
+                fp_body_boxes[ref_k] = (bx0, by0, bx0 + to_mm(fbb.size.x), by0 + to_mm(fbb.size.y), fp_lyr)
+        except Exception:
+            pass
         if fp.definition:
             for p in fp.definition.pads:
-                pr = 0.45
+                px_m, py_m = to_mm(p.position.x), to_mm(p.position.y)
+                pw, ph = 0.9, 0.9
                 try:
-                    if hasattr(p, "size") and p.size:
-                        pr = max(to_mm(p.size.x), to_mm(p.size.y)) * 0.5
+                    if hasattr(p, "padstack") and p.padstack and p.padstack.copper_layers:
+                        psz = p.padstack.copper_layers[0].size
+                        pw, ph = max(to_mm(psz.x), 0.2), max(to_mm(psz.y), 0.2)
+                    elif hasattr(p, "size") and p.size:
+                        pw, ph = max(to_mm(p.size.x), 0.2), max(to_mm(p.size.y), 0.2)
                 except Exception:
                     pass
-                obstacles.append((to_mm(p.position.x), to_mm(p.position.y), pr))
+                try:
+                    pang = math.radians(float(p.orientation.degrees))
+                except Exception:
+                    pang = 0.0
+                ca, sa = abs(math.cos(pang)), abs(math.sin(pang))
+                hx = 0.5 * (pw * ca + ph * sa)
+                hy = 0.5 * (pw * sa + ph * ca)
+                is_tht = "TH" in str(getattr(p, "pad_type", "")).upper()
+                pad_boxes.append((px_m - hx, py_m - hy, px_m + hx, py_m + hy, 0 if is_tht else fp_lyr))
+    via_boxes: list[tuple[float, float, float, float]] = []
     for v in board.get_vias():
+        vx_m, vy_m = to_mm(v.position.x), to_mm(v.position.y)
         vr = (to_mm(v.diameter) if hasattr(v, "diameter") and v.diameter else 0.6) * 0.5
-        obstacles.append((to_mm(v.position.x), to_mm(v.position.y), vr))
+        via_boxes.append((vx_m - vr, vy_m - vr, vx_m + vr, vy_m + vr))
 
-    # Gather keepout zone bboxes so labels don't overlap RF keepouts / isolation borders
-    keepout_boxes: list[tuple[float, float, float, float]] = []
+    # Gather keepout zone bboxes per layer so labels don't overlap RF keepouts
+    # (tuple: x0, y0, x1, y1, layers_set where empty set = all layers)
+    keepout_boxes: list[tuple[float, float, float, float, set[int]]] = []
     for z in board.get_zones():
-        if getattr(z, "is_rule_area", False) or (z.net is None):
+        is_ko = (
+            getattr(z, "type", None) == ZoneType.ZT_RULE_AREA
+            or (callable(getattr(z, "is_rule_area", None)) and z.is_rule_area())
+            or (z.net is None)
+        )
+        if is_ko:
             try:
                 zbb = board.get_item_bounding_box(z)
                 if zbb:
                     zx0, zy0 = to_mm(zbb.pos.x), to_mm(zbb.pos.y)
-                    keepout_boxes.append((zx0, zy0, zx0 + to_mm(zbb.size.x), zy0 + to_mm(zbb.size.y)))
+                    z_lyrs = {int(l) for l in (getattr(z, "layers", []) or [])}
+                    keepout_boxes.append((zx0, zy0, zx0 + to_mm(zbb.size.x), zy0 + to_mm(zbb.size.y), z_lyrs))
             except Exception:
                 pass
 
     def _box_overlaps(a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float = 0.0) -> bool:
         return (a[0] - pad) < b[2] and (a[2] + pad) > b[0] and (a[1] - pad) < b[3] and (a[3] + pad) > b[1]
 
-    def _box_pt_dist(box: tuple[float, float, float, float], ox: float, oy: float) -> float:
-        dx = max(box[0] - ox, 0.0, ox - box[2])
-        dy = max(box[1] - oy, 0.0, oy - box[3])
+    def _box_box_dist(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        dx = max(b[0] - a[2], a[0] - b[2], 0.0)
+        dy = max(b[1] - a[3], a[1] - b[3], 0.0)
         return math.hypot(dx, dy)
+
+    def _eval_label_box(
+        lbox: tuple[float, float, float, float],
+        fp_lyr: int,
+        self_ref: str,
+        placed_boxes: list[tuple[float, float, float, float]],
+    ) -> tuple[int, int, int, int, int, float]:
+        lbl_hits = sum(1 for pb in placed_boxes if _box_overlaps(lbox, pb, pad=0.15))
+        ko_hits = sum(
+            1 for kx0, ky0, kx1, ky1, klyrs in keepout_boxes
+            if (not klyrs or fp_lyr in klyrs) and _box_overlaps(lbox, (kx0, ky0, kx1, ky1), pad=0.1)
+        )
+        out_of_board = 0
+        if edge_bb is not None:
+            if lbox[0] < edge_bb[0] + 0.25 or lbox[2] > edge_bb[2] - 0.25 or lbox[1] < edge_bb[1] + 0.25 or lbox[3] > edge_bb[3] - 0.25:
+                out_of_board = 1
+        min_pad_d = 5.0
+        pad_hits = 0
+        req_clr = max(0.15, clearance_mm * 0.30)
+        for bx0, by0, bx1, by1, lyr_m in pad_boxes:
+            if lyr_m != 0 and lyr_m != fp_lyr:
+                continue
+            d = _box_box_dist(lbox, (bx0, by0, bx1, by1))
+            if d < min_pad_d:
+                min_pad_d = d
+            if d < req_clr:
+                pad_hits += 1
+        body_hits = 0
+        for oref, (ox0, oy0, ox1, oy1, olyr) in fp_body_boxes.items():
+            if oref == self_ref or olyr != fp_lyr:
+                continue
+            if _box_overlaps(lbox, (ox0, oy0, ox1, oy1), pad=0.12):
+                body_hits += 1
+        return (lbl_hits, pad_hits, body_hits, ko_hits, out_of_board, min_pad_d)
 
     sz = from_mm(float(font_size_mm))
     sw = from_mm(float(stroke_width_mm))
     updated = []
     repositioned = 0
+    kept_clean = 0
     values_hidden = 0
     placed_label_boxes: list[tuple[float, float, float, float]] = []
 
@@ -298,6 +367,9 @@ def tidy_silkscreen(
         key=lambda f: (round(to_mm(f.position.y), 1), round(to_mm(f.position.x), 1), f.reference_field.text.value if f.reference_field else ""),
     )
 
+    # Pass 1: Keep already-clean existing reference labels in place (only normalizing font/hiding value)
+    # so clean designer-placed silkscreen is never scrambled into neighboring outlines.
+    needs_move = []
     for fp in sorted_fps:
         ref = fp.reference_field.text.value if fp.reference_field else ""
         if not ref or (ref_set is not None and ref not in ref_set):
@@ -306,63 +378,88 @@ def tidy_silkscreen(
         if rf is None:
             continue
 
-        # Normalize font size and stroke width
         rf.text.attributes.size = Vector2.from_xy(sz, sz)
         rf.text.attributes.stroke_width = sw
+        if hide_values and fp.value_field and fp.value_field.visible:
+            fp.value_field.visible = False
+            values_hidden += 1
 
-        bb = board.get_item_bounding_box(fp)
-        fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
-        hw = (to_mm(bb.size.x) / 2.0) if bb else 1.2
-        hh = (to_mm(bb.size.y) / 2.0) if bb else 0.8
-        txt_w = max(len(ref) * font_size_mm * 0.78, font_size_mm)
-        txt_h = font_size_mm * 1.18
+        fp_lyr = int(fp.layer)
+        txt_w = max(len(ref) * font_size_mm * 0.82, font_size_mm)
+        txt_h = font_size_mm * 1.25
+        cur_x, cur_y = to_mm(rf.text.position.x), to_mm(rf.text.position.y)
+        try:
+            cur_ang = float(rf.text.attributes.angle.degrees) % 180.0
+        except Exception:
+            cur_ang = 0.0
+        is_vert = abs(cur_ang - 90.0) < 45.0
+        bw_c = txt_h if is_vert else txt_w
+        bh_c = txt_w if is_vert else txt_h
+        cur_box = (cur_x - bw_c * 0.5, cur_y - bh_c * 0.5, cur_x + bw_c * 0.5, cur_y + bh_c * 0.5)
+        lbl_hits, pad_hits, _body_hits, ko_hits, out_of_board, _ = _eval_label_box(cur_box, fp_lyr, ref, placed_label_boxes)
+        if lbl_hits == 0 and pad_hits == 0 and ko_hits == 0 and out_of_board == 0:
+            placed_label_boxes.append(cur_box)
+            kept_clean += 1
+            updated.append(fp)
+        else:
+            needs_move.append((fp, ref, rf, fp_lyr, txt_w, txt_h))
 
-        # Probe N/S/W/E at both 0° and 90° and 2 margin rings so adjacent tight parts (R20/R21, C9/R1) never stack!
+    # Pass 2: Relocate only colliding/offending reference labels using full multi-ring + diagonal search
+    for fp, ref, rf, fp_lyr, txt_w, txt_h in needs_move:
+        fbb = fp_body_boxes.get(ref)
+        if fbb is not None:
+            fx = 0.5 * (fbb[0] + fbb[2])
+            fy = 0.5 * (fbb[1] + fbb[3])
+            hw = 0.5 * (fbb[2] - fbb[0])
+            hh = 0.5 * (fbb[3] - fbb[1])
+        else:
+            fx, fy = to_mm(fp.position.x), to_mm(fp.position.y)
+            hw, hh = 1.2, 0.8
+
         candidates: list[tuple[float, float, float, int]] = []
-        for ring_i, extra in enumerate((0.0, 0.9)):
-            m_y = txt_h * 0.5 + 0.35 + extra
-            m_x = txt_w * 0.5 + 0.35 + extra
-            m_y90 = txt_w * 0.5 + 0.35 + extra
-            m_x90 = txt_h * 0.5 + 0.35 + extra
+        for ring_i, extra in enumerate((0.0, 0.85, 1.7, 2.7)):
+            m_y = txt_h * 0.5 + 0.45 + extra
+            m_x = txt_w * 0.5 + 0.45 + extra
+            m_y90 = txt_w * 0.5 + 0.45 + extra
+            m_x90 = txt_h * 0.5 + 0.45 + extra
             candidates.extend([
-                (fx, fy - hh - m_y, 0.0, ring_i),       # North horizontal
-                (fx, fy + hh + m_y, 0.0, ring_i),       # South horizontal
-                (fx - hw - m_x, fy, 0.0, ring_i),       # West horizontal
-                (fx + hw + m_x, fy, 0.0, ring_i),       # East horizontal
-                (fx - hw - m_x90, fy, 90.0, ring_i),    # West vertical
-                (fx + hw + m_x90, fy, 90.0, ring_i),    # East vertical
-                (fx, fy - hh - m_y90, 90.0, ring_i),    # North vertical
-                (fx, fy + hh + m_y90, 90.0, ring_i),    # South vertical
+                (fx, fy - hh - m_y, 0.0, ring_i),               # N horiz
+                (fx, fy + hh + m_y, 0.0, ring_i),               # S horiz
+                (fx - hw - m_x, fy, 0.0, ring_i),               # W horiz
+                (fx + hw + m_x, fy, 0.0, ring_i),               # E horiz
+                (fx - hw - m_x * 0.7, fy - hh - m_y, 0.0, ring_i),  # NW
+                (fx + hw + m_x * 0.7, fy - hh - m_y, 0.0, ring_i),  # NE
+                (fx - hw - m_x * 0.7, fy + hh + m_y, 0.0, ring_i),  # SW
+                (fx + hw + m_x * 0.7, fy + hh + m_y, 0.0, ring_i),  # SE
+                (fx - hw - m_x90, fy, 90.0, ring_i),            # W vert
+                (fx + hw + m_x90, fy, 90.0, ring_i),            # E vert
+                (fx, fy - hh - m_y90, 90.0, ring_i),            # N vert
+                (fx, fy + hh + m_y90, 90.0, ring_i),            # S vert
             ])
 
-        best_choice = (fx, fy - hh - txt_h * 0.5 - 0.35, 0.0, (fx - txt_w * 0.5, fy - hh - txt_h - 0.35, fx + txt_w * 0.5, fy - hh - 0.35))
+        best_choice = (fx, fy - hh - txt_h * 0.5 - 0.45, 0.0, (fx - txt_w * 0.5, fy - hh - txt_h - 0.45, fx + txt_w * 0.5, fy - hh - 0.45))
         best_score = -1e9
         for cx, cy, ang, ring_i in candidates:
             bw_t = txt_h if ang == 90.0 else txt_w
             bh_t = txt_w if ang == 90.0 else txt_h
             lbox = (cx - bw_t * 0.5, cy - bh_t * 0.5, cx + bw_t * 0.5, cy + bh_t * 0.5)
 
-            lbl_hits = sum(1 for pb in placed_label_boxes if _box_overlaps(lbox, pb, pad=0.18))
-            ko_hits = sum(1 for kb in keepout_boxes if _box_overlaps(lbox, kb, pad=0.1))
-            out_of_board = 0
-            if edge_bb is not None:
-                if lbox[0] < edge_bb[0] + 0.25 or lbox[2] > edge_bb[2] - 0.25 or lbox[1] < edge_bb[1] + 0.25 or lbox[3] > edge_bb[3] - 0.25:
-                    out_of_board = 1
-            min_pad_d = min((_box_pt_dist(lbox, ox, oy) - orad for ox, oy, orad in obstacles), default=5.0)
-            pad_pen = 0.0 if min_pad_d >= clearance_mm * 0.5 else (clearance_mm * 0.5 - min_pad_d) * 25.0
+            lbl_hits, pad_hits, body_hits, ko_hits, out_of_board, min_pad_d = _eval_label_box(lbox, fp_lyr, ref, placed_label_boxes)
+            pad_pen = 0.0 if pad_hits == 0 else (80.0 * pad_hits + max(0.0, clearance_mm - min_pad_d) * 30.0)
             score = (
-                -100.0 * lbl_hits
-                - 40.0 * out_of_board
-                - 18.0 * ko_hits
+                -120.0 * lbl_hits
+                - 60.0 * out_of_board
                 - pad_pen
-                - 1.8 * ring_i
+                - 35.0 * body_hits
+                - 20.0 * ko_hits
+                - 1.6 * ring_i
                 - (0.4 if ang == 90.0 else 0.0)
-                + min(min_pad_d, 2.0)
+                + min(min_pad_d, 1.5)
             )
             if score > best_score:
                 best_score = score
                 best_choice = (cx, cy, ang, lbox)
-            if lbl_hits == 0 and ko_hits == 0 and out_of_board == 0 and min_pad_d >= clearance_mm * 0.5 and ring_i == 0:
+            if lbl_hits == 0 and pad_hits == 0 and body_hits == 0 and ko_hits == 0 and out_of_board == 0 and ring_i == 0:
                 break
 
         best_x, best_y, best_ang, best_box = best_choice
@@ -370,11 +467,6 @@ def tidy_silkscreen(
         rf.text.position = Vector2.from_xy_mm(round(best_x, 3), round(best_y, 3))
         placed_label_boxes.append(best_box)
         repositioned += 1
-
-        if hide_values and fp.value_field and fp.value_field.visible:
-            fp.value_field.visible = False
-            values_hidden += 1
-
         updated.append(fp)
 
     if not updated:
@@ -387,6 +479,7 @@ def tidy_silkscreen(
         {
             "status": "ok",
             "footprints_tidied": len(updated),
+            "labels_kept_clean": kept_clean,
             "labels_repositioned": repositioned,
             "values_hidden": values_hidden,
             "font_size_mm": font_size_mm,
@@ -823,21 +916,26 @@ def fanout_ic(
 
     # Count total pads per net across the board so single-pin / NC nets are never fanned out
     net_pad_counts: dict[str, int] = {}
-    foreign_pads: list[tuple[str, float, float, float]] = []
+    # Tuple: (net_lower, px, py, half_x, half_y, rad_max, is_tht, layer_id)
+    foreign_pads: list[tuple[str, float, float, float, float, bool, int]] = []
     for ofp in all_fps:
         if not ofp.definition:
             continue
+        ofp_lyr = int(ofp.layer)
         for op in ofp.definition.pads:
             on = op.net.name if op.net and op.net.name else ""
             if on:
                 net_pad_counts[on.lower()] = net_pad_counts.get(on.lower(), 0) + 1
             opx, opy = to_mm(op.position.x), to_mm(op.position.y)
+            pw, ph = 0.7, 0.7
             try:
                 sz = op.padstack.copper_layers[0].size
-                opr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+                pw, ph = max(to_mm(sz.x), 0.15), max(to_mm(sz.y), 0.15)
             except Exception:
-                opr = 0.45
-            foreign_pads.append((on.lower(), opx, opy, max(opr, 0.25)))
+                pass
+            opr = max(pw, ph) * 0.5
+            is_tht = "TH" in str(getattr(op, "pad_type", "")).upper()
+            foreign_pads.append((on.lower(), opx, opy, opr, min(pw, ph) * 0.5, is_tht, ofp_lyr))
 
     net_filter = {n.strip().lower() for n in nets if n.strip()} if nets else None
 
@@ -870,6 +968,8 @@ def fanout_ic(
         t = max(0.0, min(1.0, ((px - sx) * dx + (py - sy) * dy) / l2))
         return math.hypot(px - (sx + t * dx), py - (sy + t * dy))
 
+    from tools.placement import _rotate_offset_kicad
+
     created_tracks: list[Track] = []
     created_vias: list[Via] = []
     placed_details: list[dict[str, Any]] = []
@@ -878,11 +978,50 @@ def fanout_ic(
     v_rad = float(via_diameter_mm) * 0.5
     stub_hw = float(track_width_mm) * 0.5
 
+    def _check_fanout_path(
+        pnet_l: str,
+        fp_lyr_id: int,
+        segs: list[tuple[float, float, float, float]],
+        vx: float,
+        vy: float,
+    ) -> str | None:
+        for vn, ox, oy, orad in placed_vias:
+            if math.hypot(vx - ox, vy - oy) < (v_rad + orad + clearance_mm):
+                return f"via ({vn or 'unnetted'})"
+            if vn != pnet_l:
+                for sx0, sy0, ex0, ey0 in segs:
+                    if _pt_seg(ox, oy, sx0, sy0, ex0, ey0) < (stub_hw + orad + clearance_mm):
+                        return f"stub vs via ({vn or 'unnetted'})"
+        for on, opx, opy, opr, opr_min, is_tht, ofp_lyr in foreign_pads:
+            if on == pnet_l:
+                continue
+            if math.hypot(vx - opx, vy - opy) < (v_rad + opr + clearance_mm):
+                return f"pad ({on})"
+            if is_tht or ofp_lyr == fp_lyr_id:
+                for sx0, sy0, ex0, ey0 in segs:
+                    if _pt_seg(opx, opy, sx0, sy0, ex0, ey0) < (stub_hw + opr_min + clearance_mm * 0.9):
+                        return f"stub vs pad ({on})"
+        for tn, tlyr, sx, sy, ex, ey, thw in all_tracks_obs:
+            if tn == pnet_l:
+                continue
+            if _pt_seg(vx, vy, sx, sy, ex, ey) < (v_rad + thw + clearance_mm):
+                return f"track ({tn})"
+            if tlyr == fp_lyr_id:
+                for sx0, sy0, ex0, ey0 in segs:
+                    # Sample along segment for fast clearance check against same-layer foreign tracks
+                    for frac in (0.25, 0.5, 0.75, 1.0):
+                        mx = sx0 + (ex0 - sx0) * frac
+                        my = sy0 + (ey0 - sy0) * frac
+                        if _pt_seg(mx, my, sx, sy, ex, ey) < (stub_hw + thw + clearance_mm):
+                            return f"same-layer track ({tn})"
+        return None
+
     for fp, p in ((f, p) for f in targets for p in f.definition.pads):
         if multi and p.pad_type != PadType.PT_SMD:
             continue  # through-hole pads already reach both layers
         cx, cy = to_mm(fp.position.x), to_mm(fp.position.y)
         fp_layer = fp.layer if fp.layer in (BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu) else BoardLayer.BL_F_Cu
+        fp_lyr_id = int(fp_layer)
         if not p.net or not p.net.name:
             skipped_nc += 1
             continue
@@ -894,60 +1033,82 @@ def fanout_ic(
         if net_filter is not None and pnet_l not in net_filter:
             continue
         px, py = to_mm(p.position.x), to_mm(p.position.y)
+        pad_half = 0.25
+        try:
+            psz = p.padstack.copper_layers[0].size
+            pad_half = max(to_mm(psz.x), to_mm(psz.y)) * 0.5 + 0.08
+        except Exception:
+            pass
         if skip_already_connected and multi:
             if any(vn == pnet_l and math.hypot(px - ox, py - oy) <= via_offset_mm * 2 for vn, ox, oy, _ in placed_vias):
                 continue
         elif skip_already_connected:
             pts_same = existing_pts_by_net.get(pnet_l, ())
-            if any(math.hypot(px - ex, py - ey) <= 0.20 for ex, ey in pts_same):
+            if any(math.hypot(px - ex, py - ey) <= max(0.25, pad_half) for ex, ey in pts_same):
                 continue
+
         dx, dy = px - cx, py - cy
         if abs(dx) < 0.05 and abs(dy) < 0.05:
             continue
-        if abs(dx) >= abs(dy):
-            ux, uy = (1.0 if dx > 0 else -1.0), 0.0
-        else:
-            ux, uy = 0.0, (1.0 if dy > 0 else -1.0)
-        vx, vy = px + ux * via_offset_mm, py + uy * via_offset_mm
 
-        blocked_reason = None
-        for vn, ox, oy, orad in placed_vias:
-            if math.hypot(vx - ox, vy - oy) < (v_rad + orad + clearance_mm):
-                blocked_reason = f"via ({vn or 'unnetted'})"
+        # Compute exact perpendicular outward normal in footprint's rotated local frame!
+        try:
+            fp_deg = float(fp.orientation.degrees)
+        except Exception:
+            fp_deg = 0.0
+        ldx, ldy = _rotate_offset_kicad(dx, dy, -fp_deg)
+        if abs(ldx) >= abs(ldy):
+            ulx, uly = (1.0 if ldx > 0 else -1.0), 0.0
+        else:
+            ulx, uly = 0.0, (1.0 if ldy > 0 else -1.0)
+        ux, uy = _rotate_offset_kicad(ulx, uly, fp_deg)
+        # Tangent unit vector along pad row for splayed 2-segment escape on fine-pitch ICs
+        tx, ty = -uy, ux
+
+        # Try straight staggered offsets first, then straight exit + splayed tail (solves 0.5mm-pitch QFN/LQFP!)
+        chosen_segs: list[tuple[float, float, float, float]] | None = None
+        chosen_via: tuple[float, float] | None = None
+        last_reason = "blocked"
+
+        straight_exit = max(0.85, pad_half + 0.45)
+        mx0, my0 = px + ux * straight_exit, py + uy * straight_exit
+        cand_paths: list[tuple[list[tuple[float, float, float, float]], float, float]] = []
+        for off in (via_offset_mm, via_offset_mm + 0.75, via_offset_mm + 1.5, via_offset_mm + 2.25):
+            cand_paths.append(([(px, py, px + ux * off, py + uy * off)], px + ux * off, py + uy * off))
+        for extra_out in (0.7, 1.3, 2.0, 2.7):
+            for lat in (-0.6, 0.6, -1.2, 1.2, -1.8, 1.8):
+                vx_c = mx0 + ux * extra_out + tx * lat
+                vy_c = my0 + uy * extra_out + ty * lat
+                cand_paths.append(([(px, py, mx0, my0), (mx0, my0, vx_c, vy_c)], vx_c, vy_c))
+
+        for segs_c, vx_c, vy_c in cand_paths:
+            reason = _check_fanout_path(pnet_l, fp_lyr_id, segs_c, vx_c, vy_c)
+            if reason is None:
+                chosen_segs = segs_c
+                chosen_via = (vx_c, vy_c)
                 break
-        if blocked_reason is None:
-            for on, opx, opy, opr in foreign_pads:
-                if on != pnet_l and math.hypot(vx - opx, vy - opy) < (v_rad + opr + clearance_mm):
-                    blocked_reason = f"pad ({on})"
-                    break
-        if blocked_reason is None:
-            for tn, tlyr, sx, sy, ex, ey, thw in all_tracks_obs:
-                if tn == pnet_l:
-                    continue
-                if _pt_seg(vx, vy, sx, sy, ex, ey) < (v_rad + thw + clearance_mm):
-                    blocked_reason = f"track ({tn})"
-                    break
-                if tlyr == int(fp_layer):
-                    mx, my = 0.5 * (px + vx), 0.5 * (py + vy)
-                    if _pt_seg(mx, my, sx, sy, ex, ey) < (stub_hw + thw + clearance_mm):
-                        blocked_reason = f"same-layer track ({tn})"
-                        break
-        if blocked_reason is not None:
-            skipped_blocked.append({"ref": fp.reference_field.text.value, "pad": p.number, "net": pnet, "reason": blocked_reason})
+            if last_reason == "blocked":
+                last_reason = reason
+
+        if chosen_segs is None or chosen_via is None:
+            skipped_blocked.append({"ref": fp.reference_field.text.value, "pad": p.number, "net": pnet, "reason": last_reason})
             continue
 
-        tr = Track()
-        tr.net = p.net
-        tr.layer = fp_layer
-        tr.width = from_mm(float(track_width_mm))
-        tr.start = Vector2.from_xy_mm(px, py)
-        tr.end = Vector2.from_xy_mm(vx, vy)
-        created_tracks.append(tr)
+        vx, vy = chosen_via
+        for sx0, sy0, ex0, ey0 in chosen_segs:
+            tr = Track()
+            tr.net = p.net
+            tr.layer = fp_layer
+            tr.width = from_mm(float(track_width_mm))
+            tr.start = Vector2.from_xy_mm(round(sx0, 4), round(sy0, 4))
+            tr.end = Vector2.from_xy_mm(round(ex0, 4), round(ey0, 4))
+            created_tracks.append(tr)
+            all_tracks_obs.append((pnet_l, fp_lyr_id, sx0, sy0, ex0, ey0, stub_hw))
 
         v = Via()
         v.type = ViaType.VT_THROUGH
         v.net = p.net
-        v.position = Vector2.from_xy_mm(vx, vy)
+        v.position = Vector2.from_xy_mm(round(vx, 4), round(vy, 4))
         v.diameter = from_mm(float(via_diameter_mm))
         v.drill_diameter = from_mm(float(via_drill_mm))
         created_vias.append(v)
@@ -983,20 +1144,36 @@ def fanout_ic(
 
 
 def export_jlcpcb_fab(output_dir: str = "") -> str:
-    """Export turnkey JLCPCB fabrication files (Gerbers, Excellon drill, CPL position CSV) from live board snapshot.
+    """Export turnkey JLCPCB fabrication files (Gerbers, Excellon drill, gerbers.zip, and JLCPCB CPL CSV).
 
     Never overwrites your saved .kicad_pcb file on disk — exports from an in-memory snapshot.
+    Filters Gerber layers to standard JLCPCB fabrication layers (copper, solder mask, silkscreen,
+    solder paste, and Edge.Cuts), packages a ready-to-upload `gerbers.zip`, and formats the CPL CSV
+    with JLCPCB headers (`Designator,Mid X,Mid Y,Layer,Rotation`).
     """
     _, board = connect()
     real_pcb = get_board_file_path(board)
     out_root = Path(output_dir) if output_dir.strip() else ((real_pcb.parent / "fab_output") if real_pcb else Path("/tmp/kicad_fab_output"))
     gerber_dir = out_root / "gerbers"
     gerber_dir.mkdir(parents=True, exist_ok=True)
-    cpl_csv = out_root / f"{Path(board.name).stem}_cpl.csv"
+    stem = Path(board.name).stem
+    cpl_csv = out_root / f"{stem}_cpl.csv"
+    raw_pos_csv = out_root / f".{stem}_pos_raw.csv"
+    gerber_zip = out_root / f"{stem}_gerbers.zip"
+
+    # Build standard JLCPCB fabrication layer list (2L / 4L / 6L+)
+    try:
+        n_cu = int(board.get_copper_layer_count())
+    except Exception:
+        n_cu = 2
+    cu_layers = ["F.Cu"] + [f"In{i}.Cu" for i in range(1, max(1, n_cu - 1))] + ["B.Cu"]
+    fab_layers = ",".join(
+        cu_layers + ["F.Mask", "B.Mask", "F.Silkscreen", "B.Silkscreen", "F.Paste", "B.Paste", "Edge.Cuts"]
+    )
 
     with temp_board_snapshot(board) as snap_pcb:
         g_proc = subprocess.run(
-            [KICAD_CLI, "pcb", "export", "gerbers", "-o", str(gerber_dir), str(snap_pcb)],
+            [KICAD_CLI, "pcb", "export", "gerbers", "--layers", fab_layers, "-o", str(gerber_dir), str(snap_pcb)],
             capture_output=True, text=True, timeout=60,
         )
         d_proc = subprocess.run(
@@ -1004,18 +1181,50 @@ def export_jlcpcb_fab(output_dir: str = "") -> str:
             capture_output=True, text=True, timeout=60,
         )
         p_proc = subprocess.run(
-            [KICAD_CLI, "pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both", "-o", str(cpl_csv), str(snap_pcb)],
+            [KICAD_CLI, "pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both", "-o", str(raw_pos_csv), str(snap_pcb)],
             capture_output=True, text=True, timeout=60,
         )
 
+    # Convert KiCad pos CSV (Ref,Val,Package,PosX,PosY,Rot,Side) -> JLCPCB CPL (Designator,Mid X,Mid Y,Layer,Rotation)
+    cpl_ok = False
+    if p_proc.returncode == 0 and raw_pos_csv.exists():
+        try:
+            with raw_pos_csv.open("r", encoding="utf-8", newline="") as fin, cpl_csv.open("w", encoding="utf-8", newline="") as fout:
+                reader = csv.DictReader(fin)
+                writer = csv.writer(fout)
+                writer.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
+                for row in reader:
+                    side_raw = (row.get("Side") or "top").strip().lower()
+                    layer_lbl = "Bottom" if side_raw.startswith("b") else "Top"
+                    writer.writerow([
+                        (row.get("Ref") or "").strip(),
+                        (row.get("PosX") or "0").strip(),
+                        (row.get("PosY") or "0").strip(),
+                        layer_lbl,
+                        (row.get("Rot") or "0").strip(),
+                    ])
+            cpl_ok = cpl_csv.exists() and cpl_csv.stat().st_size > 0
+        finally:
+            try:
+                raw_pos_csv.unlink()
+            except OSError:
+                pass
+
     files = sorted(p.name for p in gerber_dir.iterdir() if p.is_file())
+    if files:
+        with zipfile.ZipFile(gerber_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname in files:
+                zf.write(gerber_dir / fname, arcname=fname)
+
     return json.dumps(
         {
             "status": "ok" if (g_proc.returncode == 0 and d_proc.returncode == 0) else "partial",
             "output_dir": str(out_root),
+            "gerber_dir": str(gerber_dir),
+            "gerber_zip": str(gerber_zip) if gerber_zip.exists() else None,
             "gerber_and_drill_files": files,
             "cpl_csv": str(cpl_csv) if cpl_csv.exists() else None,
-            "cpl_ok": p_proc.returncode == 0,
+            "cpl_ok": cpl_ok,
         },
         indent=2,
     )

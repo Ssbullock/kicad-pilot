@@ -761,7 +761,7 @@ def analyze_board_for_planning() -> str:
         for z in z_list:
             zlyrs = [board.get_layer_name(int(l)) for l in (getattr(z, "layers", None) or [])]
             znet = z.net.name if z.net and z.net.name else ""
-            is_ko = bool(getattr(z, "is_rule_area", False)) or not znet
+            is_ko = (callable(getattr(z, "is_rule_area", None)) and z.is_rule_area()) or not znet
             zpri = int(getattr(z, "priority", 0) or 0)
             if is_ko and "Edge.Cuts" in zlyrs:
                 zone_hazards.append(f"Keepout zone '{getattr(z, 'name', '') or 'unnamed'}' is on Edge.Cuts instead of copper layers (F.Cu/B.Cu)!")

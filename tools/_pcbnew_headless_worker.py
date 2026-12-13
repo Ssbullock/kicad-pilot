@@ -328,6 +328,15 @@ def main() -> None:
                         removed += 1
                 pcbnew.SaveBoard(pcb_path, board)
                 resp = {"ok": True, "removed": removed}
+            elif op == "flip_items":
+                flipped = 0
+                for ref in req.get("refs") or []:
+                    fp = board.FindFootprintByReference(str(ref))
+                    if fp is not None:
+                        fp.Flip(fp.GetPosition(), False)
+                        flipped += 1
+                pcbnew.SaveBoard(pcb_path, board)
+                resp = {"ok": True, "flipped": flipped}
             elif op == "refill_zones":
                 zlist = board.Zones()
                 n_zones = len(zlist)

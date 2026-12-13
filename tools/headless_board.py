@@ -491,6 +491,16 @@ class HeadlessBoard:
             self._call({"op": "remove_items", "ids": ids})
             self._invalidate()
 
+    def flip_items(self, items: Sequence[Any]) -> None:
+        refs = [
+            it.reference_field.text.value
+            for it in items
+            if isinstance(it, FootprintInstance) and it.reference_field
+        ]
+        if refs:
+            self._call({"op": "flip_items", "refs": refs})
+            self._invalidate()
+
     # --- Selection stubs (no GUI) ---
     def get_selection(self) -> list[Any]:
         return list(self._selection)

@@ -535,6 +535,7 @@ def test_no_unguarded_schematic_writes_left() -> None:
         ("server.py", "tmp_sch.write_text("),
         ("server.py", "MCP_CONFIG_FILE.write_text("),
         ("server.py", "HISTORY_FILE.write_text("),
+        ("server.py", "tmp.write_text(json.dumps(_turn_baseline_snaps)"),
         ("datasheets.py", "index_path.write_text("),
         ("ipc_client.py", "snap_pcb.write_text("),
         ("parametric_solver.py", "sfile.write_text("),

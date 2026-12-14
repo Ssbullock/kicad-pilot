@@ -10,6 +10,7 @@ build/
 .env
 .env.*
 .conversations.json
+.turn_baselines.json
 .change_journal.jsonl
 .mcp_runtime_config.json
 .plan_mode_state.json

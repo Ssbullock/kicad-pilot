@@ -4,6 +4,8 @@
 
 Plug KiCad directly into **Claude Code**, **Cursor**, **OpenAI Codex**, **Antigravity**, or any MCP-compatible AI workflow — or use the built-in native docked **AI Chat** panel right inside KiCad's PCB Editor and Schematic Editor with Cursor-style **Accept / Reject** review diffs.
 
+![KiCad Pilot live demo: group move with rerouting, multi-channel replication, and per-change diff review inside KiCad](docs/screenshots/demo.gif)
+
 ---
 
 ## Screenshots

@@ -231,17 +231,21 @@ def compute_revert_payload(before: dict[str, Any] | None, after: dict[str, Any] 
 
     track_restore: dict[str, list[Any]] = {}
     deleted_tracks: list[list[Any]] = []
+    deleted_track_ids: list[str] = []
     for tid, bval in before["tracks"].items():
         if tid not in after["tracks"]:
             deleted_tracks.append(bval)
+            deleted_track_ids.append(tid)
         elif after["tracks"][tid] != bval:
             track_restore[tid] = bval
 
     via_restore: dict[str, list[Any]] = {}
     deleted_vias: list[list[Any]] = []
+    deleted_via_ids: list[str] = []
     for vid, bval in before["vias"].items():
         if vid not in after["vias"]:
             deleted_vias.append(bval)
+            deleted_via_ids.append(vid)
         elif after["vias"][vid] != bval:
             via_restore[vid] = bval
 
@@ -258,7 +262,9 @@ def compute_revert_payload(before: dict[str, Any] | None, after: dict[str, Any] 
         "track_restore": track_restore,
         "via_restore": via_restore,
         "deleted_tracks": deleted_tracks,
+        "deleted_track_ids": deleted_track_ids,
         "deleted_vias": deleted_vias,
+        "deleted_via_ids": deleted_via_ids,
     }
 
 
@@ -444,19 +450,32 @@ def decompose_revert_into_changes(tool_name: str, rev: dict[str, Any]) -> list[d
 
     # 3. Deleted tracks & vias (grouped per diff-pair / net, or single row if many)
     del_tracks = rev.get("deleted_tracks") or []
+    del_track_ids = rev.get("deleted_track_ids") or []
     del_vias = rev.get("deleted_vias") or []
+    del_via_ids = rev.get("deleted_via_ids") or []
     if del_tracks or del_vias:
-        dt_by_net: dict[str, list[list[Any]]] = {}
-        dv_by_net: dict[str, list[list[Any]]] = {}
-        for dt in del_tracks:
-            dt_by_net.setdefault(dt[0] or "unassigned", []).append(dt)
-        for dv in del_vias:
-            dv_by_net.setdefault(dv[0] or "unassigned", []).append(dv)
+        has_dt_ids = len(del_track_ids) == len(del_tracks) and bool(del_track_ids)
+        has_dv_ids = len(del_via_ids) == len(del_vias) and bool(del_via_ids)
+        dt_by_net: dict[str, list[tuple[list[Any], str]]] = {}
+        dv_by_net: dict[str, list[tuple[list[Any], str]]] = {}
+        for idx, dt in enumerate(del_tracks):
+            tid = str(del_track_ids[idx]) if has_dt_ids else ""
+            dt_by_net.setdefault(dt[0] or "unassigned", []).append((dt, tid))
+        for idx, dv in enumerate(del_vias):
+            vid = str(del_via_ids[idx]) if has_dv_ids else ""
+            dv_by_net.setdefault(dv[0] or "unassigned", []).append((dv, vid))
         del_nets = sorted(set(dt_by_net.keys()) | set(dv_by_net.keys()))
         if len(del_nets) <= 4:
             for grp in _group_diff_pair_nets(del_nets):
-                sub_dt = [x for n in grp for x in dt_by_net.get(n, [])]
-                sub_dv = [x for n in grp for x in dv_by_net.get(n, [])]
+                sub_dt_pairs = [x for n in grp for x in dt_by_net.get(n, [])]
+                sub_dv_pairs = [x for n in grp for x in dv_by_net.get(n, [])]
+                sub_dt = [p[0] for p in sub_dt_pairs]
+                sub_dv = [p[0] for p in sub_dv_pairs]
+                sub_rev: dict[str, Any] = {"deleted_tracks": sub_dt, "deleted_vias": sub_dv}
+                if has_dt_ids and sub_dt:
+                    sub_rev["deleted_track_ids"] = [p[1] for p in sub_dt_pairs]
+                if has_dv_ids and sub_dv:
+                    sub_rev["deleted_via_ids"] = [p[1] for p in sub_dv_pairs]
                 parts = []
                 if sub_dt:
                     parts.append(f"{len(sub_dt)} trk")
@@ -468,17 +487,22 @@ def decompose_revert_into_changes(tool_name: str, rev: dict[str, Any]) -> list[d
                         f"Deleted {', '.join(grp)} ({', '.join(parts)})",
                         [],
                         grp,
-                        {"deleted_tracks": sub_dt, "deleted_vias": sub_dv},
+                        sub_rev,
                     )
                 )
         else:
+            sub_rev_all: dict[str, Any] = {"deleted_tracks": del_tracks, "deleted_vias": del_vias}
+            if has_dt_ids:
+                sub_rev_all["deleted_track_ids"] = list(del_track_ids)
+            if has_dv_ids:
+                sub_rev_all["deleted_via_ids"] = list(del_via_ids)
             rows.append(
                 _mk(
                     "Del",
                     f"Deleted {len(del_tracks)} tracks, {len(del_vias)} vias ({len(del_nets)} nets)",
                     [],
                     del_nets,
-                    {"deleted_tracks": del_tracks, "deleted_vias": del_vias},
+                    sub_rev_all,
                 )
             )
 
@@ -823,6 +847,106 @@ def apply_revert_on_board(change: dict[str, Any], refill_zones: bool = True) -> 
         "schematic_files_restored": sch_restored,
         "zones_refilled": zones_refilled,
     }
+
+
+def build_batch_revert_context(targets: list[dict[str, Any]]) -> dict[str, Any]:
+    """Precompute cross-step UUID relationships for safe multi-step fallback Reject All.
+
+    When a later step in the same rejected batch deleted tracks/vias that an earlier step in
+    the batch created (e.g., `autoroute_nets` rip-and-reroute or `simplify_traces`), recreating
+    those deleted items during reverse replay would assign brand-new KiCad UUIDs that the
+    earlier step's `created_ids` cannot find — leaving orphaned traces behind.
+    """
+    batch_created_ids: set[str] = set()
+    earliest_track_restore: dict[str, list[Any]] = {}
+    earliest_via_restore: dict[str, list[Any]] = {}
+    for ch in targets:
+        rev = ch.get("revert") or {}
+        batch_created_ids.update(str(cid) for cid in (rev.get("created_ids") or []) if cid)
+        for tid, vals in (rev.get("track_restore") or {}).items():
+            if tid not in earliest_track_restore:
+                earliest_track_restore[tid] = vals
+        for vid, vals in (rev.get("via_restore") or {}).items():
+            if vid not in earliest_via_restore:
+                earliest_via_restore[vid] = vals
+    return {
+        "batch_created_ids": batch_created_ids,
+        "earliest_track_restore": earliest_track_restore,
+        "earliest_via_restore": earliest_via_restore,
+    }
+
+
+def filter_change_for_batch_revert(change: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of `change` whose revert payload skips recreating batch-internal items."""
+    rev = change.get("revert") or {}
+    if not rev:
+        return change
+    batch_created_ids: set[str] = ctx.get("batch_created_ids") or set()
+    earliest_tr: dict[str, list[Any]] = ctx.get("earliest_track_restore") or {}
+    earliest_vi: dict[str, list[Any]] = ctx.get("earliest_via_restore") or {}
+
+    new_rev = dict(rev)
+    changed = False
+
+    del_tracks = rev.get("deleted_tracks") or []
+    del_track_ids = rev.get("deleted_track_ids") or []
+    if del_tracks and len(del_track_ids) == len(del_tracks):
+        kept_dt: list[list[Any]] = []
+        kept_dt_ids: list[str] = []
+        for dt, tid in zip(del_tracks, del_track_ids):
+            tid_s = str(tid)
+            if tid_s in batch_created_ids:
+                changed = True
+                continue
+            if tid_s in earliest_tr:
+                kept_dt.append(earliest_tr[tid_s])
+                changed = True
+            else:
+                kept_dt.append(dt)
+            kept_dt_ids.append(tid_s)
+        if changed:
+            new_rev["deleted_tracks"] = kept_dt
+            new_rev["deleted_track_ids"] = kept_dt_ids
+
+    del_vias = rev.get("deleted_vias") or []
+    del_via_ids = rev.get("deleted_via_ids") or []
+    if del_vias and len(del_via_ids) == len(del_vias):
+        kept_dv: list[list[Any]] = []
+        kept_dv_ids: list[str] = []
+        dv_changed = False
+        for dv, vid in zip(del_vias, del_via_ids):
+            vid_s = str(vid)
+            if vid_s in batch_created_ids:
+                dv_changed = True
+                continue
+            if vid_s in earliest_vi:
+                kept_dv.append(earliest_vi[vid_s])
+                dv_changed = True
+            else:
+                kept_dv.append(dv)
+            kept_dv_ids.append(vid_s)
+        if dv_changed:
+            new_rev["deleted_vias"] = kept_dv
+            new_rev["deleted_via_ids"] = kept_dv_ids
+            changed = True
+
+    tr_restore = rev.get("track_restore") or {}
+    if tr_restore and batch_created_ids:
+        kept_tr = {tid: vals for tid, vals in tr_restore.items() if str(tid) not in batch_created_ids}
+        if len(kept_tr) != len(tr_restore):
+            new_rev["track_restore"] = kept_tr
+            changed = True
+
+    vi_restore = rev.get("via_restore") or {}
+    if vi_restore and batch_created_ids:
+        kept_vi = {vid: vals for vid, vals in vi_restore.items() if str(vid) not in batch_created_ids}
+        if len(kept_vi) != len(vi_restore):
+            new_rev["via_restore"] = kept_vi
+            changed = True
+
+    if not changed:
+        return change
+    return {**change, "revert": new_rev}
 
 
 def refill_live_board_zones() -> bool:

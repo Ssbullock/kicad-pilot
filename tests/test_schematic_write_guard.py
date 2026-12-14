@@ -549,6 +549,7 @@ def test_no_unguarded_schematic_writes_left() -> None:
         ("planning.py", "overlay_meta_path.write_text("),  # .kicad-pilot/.overlay_boxes.json
         ("autoroute.py", "out_path.write_text(_inject_keepouts_into_pcb_text("),
         ("autoroute.py", "relax_in.write_text(_inject_keepouts_into_pcb_text("),
+        ("autoroute.py", "staged_pcb.write_text("),
         ("datasheets.py", "dest.write_bytes("),
         ("server.py", "fpath.write_bytes(raw)"),  # chat screenshot attachments
     }

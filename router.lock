@@ -8,6 +8,6 @@
 # build_router.py downloads; it must match rust_router/Cargo.toml at KRT_COMMIT
 # (the router refuses a version mismatch). One-off override without editing this file:
 #   KRT_COMMIT=<sha> ./install.sh --with-router      ($env:KRT_COMMIT on Windows)
-KRT_REPO=https://github.com/drandyhaas/KiCadRoutingTools.git
-KRT_COMMIT=e63874dfa7dd5845fb3fb1e4b51c823b40d36faf
-KRT_TAG=v0.24.18
+KRT_REPO=https://github.com/Ssbullock/KiCadRoutingTools.git
+KRT_COMMIT=5254fc40f768b8c7e257e3312a0e3da6fa14f72a
+KRT_TAG=v0.25.0

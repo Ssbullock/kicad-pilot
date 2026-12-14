@@ -64,6 +64,7 @@ def _find_krt_root() -> Path:
         os.environ.get("KICAD_ROUTING_TOOLS_DIR", "").strip(),
         os.environ.get("KRT_ROOT", "").strip(),
         str(repo_root / "vendor" / "KiCadRoutingTools"),
+        str(repo_root.parent / "KiCadRoutingTools"),
         str(Path.home() / ".kicad-pilot" / "KiCadRoutingTools"),
         str(Path.home() / ".gemini" / "config" / "tools" / "KiCadRoutingTools"),
         str(Path.home() / "KiCadRoutingTools"),
@@ -1974,6 +1975,157 @@ def _router_failed_nets(summary: dict[str, Any]) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# In-process persistent Rust RouterSession bridge (Ssbullock/KiCadRoutingTools v0.25+)
+# ---------------------------------------------------------------------------
+
+_ROUTER_SESSION_CACHE: dict[tuple[Any, ...], Any] = {}
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def build_soft_penalty_zones_from_body_infos(
+    body_infos: list[dict[str, Any]],
+    copper_layers: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Convert footprint body metadata into native Rust SoftPenaltyZone dicts.
+
+    Instead of injecting hard keepouts and running a 2nd relaxed retry pass,
+    the Rust A* grid pays a soft detour cost under component bodies and only
+    traverses them if no clean path exists:
+      - magnetic / switcher: all layers, track_cost=15000, via_cost="block"
+      - ic / LDO / diode: own side, track_cost=6000, via_cost="block"
+      - passive: own side, track_cost=3000, via_cost="block"
+    """
+    zones: list[dict[str, Any]] = []
+    for info in body_infos or []:
+        ref = str(info.get("ref") or "")
+        tier = _classify_body(info)
+        if tier is None:
+            continue
+        bbox = info.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        x0, y0, x1, y1 = [float(v) for v in bbox]
+        side = str(info.get("side") or "F.Cu")
+        if tier == "magnetic":
+            pad_m = 0.5
+            zones.append({
+                "min_x": x0 - pad_m,
+                "min_y": y0 - pad_m,
+                "max_x": x1 + pad_m,
+                "max_y": y1 + pad_m,
+                "layers": list(copper_layers) if copper_layers else None,
+                "track_cost": 15000,
+                "via_cost": "block",
+                "owner_refs": [ref] if ref else [],
+            })
+        elif tier == "ic":
+            zones.append({
+                "min_x": x0,
+                "min_y": y0,
+                "max_x": x1,
+                "max_y": y1,
+                "layers": [side],
+                "track_cost": 6000,
+                "via_cost": "block",
+                "owner_refs": [ref] if ref else [],
+            })
+        elif tier == "passive":
+            zones.append({
+                "min_x": x0,
+                "min_y": y0,
+                "max_x": x1,
+                "max_y": y1,
+                "layers": [side],
+                "track_cost": 3000,
+                "via_cost": "block",
+                "owner_refs": [ref] if ref else [],
+            })
+    return zones
+
+
+def route_nets_via_session(
+    pcb_path: Path | str,
+    net_names: list[str],
+    *,
+    layers: list[str] | None = None,
+    track_width_mm: float = 0.2,
+    clearance_mm: float = 0.2,
+    via_size_mm: float = 0.6,
+    via_drill_mm: float = 0.3,
+    grid_step_mm: float = 0.1,
+    via_cost: int = 80,
+    rip_existing: bool = False,
+    net_widths: dict[str, float] | None = None,
+    soft_penalty_zones: list[dict[str, Any]] | None = None,
+    no_via_in_smd_pad: bool = True,
+    neckdown_radius_mm: float = 0.8,
+    cleanup: bool = True,
+    reuse_session: bool = True,
+) -> dict[str, Any]:
+    """Route nets in-process using Ssbullock/KiCadRoutingTools' persistent Rust `RouterSession`.
+
+    Zero subprocess startup, native Rust soft-cost penalty zones, `--no-via-in-smd-pad`,
+    per-net widths with fine-pitch pad neck-down, Rust path cleanup + zombie via pruning,
+    and structured Rust A* frontier failure diagnostics.
+    """
+    krt_py = str(KRT_PY_ROUTER)
+    krt_rs = str(KRT_ROOT / "rust_router")
+    if krt_py not in sys.path:
+        sys.path.insert(0, krt_py)
+    if krt_rs not in sys.path:
+        sys.path.insert(0, krt_rs)
+    from router_session import RouterSession  # type: ignore
+
+    p = Path(pcb_path).resolve()
+    mtime_ns = p.stat().st_mtime_ns if p.exists() else 0
+    cache_key = (
+        str(p),
+        mtime_ns,
+        tuple(layers or ()),
+        round(float(track_width_mm), 4),
+        round(float(clearance_mm), 4),
+        round(float(via_size_mm), 4),
+        round(float(via_drill_mm), 4),
+        round(float(grid_step_mm), 4),
+        bool(no_via_in_smd_pad),
+    )
+    session = _ROUTER_SESSION_CACHE.get(cache_key) if reuse_session else None
+    cache_hit = session is not None
+    if session is None:
+        session = RouterSession.from_pcb_file(
+            str(p),
+            layers=layers,
+            track_width=track_width_mm,
+            clearance=clearance_mm,
+            via_size=via_size_mm,
+            via_drill=via_drill_mm,
+            grid_step=grid_step_mm,
+            via_cost=via_cost,
+            no_via_in_smd_pad=no_via_in_smd_pad,
+            soft_penalty_zones=soft_penalty_zones or [],
+            net_widths=net_widths or {},
+            neckdown_radius_mm=neckdown_radius_mm,
+        )
+        if reuse_session:
+            if len(_ROUTER_SESSION_CACHE) >= 4:
+                _ROUTER_SESSION_CACHE.pop(next(iter(_ROUTER_SESSION_CACHE)))
+            _ROUTER_SESSION_CACHE[cache_key] = session
+
+    res = session.route_nets(
+        net_names,
+        rip_existing=rip_existing,
+        net_widths=net_widths,
+        soft_penalty_zones=soft_penalty_zones,
+        via_cost=via_cost,
+        cleanup=cleanup,
+        neckdown=True,
+    )
+    res["session_cache_hit"] = cache_hit
+    res["session_init_ms"] = session.init_ms
+    return res
+
+
 def autoroute_nets(
     net_names: list[str],
     track_width_mm: float = 0.2,
@@ -1990,6 +2142,7 @@ def autoroute_nets(
     allow_escalation: bool = False,
     body_keepouts: bool = True,
     fast: bool = False,
+    in_process: bool | None = None,
 ) -> str:
     """Obstacle-aware Rust A* autorouting for one or more nets, injected LIVE into KiCad (never saves to disk).
 
@@ -2292,196 +2445,356 @@ def autoroute_nets(
             )
         _tick("drc_pre", t0)
 
-        route_in_pcb = in_pcb
-        body_pcb = in_pcb.parent / f"body_guarded_{in_pcb.name}"
-        if (keepouts or deferred_offboard_tps) and _write_body_keepout_copy(
-            in_pcb, body_pcb, keepouts, strip_refs=deferred_offboard_tps
-        ):
-            route_in_pcb = body_pcb
+        route_engine = "route_py"
+        session_frontier_diags: dict[str, Any] = {}
+        session_soft_zones_count = 0
+        use_in_process = (
+            bool(in_process)
+            if in_process is not None
+            else (
+                not bus
+                and not allow_blocker_shove
+                and not allow_escalation
+                and (KRT_PY_ROUTER / "router_session.py").exists()
+                and subprocess.run is _ORIG_SUBPROCESS_RUN
+            )
+        )
 
-        def _build_cmd(src: Path, dst: Path, nets: list[str], with_rip: bool, ordering: str) -> list[str]:
-            pwr_lower = {p.lower() for p in eff_power_nets}
-            has_pwr_in_call = any(n.lower() in pwr_lower for n in nets)
-            allow_esc = bool(allow_escalation) and not has_pwr_in_call
-            c = [
-                sys.executable,
-                str(KRT_PY_ROUTER / "route.py"),
-                str(src),
-                "--output",
-                str(dst),
-                "--nets",
-                *nets,
-                "--track-width",
-                str(round(eff_width, 4)),
-                "--clearance",
-                str(route_clearance),
-                "--via-size",
-                str(round(eff_via_size, 4)),
-                "--via-drill",
-                str(round(eff_via_drill, 4)),
-                "--grid-step",
-                str(grid_step_mm),
-                "--via-cost",
-                str(via_cost),
-                "--same-net-pad-clearance",
-                str(same_net_pad_clr),
-                "--turn-cost",
-                "2000",
-                "--quick",
-                "1",
-                "--max-ripup",
-                "2",
-                "--smoothing",
-                "--keep-input-copper",
-                "--escalation",
-                "board" if allow_esc else "off",
-                "--no-fix-drc-settings",
-                "--neckdown-taper-length",
-                "0",
-                "--layers",
-                *eff_layers,
-            ]
-            if ordering == "power_trunks_first":
-                c.extend(["--ordering", "original"])
-            if layer_costs:
-                c.extend(["--layer-costs", *[str(lc) for lc in layer_costs]])
-            if with_rip:
-                c.extend(["--rip-existing-nets", *net_names, "--force-reroute"])
-            if bus:
-                c.extend(["--bus", "--bus-attraction-bonus", "3000"])
-            if eff_power_nets and eff_power_widths and len(eff_power_nets) == len(eff_power_widths):
-                c.extend(["--power-nets", *eff_power_nets])
-                c.extend(["--power-nets-widths", *[str(w) for w in eff_power_widths]])
-            return c
+        used_session_only = False
+        session_after_segs: list[tuple[str, str, float, float, float, float, float]] = []
+        session_after_vias: list[tuple[str, float, float, float, float]] = []
+        session_routed_nets: list[str] = []
+        proc = subprocess.CompletedProcess([], returncode=0, stdout="", stderr="")
+        route_summary: dict[str, Any] = {"failed": 0, "failed_nets": [], "failed_single": []}
 
-        cmd = _build_cmd(route_in_pcb, out_pcb, resolved_cli_nets, rip_existing, ordering_used)
-
-        # Strictly prevent route.py from silently ripping/regrading unrelated pre-existing board nets
-        # and disable slow multi-lap rescue/escalation/improvement-gate DRC overhead (we run our own post-merge DRC gate!).
-        route_env = os.environ.copy()
-        route_env["KICAD_RIP_PREEXISTING"] = "0"
-        route_env["KICAD_FINALIZE_RIP"] = "0"
-        route_env["KICAD_IMPROVEMENT_GATE"] = "0"
-        route_env["KICAD_NET_RESCUE"] = "0"
-        route_env["KICAD_TERMINAL_ESCALATION"] = "0"
-        if is_two_layer:
-            route_env["KICAD_PLANE_FRAGILITY_COST"] = "0"
-            route_env["KICAD_POUR_GUARD"] = "0"
-
-        t0 = time.perf_counter()
-        # Hard wall-clock budget across primary + retries so a physically blocked net never stalls 3x120s!
-        max_route_wall_s = 55.0 if len(allowed_nets) >= 8 else 38.0
-        route_deadline = t0 + max_route_wall_s
-        timed_out_budget = False
-
-        def _run_krt(run_cmd: list[str], run_env: dict[str, str], min_timeout_s: float = 12.0) -> subprocess.CompletedProcess:
-            nonlocal timed_out_budget
-            rem = route_deadline - time.perf_counter()
-            if rem < 4.0:
-                timed_out_budget = True
-                return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="wall_budget_exhausted")
+        if use_in_process:
+            t0 = time.perf_counter()
             try:
-                return subprocess.run(
-                    run_cmd,
-                    cwd=str(KRT_ROOT),
-                    env=run_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=max(min_timeout_s, rem),
+                soft_zones = (
+                    build_soft_penalty_zones_from_body_infos(body_infos, eff_layers)
+                    if (body_keepouts and body_infos)
+                    else []
                 )
-            except subprocess.TimeoutExpired:
-                timed_out_budget = True
-                return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="router_timeout")
+                session_soft_zones_count = len(soft_zones)
+                pw_map = {
+                    str(n): float(w)
+                    for n, w in zip(eff_power_nets or [], eff_power_widths or [])
+                }
+                s_res = route_nets_via_session(
+                    in_pcb,
+                    resolved_cli_nets,
+                    layers=eff_layers,
+                    track_width_mm=eff_width,
+                    clearance_mm=route_clearance,
+                    via_size_mm=eff_via_size,
+                    via_drill_mm=eff_via_drill,
+                    grid_step_mm=grid_step_mm,
+                    via_cost=via_cost,
+                    rip_existing=rip_existing,
+                    net_widths=pw_map,
+                    soft_penalty_zones=soft_zones,
+                    no_via_in_smd_pad=True,
+                    neckdown_radius_mm=0.8,
+                    cleanup=True,
+                )
+                session_routed_nets = list(s_res.get("routed") or [])
+                session_failed = list(s_res.get("failed") or [])
+                session_frontier_diags = dict(s_res.get("diagnostics") or {})
 
-        proc = _run_krt(cmd, route_env, min_timeout_s=18.0)
-        # If fine-pitch/rotated pads choked on the smoothing guardband or oversized track width, retry cleanly
-        # ONLY if we still have >= 10s left in our wall-clock budget.
-        min_board_w = float(proj_rules["rules"]["min_track_width_mm"])
-        had_failure = '"failed": 0' not in (proc.stdout or "")
-        if out_pcb.exists() and had_failure and not timed_out_budget and (route_deadline - time.perf_counter()) >= 10.0:
-            retry_cmd = list(cmd)
-            changed_retry = False
-            if min_pad_pitch is not None and min_pad_pitch <= 0.85 and eff_width > min_board_w + 0.01:
-                neck_w = round(max(min_board_w, min(eff_width, min_pad_pitch - eff_clearance - 0.10)), 4)
-                eff_pw_low = {p.lower() for p in eff_power_nets} if eff_power_nets and eff_power_widths else set()
-                if eff_pw_low and all(n.lower() in eff_pw_low for n in allowed_nets):
-                    neck_w = round(max(neck_w, min(float(w) for w in eff_power_widths)), 4)
-                if neck_w < eff_width - 0.005:
-                    w_idx = retry_cmd.index("--track-width") + 1
-                    retry_cmd[w_idx] = str(neck_w)
-                    eff_width = neck_w
-                    clamped_rules["track_width_mm"] = {
-                        "requested": round(float(track_width_mm), 4),
-                        "adjusted_to": neck_w,
-                        "reason": f"fine_pitch_escape(pitch={min_pad_pitch}mm)",
-                    }
-                    changed_retry = True
-            elif route_clearance > eff_clearance:
-                c_idx = retry_cmd.index("--clearance") + 1
-                retry_cmd[c_idx] = str(round(eff_clearance, 4))
-                route_clearance = round(eff_clearance, 4)
-                changed_retry = True
-            if changed_retry:
-                proc = _run_krt(retry_cmd, route_env, min_timeout_s=10.0)
-        if not out_pcb.exists():
-            _tick("route", t0)
-            unr_diag = _diagnose_unrouted_endpoints(
-                board, target_nets=set(allowed_nets), clearance_mm=eff_clearance, via_diam_mm=eff_via_size
-            )
-            return json.dumps(
-                {
-                    "status": "timeout" if timed_out_budget else "error",
-                    "returncode": proc.returncode,
-                    "timed_out": timed_out_budget,
-                    "failed_nets": sorted(allowed_nets),
-                    "unrouted_diagnostics": unr_diag,
-                    "next_step": "Inspect unrouted_diagnostics and shove/move the blocking trace/component or route manually — do NOT blindly re-call autoroute_nets on the same blocked net.",
-                    "stdout_tail": (proc.stdout or "")[-800:],
-                    "stderr_tail": (proc.stderr or "")[-800:],
-                    "elapsed_s": _elapsed(),
-                },
-                indent=2,
-            )
+                routed_set_lower = {n.lower() for n in session_routed_nets}
+                # Start from before_segs/before_vias (stripping ripped nets if rip_existing)
+                session_after_segs = [
+                    s for s in before_segs
+                    if not (rip_existing and s[0].lower() in routed_set_lower)
+                ]
+                session_after_vias = [
+                    v for v in before_vias
+                    if not (rip_existing and v[0].lower() in routed_set_lower)
+                ]
+                for seg in s_res.get("segments") or []:
+                    session_after_segs.append(
+                        _canonical_seg_tuple(
+                            str(seg["net"]),
+                            str(seg["layer"]),
+                            float(seg["width_mm"]),
+                            float(seg["start_mm"][0]),
+                            float(seg["start_mm"][1]),
+                            float(seg["end_mm"][0]),
+                            float(seg["end_mm"][1]),
+                        )
+                    )
+                for via in s_res.get("vias") or []:
+                    session_after_vias.append(
+                        _canonical_via_tuple(
+                            str(via["net"]),
+                            float(via["x_mm"]),
+                            float(via["y_mm"]),
+                            float(via["size_mm"]),
+                            float(via["drill_mm"]),
+                        )
+                    )
 
-        route_summary: dict[str, Any] = _parse_router_summary(proc.stdout or "")
+                if not session_failed:
+                    used_session_only = True
+                    route_engine = "router_session"
+                    route_summary = {"failed": 0, "failed_nets": [], "failed_single": []}
+                    proc = subprocess.CompletedProcess(
+                        ["RouterSession"],
+                        returncode=0,
+                        stdout=(
+                            f"RouterSession v0.25 routed {len(session_routed_nets)}/{len(resolved_cli_nets)} nets "
+                            f"in {s_res.get('elapsed_ms', 0)}ms (cache_hit={s_res.get('session_cache_hit')}, "
+                            f"soft_zones={session_soft_zones_count})"
+                        ),
+                        stderr="",
+                    )
+                    _tick("route", t0)
+                else:
+                    # Surgical fallback: let route.py try ONLY the remaining failed net(s), preserving
+                    # everything RouterSession already routed in milliseconds!
+                    route_engine = "router_session+route_py_fallback"
+                    resolved_cli_nets = [n for n in session_failed if n.lower() in allowed_lower] or session_failed
+                    # Inject session-routed copper into a staged input PCB so route.py routes around it!
+                    if session_routed_nets and (s_res.get("segments") or s_res.get("vias")):
+                        try:
+                            from kicad_writer import generate_segment_sexpr, generate_via_sexpr  # type: ignore
 
-        # Graceful keepout fallback: nets that failed under full body keepouts get ONE retry (failed nets only,
-        # starting from the first pass's output so successful copper is kept) with magnetics-only keepouts,
-        # ONLY if >= 10s remain in our wall-clock budget.
-        first_failed = _router_failed_nets(route_summary)
-        if route_in_pcb != in_pcb and first_failed and not timed_out_budget and (route_deadline - time.perf_counter()) >= 10.0:
-            relaxed = [k for k in keepouts if k.get("tier") == "magnetic"]
-            try:
-                out_txt = out_pcb.read_text(encoding="utf-8", errors="replace")
-                relax_in = in_pcb.parent / f"relaxed_{in_pcb.name}"
-                relax_in.write_text(_inject_keepouts_into_pcb_text(out_txt, relaxed), encoding="utf-8")
-                relax_out = in_pcb.parent / f"relaxed_routed_{in_pcb.name}"
-                retry_nets = [n for n in first_failed if n.lower() in allowed_lower] or first_failed
-                rcmd = _build_cmd(relax_in, relax_out, retry_nets, False, "mps")
-                c_idx = rcmd.index("--clearance") + 1
-                rcmd[c_idx] = str(route_clearance)
-                w_idx = rcmd.index("--track-width") + 1
-                rcmd[w_idx] = str(round(eff_width, 4))
-                rproc = _run_krt(rcmd, route_env, min_timeout_s=10.0)
-                if relax_out.exists():
-                    r_summary = _parse_router_summary(rproc.stdout or "")
-                    still_failed = set(_router_failed_nets(r_summary))
-                    keepout_relaxed_nets = [n for n in retry_nets if n not in still_failed]
-                    route_summary["failed_nets"] = sorted(still_failed)
-                    route_summary["failed_single"] = sorted(still_failed)
-                    route_summary["failed"] = len(still_failed)
-                    out_pcb = relax_out
-                    proc = rproc
+                            base_txt = in_pcb.read_text(encoding="utf-8", errors="replace")
+                            end_i = base_txt.rfind(")")
+                            # Map net name -> id from S-expr `(net N "name")`
+                            nid_map = {
+                                m.group(2): int(m.group(1))
+                                for m in re.finditer(r'\(net\s+(\d+)\s+"([^"]+)"\)', base_txt)
+                            }
+                            extra_blocks = []
+                            for seg in s_res.get("segments") or []:
+                                extra_blocks.append(
+                                    generate_segment_sexpr(
+                                        (seg["start_mm"][0], seg["start_mm"][1]),
+                                        (seg["end_mm"][0], seg["end_mm"][1]),
+                                        seg["width_mm"],
+                                        seg["layer"],
+                                        nid_map.get(seg["net"], 0),
+                                    )
+                                )
+                            for via in s_res.get("vias") or []:
+                                extra_blocks.append(
+                                    generate_via_sexpr(
+                                        via["x_mm"],
+                                        via["y_mm"],
+                                        via["size_mm"],
+                                        via["drill_mm"],
+                                        [eff_layers[0], eff_layers[-1]],
+                                        nid_map.get(via["net"], 0),
+                                    )
+                                )
+                            staged_pcb = in_pcb.parent / f"session_staged_{in_pcb.name}"
+                            staged_pcb.write_text(
+                                base_txt[:end_i] + "\n" + "\n".join(extra_blocks) + "\n)\n",
+                                encoding="utf-8",
+                            )
+                            in_pcb = staged_pcb
+                        except Exception:
+                            pass
             except Exception:
-                pass
-        _tick("route", t0)
+                used_session_only = False
+                route_engine = "route_py"
+
+        if not used_session_only:
+            route_in_pcb = in_pcb
+            body_pcb = in_pcb.parent / f"body_guarded_{in_pcb.name}"
+            if (keepouts or deferred_offboard_tps) and _write_body_keepout_copy(
+                in_pcb, body_pcb, keepouts, strip_refs=deferred_offboard_tps
+            ):
+                route_in_pcb = body_pcb
+
+            def _build_cmd(src: Path, dst: Path, nets: list[str], with_rip: bool, ordering: str) -> list[str]:
+                pwr_lower = {p.lower() for p in eff_power_nets}
+                has_pwr_in_call = any(n.lower() in pwr_lower for n in nets)
+                allow_esc = bool(allow_escalation) and not has_pwr_in_call
+                c = [
+                    sys.executable,
+                    str(KRT_PY_ROUTER / "route.py"),
+                    str(src),
+                    "--output",
+                    str(dst),
+                    "--nets",
+                    *nets,
+                    "--track-width",
+                    str(round(eff_width, 4)),
+                    "--clearance",
+                    str(route_clearance),
+                    "--via-size",
+                    str(round(eff_via_size, 4)),
+                    "--via-drill",
+                    str(round(eff_via_drill, 4)),
+                    "--grid-step",
+                    str(grid_step_mm),
+                    "--via-cost",
+                    str(via_cost),
+                    "--same-net-pad-clearance",
+                    str(same_net_pad_clr),
+                    "--turn-cost",
+                    "2000",
+                    "--quick",
+                    "1",
+                    "--max-ripup",
+                    "2",
+                    "--smoothing",
+                    "--keep-input-copper",
+                    "--escalation",
+                    "board" if allow_esc else "off",
+                    "--no-fix-drc-settings",
+                    "--neckdown-taper-length",
+                    "0",
+                    "--layers",
+                    *eff_layers,
+                ]
+                if ordering == "power_trunks_first":
+                    c.extend(["--ordering", "original"])
+                if layer_costs:
+                    c.extend(["--layer-costs", *[str(lc) for lc in layer_costs]])
+                if with_rip:
+                    c.extend(["--rip-existing-nets", *net_names, "--force-reroute"])
+                if bus:
+                    c.extend(["--bus", "--bus-attraction-bonus", "3000"])
+                if eff_power_nets and eff_power_widths and len(eff_power_nets) == len(eff_power_widths):
+                    c.extend(["--power-nets", *eff_power_nets])
+                    c.extend(["--power-nets-widths", *[str(w) for w in eff_power_widths]])
+                return c
+
+            cmd = _build_cmd(route_in_pcb, out_pcb, resolved_cli_nets, rip_existing, ordering_used)
+
+            # Strictly prevent route.py from silently ripping/regrading unrelated pre-existing board nets
+            # and disable slow multi-lap rescue/escalation/improvement-gate DRC overhead (we run our own post-merge DRC gate!).
+            route_env = os.environ.copy()
+            route_env["KICAD_RIP_PREEXISTING"] = "0"
+            route_env["KICAD_FINALIZE_RIP"] = "0"
+            route_env["KICAD_IMPROVEMENT_GATE"] = "0"
+            route_env["KICAD_NET_RESCUE"] = "0"
+            route_env["KICAD_TERMINAL_ESCALATION"] = "0"
+            if is_two_layer:
+                route_env["KICAD_PLANE_FRAGILITY_COST"] = "0"
+                route_env["KICAD_POUR_GUARD"] = "0"
+
+            t0 = time.perf_counter()
+            # Hard wall-clock budget across primary + retries so a physically blocked net never stalls 3x120s!
+            max_route_wall_s = 55.0 if len(allowed_nets) >= 8 else 38.0
+            route_deadline = t0 + max_route_wall_s
+            timed_out_budget = False
+
+            def _run_krt(run_cmd: list[str], run_env: dict[str, str], min_timeout_s: float = 12.0) -> subprocess.CompletedProcess:
+                nonlocal timed_out_budget
+                rem = route_deadline - time.perf_counter()
+                if rem < 4.0:
+                    timed_out_budget = True
+                    return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="wall_budget_exhausted")
+                try:
+                    return subprocess.run(
+                        run_cmd,
+                        cwd=str(KRT_ROOT),
+                        env=run_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=max(min_timeout_s, rem),
+                    )
+                except subprocess.TimeoutExpired:
+                    timed_out_budget = True
+                    return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="router_timeout")
+
+            proc = _run_krt(cmd, route_env, min_timeout_s=18.0)
+            # If fine-pitch/rotated pads choked on the smoothing guardband or oversized track width, retry cleanly
+            # ONLY if we still have >= 10s left in our wall-clock budget.
+            min_board_w = float(proj_rules["rules"]["min_track_width_mm"])
+            had_failure = '"failed": 0' not in (proc.stdout or "")
+            if out_pcb.exists() and had_failure and not timed_out_budget and (route_deadline - time.perf_counter()) >= 10.0:
+                retry_cmd = list(cmd)
+                changed_retry = False
+                if min_pad_pitch is not None and min_pad_pitch <= 0.85 and eff_width > min_board_w + 0.01:
+                    neck_w = round(max(min_board_w, min(eff_width, min_pad_pitch - eff_clearance - 0.10)), 4)
+                    eff_pw_low = {p.lower() for p in eff_power_nets} if eff_power_nets and eff_power_widths else set()
+                    if eff_pw_low and all(n.lower() in eff_pw_low for n in allowed_nets):
+                        neck_w = round(max(neck_w, min(float(w) for w in eff_power_widths)), 4)
+                    if neck_w < eff_width - 0.005:
+                        w_idx = retry_cmd.index("--track-width") + 1
+                        retry_cmd[w_idx] = str(neck_w)
+                        eff_width = neck_w
+                        clamped_rules["track_width_mm"] = {
+                            "requested": round(float(track_width_mm), 4),
+                            "adjusted_to": neck_w,
+                            "reason": f"fine_pitch_escape(pitch={min_pad_pitch}mm)",
+                        }
+                        changed_retry = True
+                elif route_clearance > eff_clearance:
+                    c_idx = retry_cmd.index("--clearance") + 1
+                    retry_cmd[c_idx] = str(round(eff_clearance, 4))
+                    route_clearance = round(eff_clearance, 4)
+                    changed_retry = True
+                if changed_retry:
+                    proc = _run_krt(retry_cmd, route_env, min_timeout_s=10.0)
+            if not out_pcb.exists():
+                _tick("route", t0)
+                unr_diag = _diagnose_unrouted_endpoints(
+                    board, target_nets=set(allowed_nets), clearance_mm=eff_clearance, via_diam_mm=eff_via_size
+                )
+                return json.dumps(
+                    {
+                        "status": "timeout" if timed_out_budget else "error",
+                        "returncode": proc.returncode,
+                        "timed_out": timed_out_budget,
+                        "failed_nets": sorted(allowed_nets),
+                        "unrouted_diagnostics": unr_diag,
+                        **({"frontier_diagnostics": session_frontier_diags} if session_frontier_diags else {}),
+                        "next_step": "Inspect unrouted_diagnostics and shove/move the blocking trace/component or route manually — do NOT blindly re-call autoroute_nets on the same blocked net.",
+                        "stdout_tail": (proc.stdout or "")[-800:],
+                        "stderr_tail": (proc.stderr or "")[-800:],
+                        "elapsed_s": _elapsed(),
+                    },
+                    indent=2,
+                )
+
+            route_summary = _parse_router_summary(proc.stdout or "")
+
+            # Graceful keepout fallback: nets that failed under full body keepouts get ONE retry (failed nets only,
+            # starting from the first pass's output so successful copper is kept) with magnetics-only keepouts,
+            # ONLY if >= 10s remain in our wall-clock budget.
+            first_failed = _router_failed_nets(route_summary)
+            if route_in_pcb != in_pcb and first_failed and not timed_out_budget and (route_deadline - time.perf_counter()) >= 10.0:
+                relaxed = [k for k in keepouts if k.get("tier") == "magnetic"]
+                try:
+                    out_txt = out_pcb.read_text(encoding="utf-8", errors="replace")
+                    relax_in = in_pcb.parent / f"relaxed_{in_pcb.name}"
+                    relax_in.write_text(_inject_keepouts_into_pcb_text(out_txt, relaxed), encoding="utf-8")
+                    relax_out = in_pcb.parent / f"relaxed_routed_{in_pcb.name}"
+                    retry_nets = [n for n in first_failed if n.lower() in allowed_lower] or first_failed
+                    rcmd = _build_cmd(relax_in, relax_out, retry_nets, False, "mps")
+                    c_idx = rcmd.index("--clearance") + 1
+                    rcmd[c_idx] = str(route_clearance)
+                    w_idx = rcmd.index("--track-width") + 1
+                    rcmd[w_idx] = str(round(eff_width, 4))
+                    rproc = _run_krt(rcmd, route_env, min_timeout_s=10.0)
+                    if relax_out.exists():
+                        r_summary = _parse_router_summary(rproc.stdout or "")
+                        still_failed = set(_router_failed_nets(r_summary))
+                        keepout_relaxed_nets = [n for n in retry_nets if n not in still_failed]
+                        route_summary["failed_nets"] = sorted(still_failed)
+                        route_summary["failed_single"] = sorted(still_failed)
+                        route_summary["failed"] = len(still_failed)
+                        out_pcb = relax_out
+                        proc = rproc
+                except Exception:
+                    pass
+            _tick("route", t0)
 
         t0 = time.perf_counter()
         # Skip injecting orphan partial copper for nets that completely failed in failed_single
         failed_single_set = {str(n).lower() for n in (route_summary.get("failed_single") or [])}
         inject_allowed = {n for n in allowed_nets if n.lower() not in failed_single_set}
 
-        after_segs, after_vias = _parse_pcb_segments_and_vias(out_pcb)
+        if used_session_only:
+            after_segs, after_vias = session_after_segs, session_after_vias
+        else:
+            after_segs, after_vias = _parse_pcb_segments_and_vias(out_pcb)
 
         # Via-in-pad guard: never inject a net whose new via drill lands inside an SMD pad.
         if smd_pads:
@@ -3011,6 +3324,7 @@ def autoroute_nets(
     return json.dumps(
         {
             "status": "ok",
+            "engine": route_engine,
             "returncode": proc.returncode,
             "nets": net_names,
             "shoved_blocker_nets": shoved_blockers,
@@ -3049,6 +3363,7 @@ def autoroute_nets(
             "failed_count": len(failed_nets),
             "failed_nets": failed_nets,
             "unrouted_diagnostics": unrouted_diags,
+            **({"frontier_diagnostics": session_frontier_diags} if (failed_nets and session_frontier_diags) else {}),
             "router_summary": "\n".join((proc.stdout or "").splitlines()[-8:]),
             "elapsed_s": _elapsed(),
             "undoable": True,

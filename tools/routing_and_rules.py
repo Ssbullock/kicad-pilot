@@ -16,6 +16,15 @@ from kipy.util.units import from_mm, to_mm
 from tools.ipc_client import connect, fp_by_ref, live_commit, resolve_layer, resolve_net, uv_to_mm
 
 
+def _item_id_str(item: Any) -> str:
+    """Return stable string UUID for a KiCad board item (Track, ArcTrack, Via, etc.)."""
+    raw = getattr(item, "id", None)
+    if raw is None:
+        return ""
+    val = getattr(raw, "value", raw)
+    return str(val) if val is not None else ""
+
+
 def get_net_classes() -> str:
     """List all NetClass rules on the live KiCad project (track width, clearance, via sizes, diff-pair rules)."""
     _, board = connect()
@@ -41,7 +50,7 @@ def get_net_classes() -> str:
         bundle = load_project_rules_dict(board)
         for nc_name, nc_data in (bundle.get("netclasses") or {}).items():
             out.append({"name": nc_name, **nc_data})
-    return json.dumps({"net_classes": out}, indent=2)
+    return json.dumps({"net_classes": out}, separators=(",", ":"))
 
 
 _NC_FIELD_MAP: tuple[tuple[str, str], ...] = (
@@ -235,7 +244,7 @@ def set_net_class(
     dups = find_duplicate_netclasses(list(existing.keys()))
     if dups:
         resp["existing_duplicate_classes"] = dups
-    return json.dumps(resp, indent=2)
+    return json.dumps(resp, separators=(",", ":"))
 
 
 def set_net_classes(classes: list[dict[str, Any]]) -> str:
@@ -314,7 +323,7 @@ def set_net_classes(classes: list[dict[str, Any]]) -> str:
         resp["note"] = "Pre-existing near-duplicate NetClasses detected; updates were applied to the first fuzzy match."
     if errors:
         resp["errors"] = errors
-    return json.dumps(resp, indent=2)
+    return json.dumps(resp, separators=(",", ":"))
 
 
 def get_tracks_and_vias(
@@ -324,7 +333,8 @@ def get_tracks_and_vias(
     focus_ref: str = "",
     radius_mm: float = 15.0,
     box_mm: list[float] | None = None,
-    limit: int = 100,
+    limit: int = 40,
+    summary_only: bool = False,
 ) -> str:
     """Inspect tracks and vias on the live board, filtered by net substring, layer, spatial box_mm/focus_ref, or selection.
 
@@ -335,7 +345,8 @@ def get_tracks_and_vias(
         focus_ref: Optional footprint reference to filter tracks/vias within `radius_mm` around it.
         radius_mm: Half-width in mm around `focus_ref` (default 15.0 mm).
         box_mm: Optional explicit [x0, y0, x1, y1] mm spatial filter (overrides focus_ref).
-        limit: Maximum number of sample tracks/vias returned (default 100).
+        limit: Maximum number of sample tracks/vias returned (default 40).
+        summary_only: If True, return only aggregate track/via counts, total length, widths, and layers without sample lists.
     """
     _, board = connect()
     q = net_query.strip().lower()
@@ -397,9 +408,10 @@ def get_tracks_and_vias(
         widths.add(w_mm)
         lname = board.get_layer_name(t.layer)
         layers.add(lname)
-        if len(sample_tracks) < cap:
+        if not summary_only and len(sample_tracks) < cap:
             sample_tracks.append(
                 {
+                    "id": _item_id_str(t),
                     "net": t.net.name if t.net else "",
                     "layer": lname,
                     "width_mm": w_mm,
@@ -409,35 +421,37 @@ def get_tracks_and_vias(
                 }
             )
 
-    sample_vias = [
-        {
-            "net": v.net.name if v.net else "",
-            "x_mm": round(to_mm(v.position.x), 3),
-            "y_mm": round(to_mm(v.position.y), 3),
-            "diameter_mm": round(to_mm(v.diameter), 3),
-            "drill_mm": round(to_mm(v.drill_diameter), 3),
-        }
-        for v in vias[:cap]
-    ]
-
-    return json.dumps(
-        {
-            "filter": {
-                "net_query": net_query,
-                "layer": layer or None,
-                "box_mm": [round(c, 2) for c in rect_mm] if rect_mm else None,
-                "selected_only": selected_only,
-            },
-            "track_count": len(tracks),
-            "via_count": len(vias),
-            "total_track_length_mm": round(total_len_mm, 3),
-            "widths_mm": sorted(widths),
-            "layers": sorted(layers),
-            "tracks_sample": sample_tracks,
-            "vias_sample": sample_vias,
+    payload: dict[str, Any] = {
+        "filter": {
+            "net_query": net_query,
+            "layer": layer or None,
+            "box_mm": [round(c, 2) for c in rect_mm] if rect_mm else None,
+            "selected_only": selected_only,
         },
-        indent=2,
-    )
+        "track_count": len(tracks),
+        "via_count": len(vias),
+        "total_track_length_mm": round(total_len_mm, 3),
+        "widths_mm": sorted(widths),
+        "layers": sorted(layers),
+    }
+    if summary_only:
+        payload["summary_only"] = True
+    else:
+        sample_vias = [
+            {
+                "id": _item_id_str(v),
+                "net": v.net.name if v.net else "",
+                "x_mm": round(to_mm(v.position.x), 3),
+                "y_mm": round(to_mm(v.position.y), 3),
+                "diameter_mm": round(to_mm(v.diameter), 3),
+                "drill_mm": round(to_mm(v.drill_diameter), 3),
+            }
+            for v in vias[:cap]
+        ]
+        payload["tracks_sample"] = sample_tracks
+        payload["vias_sample"] = sample_vias
+
+    return json.dumps(payload, separators=(",", ":"))
 
 
 def resize_net_tracks_and_vias(
@@ -533,7 +547,7 @@ def resize_net_tracks_and_vias(
             "zones_refilled": zones_refilled,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -806,7 +820,7 @@ def route_net_segments(
                 "copper_collisions": collisions,
                 "undoable": False,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     with live_commit(board, f"KiCad Pilot: route {len(tracks)} segments on {net.name}"):
@@ -827,7 +841,7 @@ def route_net_segments(
             f"WARNING: {len(collisions)} drawn segment(s) collide with foreign copper on {layer}! "
             f"Inspect `copper_collisions` and reroute or hop layers via a via."
         )
-    return json.dumps(resp, indent=2)
+    return json.dumps(resp, separators=(",", ":"))
 
 
 def add_vias(
@@ -1097,7 +1111,7 @@ def add_vias(
                 "rejected_via_in_pad": rejected_via_in_pad,
                 "undoable": False,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     positions_mm = vip_kept_positions
@@ -1112,7 +1126,7 @@ def add_vias(
                 "rejected_via_in_pad": rejected_via_in_pad,
                 "undoable": False,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     vias = []
@@ -1158,7 +1172,7 @@ def add_vias(
             f"WARNING: {len(collisions)} via collision(s) and {len(net_hijack_warnings)} net reassignment(s) detected! "
             f"Delete and reposition the offending via(s) into a clear multi-layer site."
         )
-    return json.dumps(resp, indent=2)
+    return json.dumps(resp, separators=(",", ":"))
 
 
 def push_tracks_and_vias(
@@ -1167,33 +1181,40 @@ def push_tracks_and_vias(
     net_name: str = "",
     selected_only: bool = True,
     tolerance_mm: float = 0.05,
+    item_ids: list[str] | None = None,
 ) -> str:
-    """Push/shift selected (or net-matched) tracks and vias by (dx_mm, dy_mm) while keeping connected neighbor segments attached.
+    """Push/shift selected, item-ID-addressed, or net-matched tracks and vias by (dx_mm, dy_mm) while keeping connected neighbor segments attached.
 
     Args:
         dx_mm: Horizontal push distance in mm.
         dy_mm: Vertical push distance in mm (negative = UP in KiCad).
         net_name: Optional net filter when selected_only=False.
-        selected_only: If True (default), push the tracks/vias currently selected in KiCad.
+        selected_only: If True (default), push the tracks/vias currently selected in KiCad (ignored when `item_ids` is provided).
         tolerance_mm: Endpoint-matching tolerance to keep adjacent tracks connected (default 0.05 mm).
+        item_ids: Optional list of exact track/via UUIDs (from `get_tracks_and_vias`) for surgical pushing without touching the rest of the net.
     """
     _, board = connect()
     all_tracks = list(board.get_tracks())
     all_vias = list(board.get_vias())
 
-    if selected_only:
+    id_set = {str(i).strip() for i in (item_ids or []) if str(i).strip()}
+    if id_set:
+        target_tracks = [t for t in all_tracks if _item_id_str(t) in id_set]
+        target_vias = [v for v in all_vias if _item_id_str(v) in id_set]
+        target_ids = {_item_id_str(t) for t in target_tracks} | {_item_id_str(v) for v in target_vias}
+    elif selected_only:
         sel = board.get_selection()
-        target_ids = {x.id.value for x in sel if isinstance(x, (Track, Via))}
-        target_tracks = [t for t in all_tracks if t.id.value in target_ids]
-        target_vias = [v for v in all_vias if v.id.value in target_ids]
+        target_ids = {_item_id_str(x) for x in sel if isinstance(x, (Track, ArcTrack, Via))}
+        target_tracks = [t for t in all_tracks if _item_id_str(t) in target_ids]
+        target_vias = [v for v in all_vias if _item_id_str(v) in target_ids]
     else:
         q = net_name.strip().lower()
         target_tracks = [t for t in all_tracks if t.net and t.net.name.lower() == q]
         target_vias = [v for v in all_vias if v.net and v.net.name.lower() == q]
-        target_ids = {t.id.value for t in target_tracks} | {v.id.value for v in target_vias}
+        target_ids = {_item_id_str(t) for t in target_tracks} | {_item_id_str(v) for v in target_vias}
 
     if not target_tracks and not target_vias:
-        return json.dumps({"status": "no_op", "note": "No selected or matching tracks/vias to push."})
+        return json.dumps({"status": "no_op", "note": "No selected or matching tracks/vias to push."}, separators=(",", ":"))
 
     # Record old endpoint coordinates so connected neighbor segments stay attached
     moved_points: list[tuple[float, float, str]] = []
@@ -1222,7 +1243,7 @@ def push_tracks_and_vias(
 
     rubberbanded = []
     for t in all_tracks:
-        if t.id.value in target_ids:
+        if _item_id_str(t) in target_ids:
             continue
         tnet = t.net.name if t.net else ""
         sx, sy = to_mm(t.start.x), to_mm(t.start.y)
@@ -1250,7 +1271,7 @@ def push_tracks_and_vias(
             "delta_mm": [dx_mm, dy_mm],
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1274,7 +1295,7 @@ def measure_net_length(net_names: list[str]) -> str:
             "segment_count": len(ntracks),
             "via_count": len(nvias),
         }
-    return json.dumps({"measurements": results}, indent=2)
+    return json.dumps({"measurements": results}, separators=(",", ":"))
 
 
 def check_diff_pair_skew(positive_net: str, negative_net: str, max_skew_mm: float = 0.5) -> str:
@@ -1299,7 +1320,7 @@ def check_diff_pair_skew(positive_net: str, negative_net: str, max_skew_mm: floa
             "max_skew_mm": max_skew_mm,
             "shorter_leg": shorter if skew > 0 else "matched",
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1343,7 +1364,7 @@ def apply_teardrops(enabled: bool = True, selected_only: bool = False, refill_zo
             "zones_refilled": zones_refilled,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1446,7 +1467,7 @@ def round_tracks(net_name: str = "", selected_only: bool = True, fillet_mm: floa
         board.update_items(updated_tracks)
         board.create_items(arcs)
 
-    return json.dumps({"status": "ok", "corners_rounded": len(arcs), "undoable": True}, indent=2)
+    return json.dumps({"status": "ok", "corners_rounded": len(arcs), "undoable": True}, separators=(",", ":"))
 
 
 def delete_tracks_and_vias(
@@ -1458,10 +1479,11 @@ def delete_tracks_and_vias(
     require_both_endpoints: bool = False,
     include_tracks: bool = True,
     include_vias: bool = True,
+    item_ids: list[str] | None = None,
 ) -> str:
     """Delete (rip up) tracks and/or vias on the live KiCad board in a single Cmd+Z commit.
 
-    Provide at least one filter (net_names, selected_only=True, box_mm, or box_uv) to avoid wiping the whole board.
+    Provide at least one filter (item_ids, net_names, selected_only=True, box_mm, or box_uv) to avoid wiping the whole board.
 
     Args:
         net_names: List of net names to rip up (case-insensitive exact match, e.g. ['Dosing_2', '3V3']).
@@ -1472,13 +1494,16 @@ def delete_tracks_and_vias(
         require_both_endpoints: If True, delete a track only when BOTH endpoints lie inside the box (default False).
         include_tracks: Delete matching straight & arc tracks (default True).
         include_vias: Delete matching vias (default True).
+        item_ids: Optional list of exact track/via UUIDs (from `get_tracks_and_vias`) to delete surgically.
     """
-    if not selected_only and not net_names and not box_uv and not box_mm:
+    id_set = {str(i).strip() for i in (item_ids or []) if str(i).strip()}
+    if not selected_only and not net_names and not box_uv and not box_mm and not id_set:
         return json.dumps(
             {
                 "status": "error",
-                "error": "Safety check: pass net_names, selected_only=True, box_mm, or box_uv to specify which tracks/vias to delete.",
-            }
+                "error": "Safety check: pass item_ids, net_names, selected_only=True, box_mm, or box_uv to specify which tracks/vias to delete.",
+            },
+            separators=(",", ":"),
         )
 
     _, board = connect()
@@ -1517,6 +1542,8 @@ def delete_tracks_and_vias(
 
     if include_tracks:
         for t in tracks:
+            if id_set and _item_id_str(t) not in id_set:
+                continue
             if net_set and (not t.net or t.net.name.lower() not in net_set):
                 continue
             if layer_id is not None and t.layer != layer_id:
@@ -1532,6 +1559,8 @@ def delete_tracks_and_vias(
 
     if include_vias:
         for v in vias:
+            if id_set and _item_id_str(v) not in id_set:
+                continue
             if net_set and (not v.net or v.net.name.lower() not in net_set):
                 continue
             if rect_mm is not None:
@@ -1542,7 +1571,7 @@ def delete_tracks_and_vias(
             del_vias += 1
 
     if not to_delete:
-        return json.dumps({"status": "no_op", "note": "No matching tracks or vias found to delete."})
+        return json.dumps({"status": "no_op", "note": "No matching tracks or vias found to delete."}, separators=(",", ":"))
 
     with live_commit(board, f"KiCad Pilot: delete {del_tracks} tracks & {del_vias} vias"):
         board.remove_items(to_delete)
@@ -1554,7 +1583,7 @@ def delete_tracks_and_vias(
             "vias_deleted": del_vias,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1663,6 +1692,36 @@ def seg_to_obb_dist(
     return min(_ss((ax, ay), (bx, by), e0, e1) for e0, e1 in b_edges)
 
 
+def _seg_seg_dist_and_closest(
+    a0: tuple[float, float],
+    a1: tuple[float, float],
+    b0: tuple[float, float],
+    b1: tuple[float, float],
+) -> tuple[float, float, float]:
+    """Return (distance_mm, closest_b_x_mm, closest_b_y_mm) between segments a0->a1 and b0->b1."""
+    ax, ay = a1[0] - a0[0], a1[1] - a0[1]
+    bx, by = b1[0] - b0[0], b1[1] - b0[1]
+    denom = ax * by - ay * bx
+    if abs(denom) > 1e-12:
+        dx, dy = b0[0] - a0[0], b0[1] - a0[1]
+        t = (dx * by - dy * bx) / denom
+        u = (dx * ay - dy * ax) / denom
+        if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0:
+            return (0.0, b0[0] + u * bx, b0[1] + u * by)
+    # Non-intersecting: minimum distance occurs at one of the 4 endpoint-to-segment pairs
+    d1, ox1, oy1 = _pt_seg_closest(a0[0], a0[1], b0[0], b0[1], b1[0], b1[1])
+    d2, ox2, oy2 = _pt_seg_closest(a1[0], a1[1], b0[0], b0[1], b1[0], b1[1])
+    d3, _, _ = _pt_seg_closest(b0[0], b0[1], a0[0], a0[1], a1[0], a1[1])
+    d4, _, _ = _pt_seg_closest(b1[0], b1[1], a0[0], a0[1], a1[0], a1[1])
+    candidates = [
+        (d1, ox1, oy1),
+        (d2, ox2, oy2),
+        (d3, b0[0], b0[1]),
+        (d4, b1[0], b1[1]),
+    ]
+    return min(candidates, key=lambda item: item[0])
+
+
 def route_segments_batch(
     routes: list[dict[str, Any]],
     vias: list[dict[str, Any]] | None = None,
@@ -1697,7 +1756,7 @@ def route_segments_batch(
     from tools.ipc_client import normalize_net_name
 
     if not routes and not vias:
-        return json.dumps({"status": "error", "error": "Provide at least one route in `routes` or via in `vias`."})
+        return json.dumps({"status": "error", "error": "Provide at least one route in `routes` or via in `vias`."}, separators=(",", ":"))
 
     _, board = connect()
     full_proj_rules = load_project_rules_dict(board)
@@ -1713,21 +1772,21 @@ def route_segments_batch(
             pair_clr[key] = max(float(clearance_mm or 0.0), net_pair_clearance_mm(full_proj_rules, na, nb))
         return pair_clr[key]
 
-    # Pre-resolve all nets & build track/via items
-    created_tracks: list[tuple[Track, str, int, float, float, float, float, float]] = []
-    created_vias: list[tuple[Via, str, float, float, float, float]] = []
+    # Pre-resolve all nets & build track/via items with (route_idx, seg_idx) tracking
+    created_tracks: list[tuple[Track, str, str, int, str, float, float, float, float, float, int, int]] = []
+    created_vias: list[tuple[Via, str, str, float, float, float, float, int, int]] = []
     errors: list[str] = []
 
-    for idx, r in enumerate(routes or []):
+    for r_idx, r in enumerate(routes or []):
         net_name = str(r.get("net_name", "")).strip()
         wpts = r.get("waypoints_mm") or []
         layer = str(r.get("layer") or "F.Cu")
         if len(wpts) < 2:
-            errors.append(f"route[{idx}]: needs >= 2 waypoints")
+            errors.append(f"route[{r_idx}]: needs >= 2 waypoints")
             continue
         net = resolve_net(board, net_name)
         if net is None:
-            errors.append(f"route[{idx}]: Net '{net_name}' not found on board.")
+            errors.append(f"route[{r_idx}]: Net '{net_name}' not found on board.")
             continue
         raw_w = r.get("width_mm")
         if raw_w is not None and float(raw_w) > 0:
@@ -1739,7 +1798,7 @@ def route_segments_batch(
         w = from_mm(width_mm)
         hw = width_mm * 0.5
         nk = normalize_net_name(net.name)
-        for p0, p1 in zip(wpts[:-1], wpts[1:]):
+        for s_idx, (p0, p1) in enumerate(zip(wpts[:-1], wpts[1:])):
             sx, sy, ex, ey = float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])
             tr = Track()
             tr.net = net
@@ -1747,9 +1806,9 @@ def route_segments_batch(
             tr.width = w
             tr.start = Vector2.from_xy_mm(sx, sy)
             tr.end = Vector2.from_xy_mm(ex, ey)
-            created_tracks.append((tr, nk, int(layer_id), sx, sy, ex, ey, hw))
+            created_tracks.append((tr, nk, net.name, int(layer_id), layer, sx, sy, ex, ey, hw, r_idx, s_idx))
 
-    for idx, vb in enumerate(vias or []):
+    for vb_idx, vb in enumerate(vias or []):
         net_name = str(vb.get("net_name", "")).strip()
         pts = vb.get("positions_mm")
         if not pts:
@@ -1758,16 +1817,16 @@ def route_segments_batch(
             elif "pos_mm" in vb and len(vb["pos_mm"]) == 2:
                 pts = [vb["pos_mm"]]
             else:
-                errors.append(f"vias[{idx}]: provide `positions_mm: [[x, y], ...]` or `x_mm`/`y_mm`.")
+                errors.append(f"vias[{vb_idx}]: provide `positions_mm: [[x, y], ...]` or `x_mm`/`y_mm`.")
                 continue
         dia = float(vb.get("diameter_mm") or 0.6)
         drill = float(vb.get("drill_mm") or 0.3)
         net = resolve_net(board, net_name)
         if net is None:
-            errors.append(f"vias[{idx}]: Net '{net_name}' not found on board.")
+            errors.append(f"vias[{vb_idx}]: Net '{net_name}' not found on board.")
             continue
         nk = normalize_net_name(net.name)
-        for pt in pts:
+        for p_idx, pt in enumerate(pts):
             vx, vy = float(pt[0]), float(pt[1])
             v = Via()
             v.type = ViaType.VT_THROUGH
@@ -1775,18 +1834,26 @@ def route_segments_batch(
             v.diameter = from_mm(dia)
             v.drill_diameter = from_mm(drill)
             v.net = net
-            created_vias.append((v, nk, vx, vy, dia * 0.5, drill * 0.5))
+            created_vias.append((v, nk, net.name, vx, vy, dia * 0.5, drill * 0.5, vb_idx, p_idx))
 
     if errors:
-        return json.dumps({"status": "error", "errors": errors}, indent=2)
+        return json.dumps({"status": "error", "errors": errors}, separators=(",", ":"))
 
     collisions: list[dict[str, Any]] = []
     if check_collisions:
         # Gather existing board copper once for the entire batch
+        def _board_layer_name(lid: int) -> str:
+            try:
+                return board.get_layer_name(lid)
+            except Exception:
+                return str(lid)
+
         ex_tracks = [
             (
                 normalize_net_name(t.net.name) if t.net and t.net.name else "",
+                t.net.name if t.net and t.net.name else "",
                 int(t.layer),
+                _board_layer_name(int(t.layer)),
                 to_mm(t.start.x),
                 to_mm(t.start.y),
                 to_mm(t.end.x),
@@ -1799,13 +1866,14 @@ def route_segments_batch(
         ex_vias = [
             (
                 normalize_net_name(v.net.name) if v.net and v.net.name else "",
+                v.net.name if v.net and v.net.name else "",
                 to_mm(v.position.x),
                 to_mm(v.position.y),
                 to_mm(v.diameter) * 0.5,
             )
             for v in board.get_vias()
         ]
-        ex_pads: list[tuple[str, str, str, int | None, float, float, float, float, float, float, bool]] = []
+        ex_pads: list[tuple[str, str, str, str, int | None, float, float, float, float, float, float, bool]] = []
         for fp in board.get_footprints():
             if not fp.definition:
                 continue
@@ -1813,7 +1881,8 @@ def route_segments_batch(
             fp_lyr = int(fp.layer)
             fp_deg = float(fp.orientation.degrees) if hasattr(fp.orientation, "degrees") else float(fp.orientation)
             for p in fp.definition.pads:
-                pn = normalize_net_name(p.net.name) if p.net and p.net.name else ""
+                pn_raw = p.net.name if p.net and p.net.name else ""
+                pn = normalize_net_name(pn_raw) if pn_raw else ""
                 ptype = getattr(getattr(p, "_proto", None), "type", None)
                 is_pth = ptype in (_PbPadType.PT_PTH, _PbPadType.PT_NPTH)
                 is_npth = ptype == _PbPadType.PT_NPTH
@@ -1831,63 +1900,299 @@ def route_segments_batch(
                     pass
                 p_ori = getattr(p, "orientation", None)
                 p_deg = float(p_ori.degrees) if (p_ori is not None and hasattr(p_ori, "degrees")) else fp_deg
-                ex_pads.append((pn, fref, str(p.number), None if is_pth else fp_lyr, px, py, max(hx, dr), max(hy, dr), dr, p_deg, is_npth))
+                ex_pads.append((pn, pn_raw, fref, str(p.number), None if is_pth else fp_lyr, px, py, max(hx, dr), max(hy, dr), dr, p_deg, is_npth))
 
-        for t_idx, (_tr, nk, lid, sx, sy, ex, ey, hw) in enumerate(created_tracks):
-            for tn, tlid, tsx, tsy, tex, tey, thw in ex_tracks:
+        for t_idx, (_tr, nk, raw_net, lid, lname, sx, sy, ex, ey, hw, r_idx, s_idx) in enumerate(created_tracks):
+            mx, my = 0.5 * (sx + ex), 0.5 * (sy + ey)
+            for tn, tn_raw, tlid, _tlname, tsx, tsy, tex, tey, thw in ex_tracks:
                 if tlid == lid and tn != nk:
-                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (tsx, tsy), (tex, tey), hw + thw + _clr(nk, tn)):
-                        collisions.append({"kind": "track_vs_track", "route_seg": t_idx, "net": nk, "blocker_net": tn})
+                    req = _clr(nk, tn)
+                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (tsx, tsy), (tex, tey), hw + thw + req):
+                        dist_c, ox, oy = _seg_seg_dist_and_closest((sx, sy), (ex, ey), (tsx, tsy), (tex, tey))
+                        gap = dist_c - (hw + thw)
+                        collisions.append(
+                            {
+                                "kind": "track_vs_track",
+                                "route_seg": t_idx,
+                                "route_idx": r_idx,
+                                "seg_idx": s_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": lname,
+                                "blocker_net": tn,
+                                "obstacle_type": "track",
+                                "obstacle_net": tn_raw,
+                                "obstacle_ref": None,
+                                "obstacle_xy_mm": [round(ox, 3), round(oy, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(req, 4),
+                                "clearance_deficit_mm": round(req - gap, 4),
+                            }
+                        )
                         break
-            for vn, ovx, ovy, ovr in ex_vias:
-                if vn != nk and _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) < (hw + ovr + _clr(nk, vn)):
-                    collisions.append({"kind": "track_vs_via", "route_seg": t_idx, "net": nk, "blocker_net": vn})
-                    break
-            for pn, fref, pnum, plid, px, py, hx, hy, dr, p_deg, is_npth in ex_pads:
+            for vn, vn_raw, ovx, ovy, ovr in ex_vias:
+                if vn != nk:
+                    req = _clr(nk, vn)
+                    gap = _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) - (hw + ovr)
+                    if gap < req:
+                        collisions.append(
+                            {
+                                "kind": "track_vs_via",
+                                "route_seg": t_idx,
+                                "route_idx": r_idx,
+                                "seg_idx": s_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": lname,
+                                "blocker_net": vn,
+                                "obstacle_type": "via",
+                                "obstacle_net": vn_raw,
+                                "obstacle_ref": None,
+                                "obstacle_xy_mm": [round(ovx, 3), round(ovy, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(req, 4),
+                                "clearance_deficit_mm": round(req - gap, 4),
+                            }
+                        )
+                        break
+            for pn, pn_raw, fref, pnum, plid, px, py, hx, hy, dr, p_deg, is_npth in ex_pads:
                 if plid is not None and plid != lid:
                     continue
                 if is_npth:
-                    if _pt_seg_dist(px, py, sx, sy, ex, ey) < (hw + dr + eff_hole_clr):
-                        collisions.append({"kind": "track_vs_npth", "route_seg": t_idx, "net": nk, "blocker": f"{fref}.{pnum}"})
+                    gap = _pt_seg_dist(px, py, sx, sy, ex, ey) - (hw + dr)
+                    if gap < eff_hole_clr:
+                        collisions.append(
+                            {
+                                "kind": "track_vs_npth",
+                                "route_seg": t_idx,
+                                "route_idx": r_idx,
+                                "seg_idx": s_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": lname,
+                                "blocker": f"{fref}.{pnum}",
+                                "obstacle_type": "npth",
+                                "obstacle_net": "",
+                                "obstacle_ref": f"{fref}.{pnum}",
+                                "obstacle_xy_mm": [round(px, 3), round(py, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(eff_hole_clr, 4),
+                                "clearance_deficit_mm": round(eff_hole_clr - gap, 4),
+                            }
+                        )
                         break
-                elif pn != nk and (seg_to_obb_dist(sx, sy, ex, ey, px, py, hx, hy, p_deg) - hw) < _clr(nk, pn):
-                    collisions.append({"kind": "track_vs_pad", "route_seg": t_idx, "net": nk, "blocker": f"{fref}.{pnum}[{pn}]"})
-                    break
+                elif pn != nk:
+                    req = _clr(nk, pn)
+                    gap = seg_to_obb_dist(sx, sy, ex, ey, px, py, hx, hy, p_deg) - hw
+                    if gap < req:
+                        _, ox, oy = _pt_obb_closest(mx, my, px, py, hx, hy, p_deg)
+                        collisions.append(
+                            {
+                                "kind": "track_vs_pad",
+                                "route_seg": t_idx,
+                                "route_idx": r_idx,
+                                "seg_idx": s_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": lname,
+                                "blocker": f"{fref}.{pnum}[{pn}]",
+                                "obstacle_type": "pad",
+                                "obstacle_net": pn_raw,
+                                "obstacle_ref": f"{fref}.{pnum}",
+                                "obstacle_xy_mm": [round(ox, 3), round(oy, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(req, 4),
+                                "clearance_deficit_mm": round(req - gap, 4),
+                            }
+                        )
+                        break
 
             # Intra-batch cross-net track-vs-track and track-vs-via collision checks!
             for o_idx in range(t_idx + 1, len(created_tracks)):
-                _otr, onk, olid, osx, osy, oex, oey, ohw = created_tracks[o_idx]
+                _otr, onk, onk_raw, olid, _olname, osx, osy, oex, oey, ohw, or_idx, os_idx = created_tracks[o_idx]
                 if olid == lid and onk != nk:
-                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (osx, osy), (oex, oey), hw + ohw + _clr(nk, onk)):
-                        collisions.append({"kind": "intra_batch_track_vs_track", "route_seg": t_idx, "other_seg": o_idx, "net": nk, "blocker_net": onk})
+                    req = _clr(nk, onk)
+                    if not _seg_seg_clearance_ok((sx, sy), (ex, ey), (osx, osy), (oex, oey), hw + ohw + req):
+                        dist_c, ox, oy = _seg_seg_dist_and_closest((sx, sy), (ex, ey), (osx, osy), (oex, oey))
+                        gap = dist_c - (hw + ohw)
+                        collisions.append(
+                            {
+                                "kind": "intra_batch_track_vs_track",
+                                "route_seg": t_idx,
+                                "other_seg": o_idx,
+                                "route_idx": r_idx,
+                                "seg_idx": s_idx,
+                                "other_route_idx": or_idx,
+                                "other_seg_idx": os_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": lname,
+                                "blocker_net": onk,
+                                "obstacle_type": "track",
+                                "obstacle_net": onk_raw,
+                                "obstacle_ref": None,
+                                "obstacle_xy_mm": [round(ox, 3), round(oy, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(req, 4),
+                                "clearance_deficit_mm": round(req - gap, 4),
+                            }
+                        )
                         break
-            for v_idx2, (_ov, onk, ovx, ovy, ovr, _ovdr) in enumerate(created_vias):
-                if onk != nk and _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) < (hw + ovr + _clr(nk, onk)):
-                    collisions.append({"kind": "intra_batch_track_vs_via", "route_seg": t_idx, "via": v_idx2, "net": nk, "blocker_net": onk})
-                    break
+            for v_idx2, (_ov, onk, onk_raw, ovx, ovy, ovr, _ovdr, _ovb, _ovp) in enumerate(created_vias):
+                if onk != nk:
+                    req = _clr(nk, onk)
+                    gap = _pt_seg_dist(ovx, ovy, sx, sy, ex, ey) - (hw + ovr)
+                    if gap < req:
+                        collisions.append(
+                            {
+                                "kind": "intra_batch_track_vs_via",
+                                "route_seg": t_idx,
+                                "via": v_idx2,
+                                "route_idx": r_idx,
+                                "seg_idx": s_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": lname,
+                                "blocker_net": onk,
+                                "obstacle_type": "via",
+                                "obstacle_net": onk_raw,
+                                "obstacle_ref": None,
+                                "obstacle_xy_mm": [round(ovx, 3), round(ovy, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(req, 4),
+                                "clearance_deficit_mm": round(req - gap, 4),
+                            }
+                        )
+                        break
 
-        for v_idx, (_v, nk, vx, vy, vr, vdr) in enumerate(created_vias):
+        for v_idx, (_v, nk, raw_net, vx, vy, vr, vdr, vb_idx, vp_idx) in enumerate(created_vias):
             for v_idx2 in range(v_idx + 1, len(created_vias)):
-                _ov, onk, ovx, ovy, ovr, _ovdr = created_vias[v_idx2]
-                if onk != nk and math.hypot(vx - ovx, vy - ovy) < (vr + ovr + _clr(nk, onk)):
-                    collisions.append({"kind": "intra_batch_via_vs_via", "via": v_idx, "other_via": v_idx2, "net": nk, "blocker_net": onk})
-                    break
-            for tn, _tlid, tsx, tsy, tex, tey, thw in ex_tracks:
-                if tn != nk and _pt_seg_dist(vx, vy, tsx, tsy, tex, tey) < (vr + thw + _clr(nk, tn)):
-                    collisions.append({"kind": "via_vs_track", "via": v_idx, "net": nk, "blocker_net": tn})
-                    break
-            for vn, ovx, ovy, ovr in ex_vias:
-                if vn != nk and math.hypot(vx - ovx, vy - ovy) < (vr + ovr + _clr(nk, vn)):
-                    collisions.append({"kind": "via_vs_via", "via": v_idx, "net": nk, "blocker_net": vn})
-                    break
-            for pn, fref, pnum, _plid, px, py, hx, hy, dr, p_deg, is_npth in ex_pads:
-                if is_npth:
-                    if math.hypot(vx - px, vy - py) < (vr + dr + eff_hole_clr):
-                        collisions.append({"kind": "via_vs_npth", "via": v_idx, "net": nk, "blocker": f"{fref}.{pnum}"})
+                _ov, onk, onk_raw, ovx, ovy, ovr, _ovdr, _ovb, _ovp = created_vias[v_idx2]
+                if onk != nk:
+                    req = _clr(nk, onk)
+                    gap = math.hypot(vx - ovx, vy - ovy) - (vr + ovr)
+                    if gap < req:
+                        collisions.append(
+                            {
+                                "kind": "intra_batch_via_vs_via",
+                                "via": v_idx,
+                                "other_via": v_idx2,
+                                "via_idx": vb_idx,
+                                "pos_idx": vp_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": "all",
+                                "blocker_net": onk,
+                                "obstacle_type": "via",
+                                "obstacle_net": onk_raw,
+                                "obstacle_ref": None,
+                                "obstacle_xy_mm": [round(ovx, 3), round(ovy, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(req, 4),
+                                "clearance_deficit_mm": round(req - gap, 4),
+                            }
+                        )
                         break
-                elif pn != nk and (pt_to_obb_dist(vx, vy, px, py, hx, hy, p_deg) - vr) < _clr(nk, pn):
-                    collisions.append({"kind": "via_vs_pad", "via": v_idx, "net": nk, "blocker": f"{fref}.{pnum}[{pn}]"})
-                    break
+            for tn, tn_raw, _tlid, tlname, tsx, tsy, tex, tey, thw in ex_tracks:
+                if tn != nk:
+                    req = _clr(nk, tn)
+                    d_c, ox, oy = _pt_seg_closest(vx, vy, tsx, tsy, tex, tey)
+                    gap = d_c - (vr + thw)
+                    if gap < req:
+                        collisions.append(
+                            {
+                                "kind": "via_vs_track",
+                                "via": v_idx,
+                                "via_idx": vb_idx,
+                                "pos_idx": vp_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": tlname,
+                                "blocker_net": tn,
+                                "obstacle_type": "track",
+                                "obstacle_net": tn_raw,
+                                "obstacle_ref": None,
+                                "obstacle_xy_mm": [round(ox, 3), round(oy, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(req, 4),
+                                "clearance_deficit_mm": round(req - gap, 4),
+                            }
+                        )
+                        break
+            for vn, vn_raw, ovx, ovy, ovr in ex_vias:
+                if vn != nk:
+                    req = _clr(nk, vn)
+                    gap = math.hypot(vx - ovx, vy - ovy) - (vr + ovr)
+                    if gap < req:
+                        collisions.append(
+                            {
+                                "kind": "via_vs_via",
+                                "via": v_idx,
+                                "via_idx": vb_idx,
+                                "pos_idx": vp_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": "all",
+                                "blocker_net": vn,
+                                "obstacle_type": "via",
+                                "obstacle_net": vn_raw,
+                                "obstacle_ref": None,
+                                "obstacle_xy_mm": [round(ovx, 3), round(ovy, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(req, 4),
+                                "clearance_deficit_mm": round(req - gap, 4),
+                            }
+                        )
+                        break
+            for pn, pn_raw, fref, pnum, _plid, px, py, hx, hy, dr, p_deg, is_npth in ex_pads:
+                if is_npth:
+                    gap = math.hypot(vx - px, vy - py) - (vr + dr)
+                    if gap < eff_hole_clr:
+                        collisions.append(
+                            {
+                                "kind": "via_vs_npth",
+                                "via": v_idx,
+                                "via_idx": vb_idx,
+                                "pos_idx": vp_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": "all",
+                                "blocker": f"{fref}.{pnum}",
+                                "obstacle_type": "npth",
+                                "obstacle_net": "",
+                                "obstacle_ref": f"{fref}.{pnum}",
+                                "obstacle_xy_mm": [round(px, 3), round(py, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(eff_hole_clr, 4),
+                                "clearance_deficit_mm": round(eff_hole_clr - gap, 4),
+                            }
+                        )
+                        break
+                elif pn != nk:
+                    req = _clr(nk, pn)
+                    d_c, ox, oy = _pt_obb_closest(vx, vy, px, py, hx, hy, p_deg)
+                    gap = d_c - vr
+                    if gap < req:
+                        collisions.append(
+                            {
+                                "kind": "via_vs_pad",
+                                "via": v_idx,
+                                "via_idx": vb_idx,
+                                "pos_idx": vp_idx,
+                                "net": nk,
+                                "net_name": raw_net,
+                                "layer": "all",
+                                "blocker": f"{fref}.{pnum}[{pn}]",
+                                "obstacle_type": "pad",
+                                "obstacle_net": pn_raw,
+                                "obstacle_ref": f"{fref}.{pnum}",
+                                "obstacle_xy_mm": [round(ox, 3), round(oy, 3)],
+                                "gap_mm": round(gap, 4),
+                                "required_clearance_mm": round(req, 4),
+                                "clearance_deficit_mm": round(req - gap, 4),
+                            }
+                        )
+                        break
 
     if collisions and abort_on_collision:
         return json.dumps(
@@ -1896,7 +2201,7 @@ def route_segments_batch(
                 "error": f"Aborted batch: {len(collisions)} copper collision(s) detected. Live board was NOT modified.",
                 "collisions": collisions[:15],
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     items = [t[0] for t in created_tracks] + [v[0] for v in created_vias]
@@ -1921,7 +2226,7 @@ def route_segments_batch(
             "collisions_ignored": len(collisions),
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

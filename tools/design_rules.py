@@ -395,6 +395,39 @@ def snapshot_drc_signatures(board) -> dict[str, Any]:
     }
 
 
+def _extract_pos_mm(entry: dict[str, Any]) -> list[float] | None:
+    """Extract witness [x_mm, y_mm] coordinate from a KiCad DRC/ERC entry (preferring non-Zone items)."""
+    items = entry.get("items") or []
+    ordered = sorted(
+        items,
+        key=lambda it: 1 if str(it.get("description", "")).startswith("Zone ") else 0,
+    )
+    for it in ordered:
+        pos = it.get("pos")
+        if isinstance(pos, dict) and "x" in pos and "y" in pos:
+            return [round(float(pos["x"]), 3), round(float(pos["y"]), 3)]
+    pos = entry.get("pos")
+    if isinstance(pos, dict) and "x" in pos and "y" in pos:
+        return [round(float(pos["x"]), 3), round(float(pos["y"]), 3)]
+    return None
+
+
+def _short_drc_item_text(desc: str, limit: int = 56) -> str:
+    d = str(desc or "").strip()
+    m = re.match(r"Pad\s+(\S+)\s+\[([^\]]*)\]\s+of\s+(\S+)", d)
+    if m:
+        return f"{m.group(3)}.{m.group(1)} [{m.group(2)}]"
+    d = re.sub(r"\s+", " ", d)
+    return d if len(d) <= limit else d[: limit - 1] + "\u2026"
+
+
+def _compact_entry_desc(entry: dict[str, Any]) -> str:
+    items = [_short_drc_item_text(it.get("description", ""), 48) for it in (entry.get("items") or [])[:2] if it.get("description")]
+    if items:
+        return " | ".join(items)
+    return _short_drc_item_text(entry.get("description", ""), 80)
+
+
 def compute_drc_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     """Compute exact incremental DRC violations & airwires added or resolved by an edit (coordinate + multiplicity aware)."""
     b_vc = before.get("violation_counts") or {k: 1 for k in (before.get("violation_sigs") or {})}
@@ -442,6 +475,7 @@ def compute_drc_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str
                 grouped[gk] = {
                     "type": gk[0],
                     "severity": gk[1],
+                    "pos_mm": _extract_pos_mm(it),
                     "description": it.get("description", ""),
                     "items": list(sub_descs),
                     "count": 1,
@@ -485,13 +519,14 @@ def get_project_design_rules(net_names: list[str] | None = None) -> str:
     if net_names:
         for n in net_names:
             resolved[n] = resolve_net_rule(bundle, n)
-    return json.dumps({**bundle, "resolved_nets": resolved}, indent=2)
+    return json.dumps({**bundle, "resolved_nets": resolved}, separators=(",", ":"))
 
 
 def verify_drc_and_erc(
     focus_refs: list[str] | None = None,
     focus_nets: list[str] | None = None,
     include_erc: bool = True,
+    compact: bool = True,
 ) -> str:
     """Run non-destructive live PCB DRC + Schematic ERC and return a 3-valued (PASS/FAIL/UNDECIDED) engineering gate report.
 
@@ -499,6 +534,7 @@ def verify_drc_and_erc(
         focus_refs: Optional footprint/symbol references to filter violations around.
         focus_nets: Optional net names to filter violations around.
         include_erc: If True, also runs `kicad-cli sch erc` on the sibling `.kicad_sch`.
+        compact: If True (default), emit compact structured items (`type`, `severity`, `pos_mm`, `desc`).
     """
     _, board = connect()
     drc_snap = snapshot_drc_signatures(board)
@@ -521,8 +557,41 @@ def verify_drc_and_erc(
         return False
 
     matched_viols = [v for v in (drc_snap["violation_sigs"] or {}).values() if _matches_focus(v)]
+    matched_viols.sort(key=lambda v: (0 if str(v.get("severity", "")).lower() == "error" else 1, v.get("type", "")))
     matched_unconn = [u for u in (drc_snap["unconnected_sigs"] or {}).values() if _matches_focus(u)]
     drc_errors = [v for v in matched_viols if str(v.get("severity", "")).lower() == "error"]
+
+    def _fmt_viol(v: dict[str, Any]) -> dict[str, Any]:
+        pos_mm = _extract_pos_mm(v)
+        if compact:
+            return {
+                "type": v.get("type", ""),
+                "severity": v.get("severity", ""),
+                "pos_mm": pos_mm,
+                "desc": _compact_entry_desc(v),
+            }
+        return {
+            "type": v.get("type", ""),
+            "severity": v.get("severity", ""),
+            "pos_mm": pos_mm,
+            "description": v.get("description", ""),
+            "items": [it.get("description", "") for it in (v.get("items") or [])[:2]],
+        }
+
+    def _fmt_unconn(u: dict[str, Any]) -> dict[str, Any]:
+        pos_mm = _extract_pos_mm(u)
+        if compact:
+            return {
+                "type": u.get("type", "unconnected_items") or "unconnected_items",
+                "severity": u.get("severity", "error") or "error",
+                "pos_mm": pos_mm,
+                "desc": _compact_entry_desc(u),
+            }
+        return {
+            "pos_mm": pos_mm,
+            "description": u.get("description", ""),
+            "items": [it.get("description", "") for it in (u.get("items") or [])[:2]],
+        }
 
     erc_summary: dict[str, Any] = {"status": "UNDECIDED", "error_count": 0, "warning_count": 0, "violations": []}
     if include_erc:
@@ -554,15 +623,7 @@ def verify_drc_and_erc(
                 "schematic": str(sch_path.name),
                 "error_count": len(erc_errs),
                 "warning_count": len(erc_warns),
-                "sample_violations": [
-                    {
-                        "type": v.get("type", ""),
-                        "severity": v.get("severity", ""),
-                        "description": v.get("description", ""),
-                        "items": [it.get("description", "") for it in (v.get("items") or [])[:2]],
-                    }
-                    for v in all_erc[:15]
-                ],
+                "sample_violations": [_fmt_viol(v) for v in all_erc[:15]],
             }
 
     drc_status = "FAIL" if (drc_errors or matched_unconn) else "PASS"
@@ -577,26 +638,12 @@ def verify_drc_and_erc(
                 "error_count": len(drc_errors),
                 "total_violations_matched": len(matched_viols),
                 "unconnected_airwires_matched": len(matched_unconn),
-                "sample_violations": [
-                    {
-                        "type": v.get("type", ""),
-                        "severity": v.get("severity", ""),
-                        "description": v.get("description", ""),
-                        "items": [it.get("description", "") for it in (v.get("items") or [])[:2]],
-                    }
-                    for v in matched_viols[:15]
-                ],
-                "sample_unconnected": [
-                    {
-                        "description": u.get("description", ""),
-                        "items": [it.get("description", "") for it in (u.get("items") or [])[:2]],
-                    }
-                    for u in matched_unconn[:10]
-                ],
+                "sample_violations": [_fmt_viol(v) for v in matched_viols[:15]],
+                "sample_unconnected": [_fmt_unconn(u) for u in matched_unconn[:10]],
             },
             "schematic_erc": erc_summary,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

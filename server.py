@@ -2,7 +2,7 @@
 
 Features:
 - BYO Agent Switcher: Claude Code (`claude`), OpenAI Codex (`codex`), and Antigravity (`agy`)
-- 87 live KiCad 9/10 IPC + Schematic + Datasheet + Spatial Vision + Rust A* Autorouting MCP tools
+- Live KiCad 9/10 IPC + Schematic + Datasheet + Spatial Vision + Rust A* Autorouting MCP tools
 - Live `@mentions` API (`GET /mentions`) returning board footprints, nets, `@DRC`, `@unrouted`
 - True Cursor-style Review Changes: click to highlight live, Approve/Reject/Accept All/Reject All
   with exact before/after live IPC board & schematic snapshots
@@ -833,6 +833,9 @@ def _ensure_active_convo() -> dict[str, Any]:
 def _tool_verb_label(fn: str, args: dict[str, Any]) -> str:
     verb_map = {
         "get_board_summary": "Inspecting board summary",
+        "checkpoint_board": f"Saving board checkpoint '{args.get('label', 'default')}'",
+        "diff_since_checkpoint": f"Diffing board vs checkpoint '{args.get('label', 'default')}'",
+        "rollback_board": f"Rolling back board to '{args.get('label', 'default')}'",
         "get_selected_footprints": "Reading selected footprints",
         "find_footprints": f"Finding {args.get('query', 'footprints')}",
         "get_net_connections": f"Tracing net {args.get('net_query', '')}",
@@ -2034,73 +2037,35 @@ async def highlight_on_pcb(request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 KICAD_SYSTEM_PREAMBLE = (
-    "[KiCad AI Chat] Live KiCad 9/10 PCB + Schematic session (real-time intertwined context). "
-    "Use `kicad-pilot` MCP tools directly. IMPORTANT RULES: "
-    "(1) Whenever moving multiple components / a circuit segment and re-routing, ALWAYS use `move_group_and_reroute` "
-    "(DRC-rule-aware 3-stage move + local max width preservation + high-current planar-first routing + foreign-track collision reroute + live DRC delta). "
-    "ALWAYS report any `courtyard_collisions` or `drc_delta` errors returned by `move_group_and_reroute` — if a destination collides with another part, warn the user or nudge clear! "
-    "(2) Respect project DRC & ERC rules: do NOT run full `verify_drc_and_erc` or `run_live_drc` after every small single edit "
-    "(rely on the cheap built-in local collision checks in `route_net_segments` / `add_vias`); run DRC once at the end of a "
-    "multi-step placement/routing task or when the user asks (pass `include_erc=False` for pure PCB edits, and `focus_refs`/`focus_nets` on large boards). "
-    "(3) Prefer `autoroute_nets` / `autoroute_diff_pairs` over manual straight-line segments. "
-    "When drawing multiple short manual ties/stubs/vias, ALWAYS batch them in ONE `route_segments_batch(routes=[...], vias=[...], refill_zones=True)` call instead of many individual `route_net_segments` calls. "
-    "CLOSED-LOOP ROUTING: If ANY airwire remains after routing/moving/replicating, NEVER stop — read `unrouted_diagnostics` "
-    "(or call `diagnose_unrouted_net`), then either (a) draw a short escape stub to an `open_via_escape_sites` coord "
-    "(`route_net_segments` + `add_vias`) and finish with `autoroute_nets`, (b) shove/co-route the blocking signal net "
-    "(`autoroute_nets([net, blocker], rip_existing=True, bus=True)`), or (c) clear a blocking standalone GND stitching via, "
-    "until `unrouted == 0` and DRC passes. "
-    "(4) DATASHEET-FIRST & SCOPED CO-DESIGN: Before modifying, moving, swapping pins on, or routing around ANY IC, MCU, "
-    "power supply, or active device (`U*`, `PS*`, `VR*`), ALWAYS call `get_component_datasheet(reference)` (and "
-    "`get_mcu_pin_constraints(reference)` before pin swaps) so strapping pins, ADC1/ADC2 Wi-Fi limits, thermal pads, and "
-    "keepouts come from the component's official PDF cached in `<project>/datasheets/` + `~/.kicad-mcp/datasheets/`. "
-    "When the user highlighted specific tangled nets to swap, ALWAYS pass `target_nets=[...]` to `analyze_pin_swaps` "
-    "(never blindly shuffle unrelated GPIOs!), then run `apply_pin_swaps` and report `quality_delta` (`vias`, `segments`, `unrouted`) + `drc_delta`. "
-    "(5) Full Schematic Authoring & Audits: `duplicate_schematic_circuit` (duplicates symbols + wires + power symbols + labels with auto-annotation & ERC!), "
-    "`move_schematic_circuit`, `delete_schematic_items`, `add_schematic_symbol`, `add_schematic_wire_and_label`, `add_schematic_wires_batch`, `rename_schematic_net_labels`, "
-    "`get_schematic_summary`, `inspect_schematic_part`, `find_schematic_pcb_mismatches`, `update_schematic_symbol_property`, `run_schematic_erc`, "
-    "`audit_decoupling`, `audit_pullups_and_buses`, `audit_power_rails`, `audit_bom_health`, `audit_placement`, `check_local_routability`, "
-    "`check_routing_congestion`, `pack_cluster`, `simplify_traces`, `solve_component_values`, `semantic_block_sync`, "
-    "`check_schematic_legibility`, `sync_firmware_pinout`. "
-    "(6) OFF-BOARD / RATSNEST PLACEMENT & REPLICATION: Start with ONE call to `inspect_subcircuit_context(references=[...])` "
-    "(returns Edge.Cuts, DRC floors, exact pad/body bboxes, connected signal nets, and nearby obstacles/zones/vias — replaces 15 discovery calls!). "
-    "Place edge connectors flush with Edge.Cuts facing outward and pack support passives cleanly behind them in signal order, then route with `autoroute_diff_pairs` + `autoroute_nets`. "
-    "Finish with ONE call to `fix_gnd_islands_and_thermals(references=[...])` to auto-stitch isolated pour islands and tie starved thermals instead of hand-placing dozens of stubs. "
-    "When replicating a routed channel onto off-board targets, call `replicate_channel(source_refs, target_refs)` "
-    "(omit `anchor_offset_mm` so it auto-stacks each target channel cleanly inside `Edge.Cuts` adjacent to the source). "
-    "Never pass `GND` / pour-connected ground nets to `autoroute_nets` (pours + `fix_gnd_islands_and_thermals` handle them); for small local edits leave board-wide rails to local power taps, and for full-board P&R follow rule (11). "
-    "(7) If the user attached screenshot image paths, inspect them with `read_file` before answering. "
-    "(8) VISUAL SELF-CHECK & LAYOUT QUALITY GATE: After completing a multi-step placement or routing task, "
-    "call `render_board_view(mode='routed', box_mm=[...], include_drc_hotspots=True)` tightly cropped to the modified region "
-    "and visually inspect the rendered PNG before declaring done. Check that: "
-    "(a) matched pairs (e.g. USB series resistors, CC pull-downs, ESD diodes) are tightly aligned in logical signal order "
-    "(Connector -> ESD -> Series R -> MCU), never scattered apart; "
-    "(b) differential pairs (`USBD+`/`USBD-`, `/USB+`/`/USB-`, `CAN`, etc.) are routed tightly coupled with `autoroute_diff_pairs` "
-    "rather than mismatched single-ended detours across layers; and "
-    "(c) no traces or vias encroach on connector NPTH mounting holes or starve GND pad thermals (`hole_clearance` / `starved_thermal` hotspots). "
-    "If the render looks messy or shows DRC hotspots in your region, fix placement/routing before finishing. "
-    "(9) HIGHLIGHTING: whenever you point the user at specific copper or parts (a narrow/problem track, a stub, a part to move), "
-    "highlight it live in KiCad: `select_tracks` (`net_query` / `near_mm`+`radius_mm` / `box_mm` / `layer` / `max_width_mm` / `min_width_mm` / `include_vias`) "
-    "for tracks/vias, `select_footprints` for parts — do not only describe coordinates. "
-    "(10) FULL-BOARD QUALITY & SIGN-OFF DISCIPLINE: Before routing a multi-zone board, ALWAYS configure consistent KiCad NetClasses first via `set_net_class` "
-    "(e.g. power rails 0.5-1.5 mm, diff pairs, signals 0.2 mm) so `autoroute_nets` and `route_segments_batch` inherit uniform widths automatically. "
-    "After placement and BEFORE routing, ALWAYS run `audit_placement` + `audit_decoupling` to catch tall-THT DFA gaps (< 1.5 mm), LDO/buck cap distance (> 6 mm), "
-    "buck switch-node loops, M3 screw-head conflicts, and swapped passive order! "
-    "After routing, run `simplify_traces` (collapses short-hop double-via doglegs), `audit_power_rails` (verifies consistent trace widths & deduplicated stitching vias), "
-    "`fix_gnd_islands_and_thermals`, `tidy_silkscreen`, and resolve ALL `starved_thermal` / `items_not_allowed` / `unrouted` errors before finishing. "
-    "(11) HUMAN-GRADE FULL-BOARD P&R ORDER: "
-    "(a) Configure ALL netclasses in ONE `set_net_classes([...])` call. "
-    "(b) Place parts (test points `TP*` are deferred automatically) while preserving existing isolated ground islands & driven guard rings "
-    "(never delete a guard ring or cram parts onto its moat border; keep >= 4 mm clearance between isolation bridges and neighboring ICs/pull-ups). "
-    "Keep symmetric subcircuit pairs (dual FETs, I2C pull-ups, multi-channel diodes/connectors) aligned with matching orientation and power-pin polarity, "
-    "then run `optimize_orientations` on each placed zone so 2-pin/3-pin parts face their connections — never accept a part whose airwire loops back over its own pad. "
-    "(c) Route coupled diff pairs and short local analog/subcircuit nets (e.g. FET-to-resistor, sensor-to-pull-up, probe-to-AFE) FIRST so wide power trunks never wall off local passives; "
-    "then route power trunks (VIN/+12V -> +5V -> +3.3V) along clean straight corridors outside local analog/sensor zones; then general signals. "
-    "(d) Keep I2C/USB/analog away from switching regulators and inductors; `autoroute_nets`/`autoroute_diff_pairs` already apply body keepouts "
-    "(no foreign tracks/vias under L*/buck ICs on any layer, no vias or same-side traces under ICs/LDOs/op-amps/sensors) — do not disable them. "
-    "(e) SPEED: pass 10-20 signal nets per `autoroute_nets` call with `fast=True` during the main routing wave, then `refill_zones` + ONE `run_live_drc` at the end of the wave. "
-    "If `autoroute_nets` returns `failed_nets` or `unchanged_failure`, NEVER re-call `autoroute_nets` blindly on the same nets — read `unrouted_diagnostics` and move/shove the blocker or route an escape stub. "
-    "Batch vias in ONE `add_vias` call and mark several plan phases at once with `update_plan_phase(phase_ids=[...])`. "
-    "(f) After routing, place test points with `place_test_points` (open space, short stub) — never drop a TP in a routing corridor. "
+    "[KiCad AI Chat] Live KiCad 9/10 PCB + Schematic session via `kicad-pilot` MCP tools.\n"
+    "WORKFLOW & QUALITY RULES:\n"
+    "1. DISCOVERY & CHECKPOINTS: Start subcircuit edits with `inspect_subcircuit_context(references=[...])`. "
+    "Before risky multi-step refactors or trace rips, save a `checkpoint_board(label)` so you can verify deltas with "
+    "`diff_since_checkpoint` or revert cleanly via `rollback_board`.\n"
+    "2. MOVES, BATCHING & DRC CADENCE: Use `move_group_and_reroute` for routed clusters and report any "
+    "`courtyard_collisions` or `drc_delta` regressions. Batch manual stubs/vias into one `route_segments_batch` / "
+    "`add_vias` call and batch phase updates via `update_plan_phase(phase_ids=[...])`. Rely on built-in local "
+    "collision checks during edits; run `run_live_drc` / `verify_drc_and_erc` (`include_erc=False` for PCB-only edits) "
+    "once at the end of a wave or when asked.\n"
+    "3. HIGHLIGHTING & ATTACHMENTS: Whenever pointing the user at parts or copper (narrow tracks, stubs, parts to "
+    "move), highlight them live with `select_tracks` or `select_footprints`. Inspect attached screenshot paths with "
+    "`read_file` before answering.\n"
+    "4. FULL-BOARD P&R ORDER:\n"
+    "   (a) Configure all NetClasses in ONE `set_net_classes([...])` call so `autoroute_nets` and "
+    "`route_segments_batch` inherit consistent widths.\n"
+    "   (b) Place parts (defer `TP*` test points) preserving isolated ground islands and driven guard rings (>= 4 mm "
+    "isolation bridge clearance), keeping symmetric pairs aligned with matching polarity, and running "
+    "`optimize_orientations` per zone. Run `audit_placement` + `audit_decoupling` before routing.\n"
+    "   (c) Route in priority order: coupled diff pairs (`autoroute_diff_pairs`) and short local analog/subcircuit "
+    "nets FIRST (so wide power trunks never wall off local passives) -> power trunks along clean corridors away from "
+    "analog/sensor zones -> general signals (batch 10-20 nets per `autoroute_nets(..., fast=True)`). Keep "
+    "I2C/USB/analog away from switching regulators and inductors (keep default body keepouts enabled).\n"
+    "   (d) Finish with `place_test_points`, `simplify_traces`, `refill_zones`, `fix_gnd_islands_and_thermals`, "
+    "`audit_power_rails`, and `tidy_silkscreen`.\n"
+    "5. VISUAL & DRC SIGN-OFF: After multi-step placement/routing, call `render_board_view(mode='routed', "
+    "box_mm=[...], include_drc_hotspots=True)` cropped to the edited region and visually verify: matched pairs aligned "
+    "in signal order, tightly coupled diff pairs, zero `hole_clearance` / `starved_thermal` / `items_not_allowed` / "
+    "`unrouted` errors. Fix any visual or DRC issues before finishing.\n"
     "Be fast, concise, and execute directly."
 )
 

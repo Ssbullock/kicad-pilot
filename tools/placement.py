@@ -303,7 +303,7 @@ def get_board_summary() -> str:
             "selected_count": len(selection),
             "selected_footprints": selected_refs,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -320,7 +320,7 @@ def get_selected_footprints(include_pads: bool = True) -> str:
         return json.dumps({"selected_footprints": [], "note": "No footprints are currently selected in KiCad."})
     return json.dumps(
         {"selected_footprints": [fp_to_dict(fp, board, include_pads=include_pads) for fp in fps]},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -328,7 +328,7 @@ def find_footprints(
     query: str = "",
     include_pads: bool = False,
     references: list[str] | None = None,
-    limit: int = 200,
+    limit: int = 60,
 ) -> str:
     """Search footprints on the open KiCad board by reference prefix, value substring, or exact reference list.
 
@@ -336,7 +336,7 @@ def find_footprints(
         query: Case-insensitive match against reference (e.g. 'U3', 'C', 'R') or value (e.g. '100nF', 'ESP32').
         include_pads: If True, include pad numbers, nets, and coordinates.
         references: Optional explicit list of exact reference designators (e.g. ['J2', 'D4', 'R3']).
-        limit: Maximum number of matched footprints to return (default 200).
+        limit: Maximum number of matched footprints to return (default 60).
     """
     _, board = connect()
     q = query.strip().lower()
@@ -351,12 +351,13 @@ def find_footprints(
         elif not q or q in ref or q in val:
             matches.append(fp_to_dict(fp, board, include_pads=include_pads))
     cap = max(1, int(limit))
-    return json.dumps({"query": query, "references": references, "count": len(matches), "truncated": len(matches) > cap, "matches": matches[:cap]}, indent=2)
+    return json.dumps({"query": query, "references": references, "count": len(matches), "truncated": len(matches) > cap, "matches": matches[:cap]}, separators=(",", ":"))
 
 
 def get_net_connections(
     net_query: str = "",
     references: list[str] | None = None,
+    limit_pads_per_net: int = 25,
 ) -> str:
     """Find all footprints and pads connected to matching nets or to a given list of footprint references.
 
@@ -364,6 +365,8 @@ def get_net_connections(
         net_query: Optional substring of the net name (e.g. '3V3', 'GND', 'SDA', 'USB').
         references: Optional list of footprint references (e.g. ['J2', 'D4', 'R3']). When provided,
             returns all nets touching any of those footprints (and all pads on those nets).
+        limit_pads_per_net: When `net_query` is empty and a net has more than this many pads (e.g. GND),
+            return `{pad_count, truncated: true, pads: [...first N...]}` to keep payloads compact (default 25; pass 0 for all).
     """
     _, board = connect()
     q = net_query.strip().lower()
@@ -407,7 +410,18 @@ def get_net_connections(
                     "y_mm": round(to_mm(p.position.y), 3),
                 }
             )
-    return json.dumps({"net_query": net_query, "references": references, "nets": by_net}, indent=2)
+    cap = int(limit_pads_per_net)
+    nets_out: dict[str, Any] = {}
+    for net_name, pads in by_net.items():
+        if not q and cap > 0 and len(pads) > cap:
+            nets_out[net_name] = {
+                "pad_count": len(pads),
+                "truncated": True,
+                "pads": pads[:cap],
+            }
+        else:
+            nets_out[net_name] = pads
+    return json.dumps({"net_query": net_query, "references": references, "nets": nets_out}, separators=(",", ":"))
 
 
 def select_footprints(references: list[str], clear_existing: bool = True) -> str:
@@ -427,7 +441,7 @@ def select_footprints(references: list[str], clear_existing: bool = True) -> str
         board.add_to_selection(found)
     return json.dumps(
         {"status": "ok", "selected": [fp.reference_field.text.value for fp in found], "missing": missing},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -477,7 +491,7 @@ def select_tracks(
                     "so select_tracks does not accidentally select every track on the board."
                 ),
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     if near_mm is not None:
@@ -594,7 +608,7 @@ def select_tracks(
     if include_vias:
         resp["selected_vias_count"] = len(via_info)
         resp["vias"] = via_info[:50]
-    return json.dumps(resp, indent=2)
+    return json.dumps(resp, separators=(",", ":"))
 
 
 def lock_footprints(references: list[str], locked: bool = True) -> str:
@@ -616,7 +630,7 @@ def lock_footprints(references: list[str], locked: bool = True) -> str:
         board.update_items(targets)
     return json.dumps(
         {"status": "ok", "locked": locked, "updated": [r for r in references if r in by_ref], "missing": missing},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -686,7 +700,7 @@ def move_footprints(moves: list[dict[str, Any]], commit_message: str = "KiCad Pi
     }
     if warnings:
         resp["warnings"] = warnings
-    return json.dumps(resp, indent=2)
+    return json.dumps(resp, separators=(",", ":"))
 
 
 def move_with_connected_tracks(
@@ -769,7 +783,7 @@ def move_with_connected_tracks(
             "vias_shifted": len(moved_vias),
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -907,7 +921,7 @@ def place_near_pin(
             "side": side_l,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1181,7 +1195,7 @@ def replicate_channel(
                     "offboard_source_refs": offboard_src,
                     "board_edge_bbox_mm": [round(v, 2) for v in board_bbox],
                 },
-                indent=2,
+                separators=(",", ":"),
             )
 
     # 1) Build pin-swap-safe 1-to-1 net map (multi-pin anchors first, then symmetric 2-pin passives!)
@@ -1436,7 +1450,7 @@ def replicate_channel(
                         "board_edge_bbox_mm": [round(v, 2) for v in board_bbox],
                         "source_channel_size_mm": [round(ch_w, 2), round(ch_h, 2)],
                     },
-                    indent=2,
+                    separators=(",", ":"),
                 )
         else:
             dax, day = cur_dx, cur_dy
@@ -2604,7 +2618,7 @@ def replicate_channel(
             "drc_delta": drc_delta,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -2633,7 +2647,7 @@ def align_and_distribute(references: list[str], axis: str = "horizontal", spacin
 
     return json.dumps(
         {"status": "ok", "aligned": [fp_to_dict(fp, board) for fp in fps], "missing": missing, "undoable": True},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -2680,7 +2694,7 @@ def snap_components_near(
 
     return json.dumps(
         {"status": "ok", "anchor": anchor_ref, "side": side_l, "moved": [fp_to_dict(fp, board) for fp in targets], "missing": missing, "undoable": True},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -3163,7 +3177,7 @@ def place_offboard_parts(
             "route_after": route_rep,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -3357,7 +3371,7 @@ def inspect_subcircuit_context(
             "nearby_vias_count": len(nearby_vias),
             "nearby_vias_sample": nearby_vias[:30],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -4072,7 +4086,7 @@ def optimize_orientations(
         max_pads=max_pads,
         any_prefix=bool(refs),
     )
-    return json.dumps(rep, indent=2)
+    return json.dumps(rep, separators=(",", ":"))
 
 
 def _orientation_summary(rep: dict[str, Any]) -> dict[str, Any]:
@@ -4131,7 +4145,7 @@ def place_test_points(
     """
     _, board = connect()
     rep = _place_test_points_core(board, refs, max_stub_mm, min_clearance_mm, dry_run, route_stub, grid_mm)
-    return json.dumps(rep, indent=2)
+    return json.dumps(rep, separators=(",", ":"))
 
 
 def _place_test_points_core(
@@ -4658,7 +4672,7 @@ def optimize_cluster_layout(
                 "elapsed_s": round(time.perf_counter() - t_start, 3),
                 "undoable": False,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     # Include 1-hop non-GND neighbors of target_refs as locked context anchors so airwires & crossings are exact
@@ -4797,7 +4811,7 @@ def optimize_cluster_layout(
             "undoable": applied,
         }
     )
-    return json.dumps(sol, indent=2)
+    return json.dumps(sol, separators=(",", ":"))
 
 
 PLACEMENT_TOOLS = [

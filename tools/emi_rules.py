@@ -144,16 +144,25 @@ def _normalize_rail_token(net_name: str) -> str:
     return net_name.strip().lstrip("/").upper()
 
 
-def classify_noisy_components(footprints_info: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+def classify_noisy_components(
+    footprints_info: Sequence[dict[str, Any]],
+    *,
+    extra_noisy_refs: Iterable[str] | None = None,
+    exclude_noisy_refs: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
     """Detect noisy switching, power-inductor, LDO, and power-switching components.
 
     Each input entry matches the dicts from `_collect_body_infos(board)` (or a lightweight
     dict with `ref`, `value`, `footprint`, `layer`/`side`, `bbox`, and `pads` or `nets`).
 
+    Optional overrides:
+        - `extra_noisy_refs`: footprint references to treat as noisy even if regex heuristics don't match.
+        - `exclude_noisy_refs`: footprint references to exclude from noisy classification.
+
     Returns a list of dicts:
         {
             "ref": str,
-            "category": "switching_regulator" | "power_inductor" | "ldo" | "power_switch",
+            "category": "switching_regulator" | "power_inductor" | "ldo" | "power_switch" | "custom_noisy",
             "reason": str,
             "value": str,
             "footprint": str,
@@ -165,6 +174,9 @@ def classify_noisy_components(footprints_info: Sequence[dict[str, Any]]) -> list
     infos = list(footprints_info or [])
     if not infos:
         return []
+
+    extra_noisy = {str(r).strip().upper() for r in (extra_noisy_refs or ()) if str(r).strip()}
+    exclude_noisy = {str(r).strip().upper() for r in (exclude_noisy_refs or ()) if str(r).strip()}
 
     # First pass: find all nets attached to inductors (`L*`) so we can accurately identify
     # switching-node (`SW|LX|PH`) + inductor pairs without false-positiving pH-sensor op-amps.
@@ -179,7 +191,7 @@ def classify_noisy_components(footprints_info: Sequence[dict[str, Any]]) -> list
     noisy: list[dict[str, Any]] = []
     for info in infos:
         ref = str(info.get("ref") or "").strip()
-        if not ref:
+        if not ref or ref.upper() in exclude_noisy:
             continue
         val = str(info.get("value") or "").strip()
         fpn = str(info.get("footprint") or "").strip()
@@ -253,6 +265,10 @@ def classify_noisy_components(footprints_info: Sequence[dict[str, Any]]) -> list
                 category = "power_switch"
                 reason = f"power MOSFET ({val or fpn})"
 
+        if category is None and ref.upper() in extra_noisy:
+            category = "custom_noisy"
+            reason = f"explicit extra_noisy_refs override ({ref})"
+
         if category is not None:
             noisy.append(
                 {
@@ -270,11 +286,15 @@ def classify_noisy_components(footprints_info: Sequence[dict[str, Any]]) -> list
     return noisy
 
 
-def is_sensitive_net(net_name: str) -> bool:
+def is_sensitive_net(net_name: str, *, extra_sensitive_nets: Iterable[str] | None = None) -> bool:
     """Return True if `net_name` is a high-speed, differential, precision serial, or analog net."""
     n = str(net_name or "").strip()
     if not n:
         return False
+    if extra_sensitive_nets:
+        extra_low = {str(x).strip().lower() for x in extra_sensitive_nets if str(x).strip()}
+        if n.lower() in extra_low:
+            return True
     if _PURE_POWER_EXCLUDE_RE.match(n):
         return False
     for pat in _SENSITIVE_HIGH_SPEED_PATTERNS:
@@ -286,15 +306,20 @@ def is_sensitive_net(net_name: str) -> bool:
     return False
 
 
-def classify_sensitive_nets(net_names: Iterable[str]) -> list[str]:
+def classify_sensitive_nets(
+    net_names: Iterable[str],
+    *,
+    extra_sensitive_nets: Iterable[str] | None = None,
+) -> list[str]:
     """Filter `net_names` down to noise-sensitive high-speed, serial, and analog nets."""
+    extra_low = {str(x).strip().lower() for x in (extra_sensitive_nets or ()) if str(x).strip()}
     out: list[str] = []
     seen: set[str] = set()
     for raw in net_names or []:
         n = str(raw or "").strip()
         if not n or n.lower() in seen:
             continue
-        if is_sensitive_net(n):
+        if (n.lower() in extra_low) or is_sensitive_net(n):
             seen.add(n.lower())
             out.append(n)
     return out
@@ -383,6 +408,9 @@ def build_per_net_emi_soft_zones(
     margin_mm: float = 0.8,
     same_layer_penalty: int = 8000,
     other_layer_penalty: int = 2500,
+    extra_noisy_refs: Iterable[str] | None = None,
+    exclude_noisy_refs: Iterable[str] | None = None,
+    extra_sensitive_nets: Iterable[str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """Classify noisy components & sensitive nets and produce per-net EMI soft penalty zones.
 
@@ -395,8 +423,15 @@ def build_per_net_emi_soft_zones(
           - `per_net_zones`: `{sensitive_net_name: [zone_dict, ...]}`
           - `summary`: `{"noisy_components": [...], "sensitive_nets": [...], "emi_soft_zones": int}`
     """
-    noisy = classify_noisy_components(body_infos)
-    sensitive = classify_sensitive_nets(net_names)
+    noisy = classify_noisy_components(
+        body_infos,
+        extra_noisy_refs=extra_noisy_refs,
+        exclude_noisy_refs=exclude_noisy_refs,
+    )
+    sensitive = classify_sensitive_nets(
+        net_names,
+        extra_sensitive_nets=extra_sensitive_nets,
+    )
 
     # Map each net (lowercased) -> set of connected component refs
     net_to_refs: dict[str, set[str]] = {}

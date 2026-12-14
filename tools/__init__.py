@@ -17,6 +17,7 @@ from tools.routing_and_rules import ROUTING_AND_RULES_TOOLS
 from tools.schematic import SCHEMATIC_TOOLS
 from tools.schematic_edit import SCHEMATIC_EDIT_TOOLS
 from tools.schematic_quality import SCHEMATIC_QUALITY_TOOLS
+from tools.snapshots import CHECKPOINT_TOOLS
 from tools.spatial_and_vision import SPATIAL_AND_VISION_TOOLS
 from tools.spatial_solvers import SPATIAL_SOLVER_TOOLS
 from tools.split_plane import SPLIT_PLANE_TOOLS
@@ -29,6 +30,7 @@ ALL_TOOLS = (
     + PCB_ADVANCED_TOOLS
     + ZONES_AND_3D_TOOLS
     + SPLIT_PLANE_TOOLS
+    + CHECKPOINT_TOOLS
     + SCHEMATIC_TOOLS
     + SCHEMATIC_EDIT_TOOLS
     + DESIGN_RULES_TOOLS

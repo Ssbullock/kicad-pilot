@@ -380,7 +380,7 @@ def analyze_pin_swaps(
                 ),
                 "swaps": [],
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     group_reports = []
@@ -482,7 +482,7 @@ def analyze_pin_swaps(
                 {"pin": r["pin"], "new_net": r["proposed_net"]} for r in recommended_swaps
             ],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1178,7 +1178,7 @@ def apply_pin_swaps(
                         "constraint_violations": violations,
                         "datasheet_pdf": ds_mc.get("datasheet_pdf"),
                     },
-                    indent=2,
+                    separators=(",", ":"),
                 )
         except Exception:
             pass
@@ -1225,7 +1225,7 @@ def apply_pin_swaps(
                 "missing_pins": missing_pins,
                 "missing_nets": missing_nets,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     # 1) Live PCB pad net reassignment WITH readback verification!
@@ -1246,7 +1246,7 @@ def apply_pin_swaps(
                     "error": f"KiCad IPC pad-net update failed readback verification (0/{len(expected_pad_nets)} pads updated). Schematic was NOT modified.",
                     "pad_ipc_errors": pad_errors,
                 },
-                indent=2,
+                separators=(",", ":"),
             )
         pcb_updated = True
 
@@ -1395,7 +1395,7 @@ def apply_pin_swaps(
                 else None
             ),
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

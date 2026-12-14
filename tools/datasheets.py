@@ -94,7 +94,7 @@ def _load_index(index_path: Path) -> dict[str, Any]:
 def _save_index(index_path: Path, data: dict[str, Any]) -> None:
     try:
         index_path.parent.mkdir(parents=True, exist_ok=True)
-        index_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        index_path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
     except Exception:
         pass
 
@@ -569,7 +569,7 @@ def get_component_datasheet(
     """
     res = _ensure_datasheet_cached(reference, refresh=refresh, datasheet_url=datasheet_url)
     if not res.get("ok"):
-        return json.dumps({"status": "error", **res}, indent=2)
+        return json.dumps({"status": "error", **res}, separators=(",", ":"))
 
     entry = res["entry"]
     constraints = entry.get("constraints") or {}
@@ -598,7 +598,7 @@ def get_component_datasheet(
         out["query"] = query
         out["query_matches"] = _extract_section_excerpts(pages, query, max_hits=6, window=460)
 
-    return json.dumps(out, indent=2)
+    return json.dumps(out, separators=(",", ":"))
 
 
 def get_mcu_pin_constraints(reference: str, refresh: bool = False) -> str:
@@ -772,7 +772,7 @@ def get_mcu_pin_constraints(reference: str, refresh: bool = False) -> str:
             "spare_adc1_pins": spare_adc1_pins,
             "spare_digital_pins": spare_digital_pins,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -838,7 +838,7 @@ def sync_project_datasheets(references: list[str] | None = None) -> str:
             "synced": synced,
             "failed": failed,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

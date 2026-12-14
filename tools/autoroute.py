@@ -21,6 +21,7 @@ import collections
 import contextlib
 import fnmatch
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -472,7 +473,7 @@ def get_unrouted_nets() -> str:
     }
     if isolated_gnd_islands:
         payload["isolated_gnd_islands"] = isolated_gnd_islands[:15]
-    return json.dumps(payload, indent=2)
+    return json.dumps(payload, separators=(",", ":"))
 
 
 def _diagnose_unrouted_endpoints(
@@ -798,7 +799,7 @@ def diagnose_unrouted_net(net_name: str = "") -> str:
             "diagnosed_count": len(diags),
             "unrouted_diagnostics": diags,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -952,10 +953,11 @@ _ROUTE_CACHE: dict[str, Any] = {
 
 
 def reset_autoroute_caches() -> None:
-    """Drop every autoroute speed cache (gate results, refill fingerprint, fail-fast memo)."""
+    """Drop every autoroute speed cache (gate results, refill fingerprint, fail-fast memo, session cache)."""
     _ROUTE_CACHE["last_refill_fp"] = None
     _ROUTE_CACHE["gate"] = collections.OrderedDict()
     _ROUTE_CACHE["fail_memo"] = collections.OrderedDict()
+    _ROUTER_SESSION_CACHE.clear()
 
 
 def _iu(v: Any) -> str:
@@ -1989,7 +1991,7 @@ def _router_failed_nets(summary: dict[str, Any]) -> list[str]:
 # In-process persistent Rust RouterSession bridge (Ssbullock/KiCadRoutingTools v0.25+)
 # ---------------------------------------------------------------------------
 
-_ROUTER_SESSION_CACHE: dict[tuple[Any, ...], Any] = {}
+_ROUTER_SESSION_CACHE: collections.OrderedDict[tuple[Any, ...], Any] = collections.OrderedDict()
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 
@@ -2054,6 +2056,76 @@ def build_soft_penalty_zones_from_body_infos(
     return zones
 
 
+def _make_router_session_cache_key(
+    pcb_path: Path,
+    *,
+    layers: list[str] | None,
+    track_width_mm: float,
+    clearance_mm: float,
+    via_size_mm: float,
+    via_drill_mm: float,
+    grid_step_mm: float,
+    no_via_in_smd_pad: bool,
+    layer_costs: list[float] | None = None,
+) -> tuple[Any, ...]:
+    pcb_sha256 = hashlib.sha256(pcb_path.read_bytes()).hexdigest() if pcb_path.exists() else f"missing:{pcb_path}"
+    lc_key = tuple(round(float(x), 4) for x in layer_costs) if layer_costs is not None else None
+    return (
+        pcb_sha256,
+        round(float(track_width_mm), 4),
+        round(float(clearance_mm), 4),
+        round(float(via_size_mm), 4),
+        round(float(via_drill_mm), 4),
+        round(float(grid_step_mm), 4),
+        tuple(layers or ()),
+        bool(no_via_in_smd_pad),
+        lc_key,
+    )
+
+
+def _snapshot_session_nets(session: Any, net_names: list[str]) -> dict[str, tuple[list[Any], list[Any]]] | None:
+    """Capture mutable unlocked copper for `net_names` inside a cached RouterSession before routing."""
+    pcb_data = getattr(session, "pcb_data", None)
+    name_to_id = getattr(session, "name_to_net_id", None)
+    if pcb_data is None or not isinstance(name_to_id, dict) or not hasattr(session, "_restore_net_copper"):
+        return None
+    snap: dict[str, tuple[list[Any], list[Any]]] = {}
+    for n in net_names:
+        nid = name_to_id.get(n)
+        if nid is None or n in snap:
+            continue
+        segs = [
+            s for s in pcb_data.segments
+            if s.net_id == nid and not getattr(s, "locked", False) and not getattr(s, "graphic", False)
+        ]
+        vias = [v for v in pcb_data.vias if v.net_id == nid and not getattr(v, "locked", False)]
+        snap[n] = (segs, vias)
+    return snap
+
+
+def _restore_session_nets(session: Any, snap: dict[str, tuple[list[Any], list[Any]]]) -> bool:
+    """Restore any net copper mutated during routing so the cached RouterSession stays 100% faithful to pcb_sha256."""
+    pcb_data = getattr(session, "pcb_data", None)
+    name_to_id = getattr(session, "name_to_net_id", None)
+    if pcb_data is None or not isinstance(name_to_id, dict) or not hasattr(session, "_restore_net_copper"):
+        return False
+    try:
+        for n, (orig_segs, orig_vias) in snap.items():
+            nid = name_to_id.get(n)
+            if nid is None:
+                continue
+            cur_segs = [
+                s for s in pcb_data.segments
+                if s.net_id == nid and not getattr(s, "locked", False) and not getattr(s, "graphic", False)
+            ]
+            cur_vias = [v for v in pcb_data.vias if v.net_id == nid and not getattr(v, "locked", False)]
+            if cur_segs != orig_segs or cur_vias != orig_vias:
+                session._restore_net_copper(n, orig_segs, orig_vias)
+        return True
+    except Exception:
+        return False
+
+
 def _get_or_create_router_session(
     pcb_path: Path | str,
     *,
@@ -2068,6 +2140,7 @@ def _get_or_create_router_session(
     net_widths: dict[str, float] | None = None,
     no_via_in_smd_pad: bool = True,
     neckdown_radius_mm: float = 0.8,
+    layer_costs: list[float] | None = None,
     reuse_session: bool = True,
 ) -> tuple[Any, bool]:
     krt_py = str(KRT_PY_ROUTER)
@@ -2079,38 +2152,57 @@ def _get_or_create_router_session(
     from router_session import RouterSession  # type: ignore
 
     p = Path(pcb_path).resolve()
-    mtime_ns = p.stat().st_mtime_ns if p.exists() else 0
-    cache_key = (
-        str(p),
-        mtime_ns,
-        tuple(layers or ()),
-        round(float(track_width_mm), 4),
-        round(float(clearance_mm), 4),
-        round(float(via_size_mm), 4),
-        round(float(via_drill_mm), 4),
-        round(float(grid_step_mm), 4),
-        bool(no_via_in_smd_pad),
+    cache_key = _make_router_session_cache_key(
+        p,
+        layers=layers,
+        track_width_mm=track_width_mm,
+        clearance_mm=clearance_mm,
+        via_size_mm=via_size_mm,
+        via_drill_mm=via_drill_mm,
+        grid_step_mm=grid_step_mm,
+        no_via_in_smd_pad=no_via_in_smd_pad,
+        layer_costs=layer_costs,
     )
     session = _ROUTER_SESSION_CACHE.get(cache_key) if reuse_session else None
     cache_hit = session is not None
-    if session is None:
-        session = RouterSession.from_pcb_file(
-            str(p),
-            layers=layers,
-            track_width=track_width_mm,
-            clearance=clearance_mm,
-            via_size=via_size_mm,
-            via_drill=via_drill_mm,
-            grid_step=grid_step_mm,
-            via_cost=via_cost,
-            no_via_in_smd_pad=no_via_in_smd_pad,
-            soft_penalty_zones=soft_penalty_zones or [],
-            net_widths=net_widths or {},
-            neckdown_radius_mm=neckdown_radius_mm,
-        )
+    if cache_hit:
+        _ROUTER_SESSION_CACHE.move_to_end(cache_key)
+        # Reset mutable per-call configuration so earlier calls never leak penalties or widths
+        if hasattr(session, "set_soft_penalty_zones"):
+            session.set_soft_penalty_zones(soft_penalty_zones or [])
+        if hasattr(session, "net_widths") and isinstance(session.net_widths, dict):
+            session.net_widths.clear()
+            if net_widths:
+                session.net_widths.update({str(k): float(v) for k, v in net_widths.items()})
+        if hasattr(session, "neckdown_radius_mm"):
+            session.neckdown_radius_mm = float(neckdown_radius_mm)
+        if hasattr(session, "config") and hasattr(session.config, "via_cost"):
+            session.config.via_cost = int(via_cost)
+    else:
+        init_kwargs: dict[str, Any] = {
+            "layers": layers,
+            "track_width": track_width_mm,
+            "clearance": clearance_mm,
+            "via_size": via_size_mm,
+            "via_drill": via_drill_mm,
+            "grid_step": grid_step_mm,
+            "via_cost": via_cost,
+            "no_via_in_smd_pad": no_via_in_smd_pad,
+            "soft_penalty_zones": soft_penalty_zones or [],
+            "net_widths": net_widths or {},
+            "neckdown_radius_mm": neckdown_radius_mm,
+        }
+        if layer_costs is not None:
+            try:
+                init_params = inspect.signature(RouterSession.__init__).parameters
+            except (TypeError, ValueError):
+                init_params = {}
+            if "layer_costs" in init_params:
+                init_kwargs["layer_costs"] = list(layer_costs)
+        session = RouterSession.from_pcb_file(str(p), **init_kwargs)
         if reuse_session:
-            if len(_ROUTER_SESSION_CACHE) >= 4:
-                _ROUTER_SESSION_CACHE.pop(next(iter(_ROUTER_SESSION_CACHE)))
+            while len(_ROUTER_SESSION_CACHE) >= 4:
+                _ROUTER_SESSION_CACHE.popitem(last=False)
             _ROUTER_SESSION_CACHE[cache_key] = session
     return session, cache_hit
 
@@ -2134,6 +2226,9 @@ def route_nets_via_session(
     no_via_in_smd_pad: bool = True,
     neckdown_radius_mm: float = 0.8,
     cleanup: bool = True,
+    layer_costs: list[float] | None = None,
+    pad_subsets: dict[str, list[str]] | None = None,
+    negotiate: bool = True,
     reuse_session: bool = True,
 ) -> dict[str, Any]:
     """Route nets in-process using Ssbullock/KiCadRoutingTools' persistent Rust `RouterSession`.
@@ -2142,8 +2237,24 @@ def route_nets_via_session(
     bus bundling guide corridors, `--no-via-in-smd-pad`, per-net widths with fine-pitch
     pad neck-down, Rust path cleanup + zombie via pruning, and frontier diagnostics.
     """
+    p = Path(pcb_path).resolve()
+    cache_key = (
+        _make_router_session_cache_key(
+            p,
+            layers=layers,
+            track_width_mm=track_width_mm,
+            clearance_mm=clearance_mm,
+            via_size_mm=via_size_mm,
+            via_drill_mm=via_drill_mm,
+            grid_step_mm=grid_step_mm,
+            no_via_in_smd_pad=no_via_in_smd_pad,
+            layer_costs=layer_costs,
+        )
+        if reuse_session
+        else None
+    )
     session, cache_hit = _get_or_create_router_session(
-        pcb_path,
+        p,
         layers=layers,
         track_width_mm=track_width_mm,
         clearance_mm=clearance_mm,
@@ -2155,20 +2266,41 @@ def route_nets_via_session(
         net_widths=net_widths,
         no_via_in_smd_pad=no_via_in_smd_pad,
         neckdown_radius_mm=neckdown_radius_mm,
+        layer_costs=layer_costs,
         reuse_session=reuse_session,
     )
 
-    res = session.route_nets(
-        net_names,
-        rip_existing=rip_existing,
-        net_widths=net_widths,
-        soft_penalty_zones=soft_penalty_zones,
-        per_net_soft_penalty_zones=per_net_soft_penalty_zones,
-        bundle_buses=bundle_buses,
-        via_cost=via_cost,
-        cleanup=cleanup,
-        neckdown=True,
-    )
+    extra_rn_kwargs: dict[str, Any] = {}
+    try:
+        rn_params = inspect.signature(session.route_nets).parameters
+    except (TypeError, ValueError):
+        rn_params = {}
+    if layer_costs is not None and "layer_costs" in rn_params:
+        extra_rn_kwargs["layer_costs"] = list(layer_costs)
+    if pad_subsets is not None and "pad_subsets" in rn_params:
+        extra_rn_kwargs["pad_subsets"] = pad_subsets
+    if "negotiate" in rn_params:
+        extra_rn_kwargs["negotiate"] = bool(negotiate)
+
+    pre_snap = _snapshot_session_nets(session, list(net_names)) if reuse_session else None
+    try:
+        res = session.route_nets(
+            net_names,
+            rip_existing=rip_existing,
+            net_widths=net_widths,
+            soft_penalty_zones=soft_penalty_zones or [],
+            per_net_soft_penalty_zones=per_net_soft_penalty_zones,
+            bundle_buses=bundle_buses,
+            via_cost=via_cost,
+            cleanup=cleanup,
+            neckdown=True,
+            **extra_rn_kwargs,
+        )
+    finally:
+        if reuse_session and cache_key is not None:
+            if pre_snap is None or not _restore_session_nets(session, pre_snap):
+                _ROUTER_SESSION_CACHE.pop(cache_key, None)
+
     res["session_cache_hit"] = cache_hit
     res["session_init_ms"] = session.init_ms
     return res
@@ -2195,8 +2327,23 @@ def route_diff_pairs_via_session(
     reuse_session: bool = True,
 ) -> dict[str, Any]:
     """Route coupled differential pairs in-process via persistent `RouterSession.route_diff_pairs`."""
+    p = Path(pcb_path).resolve()
+    cache_key = (
+        _make_router_session_cache_key(
+            p,
+            layers=layers,
+            track_width_mm=track_width_mm,
+            clearance_mm=clearance_mm,
+            via_size_mm=via_size_mm,
+            via_drill_mm=via_drill_mm,
+            grid_step_mm=grid_step_mm,
+            no_via_in_smd_pad=no_via_in_smd_pad,
+        )
+        if reuse_session
+        else None
+    )
     session, cache_hit = _get_or_create_router_session(
-        pcb_path,
+        p,
         layers=layers,
         track_width_mm=track_width_mm,
         clearance_mm=clearance_mm,
@@ -2210,20 +2357,37 @@ def route_diff_pairs_via_session(
     )
     if not hasattr(session, "route_diff_pairs"):
         raise AttributeError("RouterSession.route_diff_pairs is not available")
-    res = session.route_diff_pairs(
-        pairs,
-        track_width=track_width_mm,
-        diff_pair_gap=diff_pair_gap_mm,
-        clearance=clearance_mm,
-        via_size=via_size_mm,
-        via_drill=via_drill_mm,
-        via_cost=via_cost,
-        turn_cost=turn_cost,
-        same_net_pad_clearance=same_net_pad_clearance_mm,
-        rip_existing=rip_existing,
-        soft_penalty_zones=soft_penalty_zones,
-        per_net_soft_penalty_zones=per_net_soft_penalty_zones,
-    )
+
+    dp_snap: dict[str, tuple[list[Any], list[Any]]] | None = None
+    if reuse_session and hasattr(session, "_resolve_diff_pair_specs"):
+        try:
+            member_nets: list[str] = []
+            for _base, pn, nn in session._resolve_diff_pair_specs(pairs):
+                member_nets.extend([pn, nn])
+            dp_snap = _snapshot_session_nets(session, member_nets)
+        except Exception:
+            dp_snap = None
+
+    try:
+        res = session.route_diff_pairs(
+            pairs,
+            track_width=track_width_mm,
+            diff_pair_gap=diff_pair_gap_mm,
+            clearance=clearance_mm,
+            via_size=via_size_mm,
+            via_drill=via_drill_mm,
+            via_cost=via_cost,
+            turn_cost=turn_cost,
+            same_net_pad_clearance=same_net_pad_clearance_mm,
+            rip_existing=rip_existing,
+            soft_penalty_zones=soft_penalty_zones or [],
+            per_net_soft_penalty_zones=per_net_soft_penalty_zones,
+        )
+    finally:
+        if reuse_session and cache_key is not None:
+            if dp_snap is None or not _restore_session_nets(session, dp_snap):
+                _ROUTER_SESSION_CACHE.pop(cache_key, None)
+
     res["session_cache_hit"] = cache_hit
     res["session_init_ms"] = session.init_ms
     return res
@@ -2298,6 +2462,13 @@ def autoroute_nets(
     in_process: bool | None = None,
     emi_avoidance: bool = True,
     bundle_buses: bool = True,
+    respect_explicit_width: bool = False,
+    allow_via_in_pad: bool = False,
+    layer_costs: list[float] | None = None,
+    custom_soft_penalty_zones: list[dict[str, Any]] | None = None,
+    pad_subsets: dict[str, list[str]] | None = None,
+    negotiate: bool = True,
+    verbose: bool = False,
 ) -> str:
     """Obstacle-aware Rust A* autorouting for one or more nets, injected LIVE into KiCad (never saves to disk).
 
@@ -2324,7 +2495,7 @@ def autoroute_nets(
         layers: Optional copper layers (e.g. ['F.Cu', 'B.Cu']; auto-detects inner signal layers on >=4L boards).
         rip_existing: If True, rips up existing tracks on net_names and cleanly reroutes them.
         bus: If True, enables laminar parallel bus routing.
-        via_cost: Via penalty cost in 0.1 mm grid steps (default 80 = 8 mm path equivalent).
+        via_cost: Via penalty cost in 0.1 mm grid steps (default 260 = 26 mm path equivalent).
         power_nets: Optional list of wider net names to preserve custom trace widths.
         power_widths_mm: Optional matching widths in mm for power_nets.
         allow_blocker_shove: If True, allows co-routing/shoving nearby blocking signal nets if a net fails (default False).
@@ -2334,6 +2505,17 @@ def autoroute_nets(
             crystals/power diodes block tracks on their own side and vias everywhere; larger 2-terminal parts
             block vias. Nets that fail under keepouts are retried once with magnetics-only keepouts.
         fast: If True, batch wave mode: no zone refill / zone-island analysis (refill + full DRC once at end of wave).
+        in_process: If True/False, force or disable in-process Rust RouterSession (default None = auto).
+        emi_avoidance: If True (default), apply automatic EMI soft penalty zones for sensitive nets around noisy parts.
+        bundle_buses: If True (default), group related bus nets into parallel guide corridors.
+        respect_explicit_width: If True and track_width_mm is provided, do not let NetClass rules silently promote width.
+        allow_via_in_pad: If True, allow via-in-pad (HDI/VIPPO & thermal pads) instead of rejecting SMD pad vias.
+        layer_costs: Optional per-layer cost multipliers matching `layers` (overrides default [1.0, 1.5] / [6.0, 1.0]).
+        custom_soft_penalty_zones: Optional list of custom soft-penalty zone dicts (merged with auto EMI zones, or
+            replacing them when `emi_avoidance=False`). Dicts with `"net"` or `"nets"` apply per-net.
+        pad_subsets: Optional `{net_name: [pad_ref, ...]}` subset routing hint forwarded to RouterSession if supported.
+        negotiate: Forwarded to RouterSession if supported (default True).
+        verbose: If True, include empty/boilerplate diagnostic arrays and full keepout ref lists in JSON output.
     """
     t_start = time.perf_counter()
     timings: dict[str, float] = {}
@@ -2347,10 +2529,10 @@ def autoroute_nets(
         return out
 
     if not net_names:
-        return json.dumps({"status": "error", "error": "Provide at least one net name in net_names."})
+        return json.dumps({"status": "error", "error": "Provide at least one net name in net_names."}, separators=(",", ":"))
     krt_err = _ensure_krt_available()
     if krt_err:
-        return json.dumps({"status": "error", "error": krt_err})
+        return json.dumps({"status": "error", "error": krt_err}, separators=(",", ":"))
 
     _, board = connect()
     # Fail-fast guard: refuse nets whose non-TP pads sit outside Edge.Cuts,
@@ -2369,7 +2551,7 @@ def autoroute_nets(
                     ),
                     "offboard_pads": offboard_hits[:12],
                 },
-                indent=2,
+                separators=(",", ":"),
             )
     except Exception:
         deferred_offboard_tps = set()
@@ -2416,10 +2598,36 @@ def autoroute_nets(
             if canon not in expanded_ordered:
                 expanded_ordered.append(canon)
 
+    def _stable_param_hash(obj: Any) -> str:
+        if obj is None:
+            return ""
+        raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
     params_key = _route_params_key(
-        w=eff_width, c=eff_clearance, vs=eff_via_size, vd=eff_via_drill, layers=layers, rip=rip_existing, bus=bus,
-        via_cost=via_cost, pn=power_nets, pw=power_widths_mm, shove=allow_blocker_shove, esc=allow_escalation,
-        body=body_keepouts, fast=fast,
+        w=eff_width,
+        c=eff_clearance,
+        vs=eff_via_size,
+        vd=eff_via_drill,
+        layers=layers,
+        rip=rip_existing,
+        bus=bus,
+        via_cost=via_cost,
+        pn=power_nets,
+        pw=power_widths_mm,
+        shove=allow_blocker_shove,
+        esc=allow_escalation,
+        body=body_keepouts,
+        fast=fast,
+        emi=bool(emi_avoidance),
+        bundle=bool(bundle_buses),
+        in_proc=in_process,
+        vip=bool(allow_via_in_pad),
+        req_w=bool(respect_explicit_width),
+        neg=bool(negotiate),
+        cspz=_stable_param_hash(custom_soft_penalty_zones),
+        lc=_stable_param_hash(layer_costs),
+        psub=_stable_param_hash(pad_subsets),
     )
 
     t0 = time.perf_counter()
@@ -2446,7 +2654,7 @@ def autoroute_nets(
                     ),
                     "elapsed_s": _elapsed(),
                 },
-                indent=2,
+                separators=(",", ":"),
             )
         skip_low = {n.lower() for n in skipped_unchanged}
         allowed_nets = {n for n in allowed_nets if n.lower() not in skip_low}
@@ -2489,15 +2697,18 @@ def autoroute_nets(
     eff_layers = list(layers) if layers else _auto_signal_layers(board)
     poured_plane_layers = _detect_poured_plane_layers(board)
     is_two_layer = int(board.get_copper_layer_count()) <= 2
-    layer_costs: list[float] | None = None
-    if any(lyr in poured_plane_layers for lyr in eff_layers) and any(lyr not in poured_plane_layers for lyr in eff_layers):
+    eff_layer_costs: list[float] | None = None
+    if layer_costs is not None:
+        eff_layer_costs = [float(x) for x in layer_costs]
+    elif any(lyr in poured_plane_layers for lyr in eff_layers) and any(lyr not in poured_plane_layers for lyr in eff_layers):
         # Strongly penalize routing signals through poured inner power/GND planes (e.g. cogless In1.Cu +BATT)
-        layer_costs = [6.0 if lyr in poured_plane_layers else 1.0 for lyr in eff_layers]
+        eff_layer_costs = [6.0 if lyr in poured_plane_layers else 1.0 for lyr in eff_layers]
     elif is_two_layer and "B.Cu" in poured_plane_layers and eff_layers == ["F.Cu", "B.Cu"]:
         # On 2-layer boards with a B.Cu ground plane, prefer F.Cu while avoiding pointless 2-via hops back to F.Cu
-        layer_costs = [1.0, 1.5]
+        eff_layer_costs = [1.0, 1.5]
 
     # Auto-inherit declared KiCad NetClass track widths for every target net (enforces consistent net widths!)
+    # Skipped when caller explicitly passes `respect_explicit_width=True` with a `track_width_mm`.
     eff_power_nets: list[str] = list(power_nets or [])
     eff_power_widths: list[float] = [float(w) for w in (power_widths_mm or [])]
     if len(eff_power_nets) != len(eff_power_widths):
@@ -2505,22 +2716,23 @@ def autoroute_nets(
     explicit_pwr_lower = {p.lower() for p in eff_power_nets}
     inherited_netclass_widths: dict[str, float] = {}
     min_board_w_nc = float(proj_rules["rules"]["min_track_width_mm"])
-    for target_n in sorted(allowed_nets):
-        if target_n.lower() in explicit_pwr_lower:
-            continue
-        orig_nc_w = round(float(resolve_net_rule(proj_rules, target_n).get("track_width_mm", eff_width)), 4)
-        nc_w = orig_nc_w
-        net_pitch = _min_target_pad_pitch_mm(board, {target_n})
-        capped_by_pitch = False
-        if net_pitch is not None and net_pitch <= 0.85:
-            pitch_cap = round(max(min_board_w_nc, net_pitch - eff_clearance - 0.10), 4)
-            if pitch_cap < nc_w - 0.005:
-                nc_w = pitch_cap
-                capped_by_pitch = True
-        if orig_nc_w > min_board_w_nc + 0.01 and (nc_w >= eff_width - 0.01 or capped_by_pitch):
-            eff_power_nets.append(target_n)
-            eff_power_widths.append(nc_w)
-            inherited_netclass_widths[target_n] = nc_w
+    if not (respect_explicit_width and track_width_mm is not None):
+        for target_n in sorted(allowed_nets):
+            if target_n.lower() in explicit_pwr_lower:
+                continue
+            orig_nc_w = round(float(resolve_net_rule(proj_rules, target_n).get("track_width_mm", eff_width)), 4)
+            nc_w = orig_nc_w
+            net_pitch = _min_target_pad_pitch_mm(board, {target_n})
+            capped_by_pitch = False
+            if net_pitch is not None and net_pitch <= 0.85:
+                pitch_cap = round(max(min_board_w_nc, net_pitch - eff_clearance - 0.10), 4)
+                if pitch_cap < nc_w - 0.005:
+                    nc_w = pitch_cap
+                    capped_by_pitch = True
+            if orig_nc_w > min_board_w_nc + 0.01 and (nc_w >= eff_width - 0.01 or capped_by_pitch):
+                eff_power_nets.append(target_n)
+                eff_power_widths.append(nc_w)
+                inherited_netclass_widths[target_n] = nc_w
 
     min_pad_pitch = _min_target_pad_pitch_mm(board, allowed_nets)
     grid_step_mm = 0.05 if (min_pad_pitch is not None and min_pad_pitch <= 0.85) else 0.1
@@ -2622,6 +2834,7 @@ def autoroute_nets(
         route_engine = "route_py"
         session_frontier_diags: dict[str, Any] = {}
         session_soft_zones_count = 0
+        session_fallback_error: str | None = None
         use_in_process = (
             bool(in_process)
             if in_process is not None
@@ -2648,6 +2861,22 @@ def autoroute_nets(
                     if (body_keepouts and body_infos)
                     else []
                 )
+                eff_per_net_zones: dict[str, list[dict[str, Any]]] = {
+                    k: list(v) for k, v in per_net_emi_zones.items()
+                }
+                for cz in custom_soft_penalty_zones or []:
+                    if not isinstance(cz, dict):
+                        continue
+                    cz_targets: list[str] = []
+                    if cz.get("nets"):
+                        cz_targets = [str(n) for n in cz["nets"] if n]
+                    elif cz.get("net"):
+                        cz_targets = [str(cz["net"])]
+                    if cz_targets:
+                        for tn in cz_targets:
+                            eff_per_net_zones.setdefault(tn, []).append(cz)
+                    else:
+                        soft_zones.append(cz)
                 session_soft_zones_count = len(soft_zones)
                 pw_map = {
                     str(n): float(w)
@@ -2666,11 +2895,14 @@ def autoroute_nets(
                     rip_existing=rip_existing,
                     net_widths=pw_map,
                     soft_penalty_zones=soft_zones,
-                    per_net_soft_penalty_zones=per_net_emi_zones or None,
+                    per_net_soft_penalty_zones=eff_per_net_zones or None,
                     bundle_buses=bool(bundle_buses or bus),
-                    no_via_in_smd_pad=True,
+                    no_via_in_smd_pad=not bool(allow_via_in_pad),
                     neckdown_radius_mm=0.8,
                     cleanup=True,
+                    layer_costs=eff_layer_costs,
+                    pad_subsets=pad_subsets,
+                    negotiate=negotiate,
                 )
                 session_routed_nets = list(s_res.get("routed") or [])
                 session_failed = list(s_res.get("failed") or [])
@@ -2769,9 +3001,10 @@ def autoroute_nets(
                                 encoding="utf-8",
                             )
                             in_pcb = staged_pcb
-                        except Exception:
-                            pass
-            except Exception:
+                        except Exception as stage_exc:
+                            session_fallback_error = f"staging_{type(stage_exc).__name__}: {stage_exc}"
+            except Exception as exc:
+                session_fallback_error = f"{type(exc).__name__}: {exc}"
                 used_session_only = False
                 route_engine = "route_py"
 
@@ -2827,8 +3060,8 @@ def autoroute_nets(
                 ]
                 if ordering == "power_trunks_first":
                     c.extend(["--ordering", "original"])
-                if layer_costs:
-                    c.extend(["--layer-costs", *[str(lc) for lc in layer_costs]])
+                if eff_layer_costs:
+                    c.extend(["--layer-costs", *[str(lc) for lc in eff_layer_costs]])
                 if with_rip:
                     c.extend(["--rip-existing-nets", *net_names, "--force-reroute"])
                 if bus:
@@ -2885,7 +3118,7 @@ def autoroute_nets(
             if out_pcb.exists() and had_failure and not timed_out_budget and (route_deadline - time.perf_counter()) >= 10.0:
                 retry_cmd = list(cmd)
                 changed_retry = False
-                if min_pad_pitch is not None and min_pad_pitch <= 0.85 and eff_width > min_board_w + 0.01:
+                if not respect_explicit_width and min_pad_pitch is not None and min_pad_pitch <= 0.85 and eff_width > min_board_w + 0.01:
                     neck_w = round(max(min_board_w, min(eff_width, min_pad_pitch - eff_clearance - 0.10)), 4)
                     eff_pw_low = {p.lower() for p in eff_power_nets} if eff_power_nets and eff_power_widths else set()
                     if eff_pw_low and all(n.lower() in eff_pw_low for n in allowed_nets):
@@ -2920,12 +3153,13 @@ def autoroute_nets(
                         "failed_nets": sorted(allowed_nets),
                         "unrouted_diagnostics": unr_diag,
                         **({"frontier_diagnostics": session_frontier_diags} if session_frontier_diags else {}),
+                        **({"session_fallback_error": session_fallback_error} if session_fallback_error else {}),
                         "next_step": "Inspect unrouted_diagnostics and shove/move the blocking trace/component or route manually — do NOT blindly re-call autoroute_nets on the same blocked net.",
                         "stdout_tail": (proc.stdout or "")[-800:],
                         "stderr_tail": (proc.stderr or "")[-800:],
                         "elapsed_s": _elapsed(),
                     },
-                    indent=2,
+                    separators=(",", ":"),
                 )
 
             route_summary = _parse_router_summary(proc.stdout or "")
@@ -2971,8 +3205,8 @@ def autoroute_nets(
         else:
             after_segs, after_vias = _parse_pcb_segments_and_vias(out_pcb)
 
-        # Via-in-pad guard: never inject a net whose new via drill lands inside an SMD pad.
-        if smd_pads:
+        # Via-in-pad guard: never inject a net whose new via drill lands inside an SMD pad (unless allow_via_in_pad=True).
+        if smd_pads and not allow_via_in_pad:
             new_vias = _new_vias_for_nets(before_vias, after_vias, {n.lower() for n in inject_allowed})
             via_in_pad_rejected = find_vias_in_smd_pads(new_vias, smd_pads)
             if via_in_pad_rejected:
@@ -3174,14 +3408,15 @@ def autoroute_nets(
                         f"bystander_unconnected_regressed={len(bystander_unconn_regressed)}). Live board was restored untouched."
                     ),
                     "nets": net_names,
-                    "bystander_nets_ignored": bystander_ignored,
-                    "bystander_unconnected_regressed": bystander_unconn_regressed,
-                    "zone_split_warnings": zone_split_warnings,
-                    "via_in_pad_rejected": via_in_pad_rejected,
+                    **({"session_fallback_error": session_fallback_error} if session_fallback_error else {}),
+                    **({"bystander_nets_ignored": bystander_ignored} if (bystander_ignored or verbose) else {}),
+                    **({"bystander_unconnected_regressed": bystander_unconn_regressed} if bystander_unconn_regressed else {}),
+                    **({"zone_split_warnings": zone_split_warnings} if zone_split_warnings else {}),
+                    **({"via_in_pad_rejected": via_in_pad_rejected} if via_in_pad_rejected else {}),
                     "drc_samples": bad_samples,
                     "elapsed_s": _elapsed(),
                 },
-                indent=2,
+                separators=(",", ":"),
             )
         # Accepted: this post-route gate becomes the next call's pre-route gate (same fingerprint)
         _gate_cache_put(
@@ -3276,6 +3511,13 @@ def autoroute_nets(
                         allow_blocker_shove=False,
                         body_keepouts=body_keepouts,
                         fast=fast,
+                        emi_avoidance=emi_avoidance,
+                        bundle_buses=bundle_buses,
+                        respect_explicit_width=respect_explicit_width,
+                        allow_via_in_pad=allow_via_in_pad,
+                        layer_costs=layer_costs,
+                        custom_soft_penalty_zones=custom_soft_penalty_zones,
+                        negotiate=negotiate,
                     )
                 )
                 extra_copper_changed = True
@@ -3401,8 +3643,8 @@ def autoroute_nets(
                         cvx, cvy = float(cand["x_mm"]), float(cand["y_mm"])
                         if not all(math.hypot(cvx - rvx, cvy - rvy) >= min_via_sep for rvx, rvy in reserved_vias):
                             continue
-                        # Never drop an escape via into an SMD pad
-                        if smd_pads and find_vias_in_smd_pads([(dnet, cvx, cvy, eff_via_size, eff_via_drill)], smd_pads):
+                        # Never drop an escape via into an SMD pad (unless allow_via_in_pad=True)
+                        if smd_pads and not allow_via_in_pad and find_vias_in_smd_pads([(dnet, cvx, cvy, eff_via_size, eff_via_drill)], smd_pads):
                             continue
                         if esc_ko_polys and (
                             _via_hits_keepouts(cvx, cvy, eff_via_size * 0.5, esc_ko_polys)
@@ -3473,6 +3715,13 @@ def autoroute_nets(
                             allow_blocker_shove=False,
                             body_keepouts=body_keepouts,
                             fast=fast,
+                            emi_avoidance=emi_avoidance,
+                            bundle_buses=bundle_buses,
+                            respect_explicit_width=respect_explicit_width,
+                            allow_via_in_pad=allow_via_in_pad,
+                            layer_costs=layer_costs,
+                            custom_soft_penalty_zones=custom_soft_penalty_zones,
+                            negotiate=negotiate,
                         )
                     )
                     if esc_res.get("status") == "ok":
@@ -3496,70 +3745,109 @@ def autoroute_nets(
             fp_after = _live_copper_fingerprint(board)
         _fail_memo_put(fp_after, params_key, failed_nets)
 
-    return json.dumps(
-        {
-            "status": "ok",
-            "engine": route_engine,
-            "returncode": proc.returncode,
-            "nets": net_names,
-            "shoved_blocker_nets": shoved_blockers,
-            "shove_rolled_back": shove_rolled_back,
-            "escape_stubs_added": escape_stubs_added,
-            "segments_added": segs_added,
-            "vias_added": vias_added,
-            "items_ripped": removed,
-            "layers_used": eff_layers,
-            "layer_costs_used": layer_costs,
-            "net_ordering": ordering_used,
-            "effective_rules": {
-                "track_width_mm": round(eff_width, 4),
-                "clearance_mm": round(eff_clearance, 4),
-                "via_size_mm": round(eff_via_size, 4),
-                "via_drill_mm": round(eff_via_drill, 4),
-                "grid_step_mm": grid_step_mm,
-                "clamped_rules": clamped_rules,
-            },
-            "body_keepouts": {
-                "enabled": bool(body_keepouts),
-                "count": len(keepouts),
-                "refs": [f"{k['ref']}:{k['tier']}:{k['mode']}" for k in keepouts][:40],
-                "relaxed_retry_nets": keepout_relaxed_nets,
-            },
-            "emi_protection": emi_protection,
-            "via_in_pad_rejected": via_in_pad_rejected,
-            **({"partially_rolled_back_nets": partial_rolled_back} if partial_rolled_back else {}),
-            **({"deferred_offboard_tps_ignored": sorted(deferred_offboard_tps)} if deferred_offboard_tps else {}),
-            "fast_mode": bool(fast),
-            "zones_refilled": bool(zones_refilled_pre or zones_refilled_post),
-            "zone_refill_skipped_unchanged": bool(has_zones and not fast and not zones_refilled_pre),
-            "gate_cache_hit": gate_cache_hit,
-            "skipped_unchanged_failures": skipped_unchanged,
-            "zone_split_warnings": zone_split_warnings,
-            "bystander_nets_ignored": bystander_ignored,
-            "failed_count": len(failed_nets),
-            "failed_nets": failed_nets,
-            "unrouted_diagnostics": unrouted_diags,
-            **({"frontier_diagnostics": session_frontier_diags} if (failed_nets and session_frontier_diags) else {}),
-            "router_summary": "\n".join((proc.stdout or "").splitlines()[-8:]),
-            "elapsed_s": _elapsed(),
-            "undoable": True,
-            **(
-                {
-                    "next_step": (
-                        "Blocked net(s) detected: inspect unrouted_diagnostics and shove/move the blocking trace or component, "
-                        "or route an escape via route_segments_batch — do NOT blindly re-call autoroute_nets on the same blocked net."
-                    )
-                }
-                if failed_nets
-                else (
-                    {"next_step": "Wave mode: call refill_zones once and run a full DRC after the last fast autoroute call."}
-                    if fast
-                    else {}
-                )
-            ),
-        },
-        indent=2,
+    failed_low = {str(n).lower() for n in failed_nets}
+    routed_count = max(0, len(allowed_nets) - sum(1 for n in allowed_lower if n in failed_low))
+
+    eff_rules_out: dict[str, Any] = {
+        "track_width_mm": round(eff_width, 4),
+        "clearance_mm": round(eff_clearance, 4),
+        "via_size_mm": round(eff_via_size, 4),
+        "via_drill_mm": round(eff_via_drill, 4),
+        "grid_step_mm": grid_step_mm,
+    }
+    if clamped_rules or verbose:
+        eff_rules_out["clamped_rules"] = clamped_rules
+
+    ko_refs_all = [f"{k['ref']}:{k['tier']}:{k['mode']}" for k in keepouts]
+    body_ko_out: dict[str, Any] = {
+        "enabled": bool(body_keepouts),
+        "count": len(keepouts),
+    }
+    if verbose:
+        body_ko_out["refs"] = ko_refs_all[:40]
+        body_ko_out["relaxed_retry_nets"] = keepout_relaxed_nets
+    else:
+        if ko_refs_all:
+            # Prioritize magnetic keepouts first, capping to 5 entries in compact mode
+            mag_refs = [r for r in ko_refs_all if ":magnetic:" in r]
+            other_refs = [r for r in ko_refs_all if ":magnetic:" not in r]
+            short_refs = (mag_refs + other_refs)[:5]
+            body_ko_out["refs"] = short_refs
+            if len(ko_refs_all) > len(short_refs):
+                body_ko_out["refs_truncated"] = len(ko_refs_all) - len(short_refs)
+        if keepout_relaxed_nets:
+            body_ko_out["relaxed_retry_nets"] = keepout_relaxed_nets
+
+    emi_active = bool(
+        emi_protection.get("emi_soft_zones", 0)
+        or emi_protection.get("noisy_components")
+        or emi_protection.get("sensitive_nets")
     )
+
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "engine": route_engine,
+        "nets": net_names,
+        "routed_count": routed_count,
+        "failed_count": len(failed_nets),
+        "failed_nets": failed_nets,
+        "segments_added": segs_added,
+        "vias_added": vias_added,
+        "layers_used": eff_layers,
+        "effective_rules": eff_rules_out,
+        "body_keepouts": body_ko_out,
+        "fast_mode": bool(fast),
+        "zones_refilled": bool(zones_refilled_pre or zones_refilled_post),
+        "zone_refill_skipped_unchanged": bool(has_zones and not fast and not zones_refilled_pre),
+        "gate_cache_hit": gate_cache_hit,
+        "elapsed_s": _elapsed(),
+        "undoable": True,
+    }
+    if proc.returncode != 0 or verbose:
+        payload["returncode"] = proc.returncode
+    if removed > 0 or verbose:
+        payload["items_ripped"] = removed
+    if eff_layer_costs is not None or verbose:
+        payload["layer_costs_used"] = eff_layer_costs
+    if ordering_used != "mps" or verbose:
+        payload["net_ordering"] = ordering_used
+    if emi_active or verbose:
+        payload["emi_protection"] = emi_protection
+    if shoved_blockers or verbose:
+        payload["shoved_blocker_nets"] = shoved_blockers
+    if shove_rolled_back or verbose:
+        payload["shove_rolled_back"] = shove_rolled_back
+    if escape_stubs_added or verbose:
+        payload["escape_stubs_added"] = escape_stubs_added
+    if via_in_pad_rejected or verbose:
+        payload["via_in_pad_rejected"] = via_in_pad_rejected
+    if partial_rolled_back:
+        payload["partially_rolled_back_nets"] = partial_rolled_back
+    if deferred_offboard_tps:
+        payload["deferred_offboard_tps_ignored"] = sorted(deferred_offboard_tps)
+    if skipped_unchanged or verbose:
+        payload["skipped_unchanged_failures"] = skipped_unchanged
+    if zone_split_warnings or verbose:
+        payload["zone_split_warnings"] = zone_split_warnings
+    if bystander_ignored or verbose:
+        payload["bystander_nets_ignored"] = bystander_ignored
+    if unrouted_diags or verbose:
+        payload["unrouted_diagnostics"] = unrouted_diags
+    if (failed_nets and session_frontier_diags) or (verbose and session_frontier_diags):
+        payload["frontier_diagnostics"] = session_frontier_diags
+    if session_fallback_error:
+        payload["session_fallback_error"] = session_fallback_error
+    if verbose or failed_nets:
+        payload["router_summary"] = "\n".join((proc.stdout or "").splitlines()[-8:])
+    if failed_nets:
+        payload["next_step"] = (
+            "Blocked net(s) detected: inspect unrouted_diagnostics and shove/move the blocking trace or component, "
+            "or route an escape via route_segments_batch — do NOT blindly re-call autoroute_nets on the same blocked net."
+        )
+    elif fast:
+        payload["next_step"] = "Wave mode: call refill_zones once and run a full DRC after the last fast autoroute call."
+
+    return json.dumps(payload, separators=(",", ":"))
 
 
 def _build_body_avoidance_pcb_copy(
@@ -3605,6 +3893,9 @@ def autoroute_diff_pairs(
     body_keepouts: bool = True,
     emi_avoidance: bool = True,
     in_process: bool | None = None,
+    fast: bool = False,
+    refill_zones: bool = True,
+    verbose: bool = False,
 ) -> str:
     """Route coupled differential pairs via Rust Dubins pose router (`route_diff.py`) LIVE into KiCad (never saves to disk).
 
@@ -3612,6 +3903,8 @@ def autoroute_diff_pairs(
     switching regulators block the pair on ALL copper layers (courtyard +0.5 mm), ICs/power diodes/crystals block
     their own side + vias, larger passives block vias. If the pair fails, it is retried with magnetics-only
     keepouts (never routed under L*/switchers). Routed vias landing inside SMD pads are rejected.
+    fast (default False): wave mode — skips post-route zone refill and ignores stale zone fills in short/crossing gate.
+    refill_zones (default True): when False, skips zone refill so multiple diff pairs can be batched before refilling once.
     """
     t_start = time.perf_counter()
     timings: dict[str, float] = {}
@@ -3625,10 +3918,10 @@ def autoroute_diff_pairs(
         return out
 
     if not net_patterns:
-        return json.dumps({"status": "error", "error": "Provide differential pair net_patterns."})
+        return json.dumps({"status": "error", "error": "Provide differential pair net_patterns."}, separators=(",", ":"))
     krt_err = _ensure_krt_available()
     if krt_err:
-        return json.dumps({"status": "error", "error": krt_err})
+        return json.dumps({"status": "error", "error": krt_err}, separators=(",", ":"))
 
     _, board = connect()
     deferred_offboard_tps, _offboard_dp_hits = _scan_offboard_pads(board, net_patterns)
@@ -3711,6 +4004,10 @@ def autoroute_diff_pairs(
     keepouts_relaxed = False
     dp_engine = "route_diff_py"
     dp_skew_mm: dict[str, float] = {}
+    session_fallback_error: str | None = None
+    dp_session_failed_pairs: list[str] = []
+    dp_session_diags: dict[str, Any] = {}
+    should_refill_zones = bool(refill_zones) and not bool(fast)
     t0 = time.perf_counter()
     with temp_board_snapshot(board) as in_pcb:
         out_pcb = in_pcb.parent / f"diff_{in_pcb.name}"
@@ -3766,6 +4063,8 @@ def autoroute_diff_pairs(
                 dp_routed_pairs = list(dp_res.get("routed") or [])
                 dp_routed_nets = list(dp_res.get("routed_nets") or [])
                 dp_failed_pairs = list(dp_res.get("failed") or [])
+                dp_session_failed_pairs = list(dp_failed_pairs)
+                dp_session_diags = dict(dp_res.get("diagnostics") or {})
                 dp_skew_mm = dict(dp_res.get("skew_mm") or {})
 
                 if dp_routed_pairs and not dp_failed_pairs:
@@ -3824,7 +4123,8 @@ def autoroute_diff_pairs(
                     ):
                         staged_in_pcb = staged_path
                         fallback_patterns = [f"{p}*" for p in dp_failed_pairs]
-            except Exception:
+            except Exception as exc:
+                session_fallback_error = f"{type(exc).__name__}: {exc}"
                 used_dp_session_only = False
                 dp_engine = "route_diff_py"
 
@@ -3930,15 +4230,26 @@ def autoroute_diff_pairs(
                 proc = _run_dp(exact_cmd, route_env, min_t=10.0)
             _tick("route", t0)
             if not out_pcb.exists():
+                dp_unr_diag: list[dict[str, Any]] = []
+                try:
+                    dp_unr_diag = _diagnose_unrouted_endpoints(
+                        board, target_nets=set(matched_diff_nets) or None, clearance_mm=eff_clearance, via_diam_mm=eff_via_size
+                    )
+                except Exception:
+                    dp_unr_diag = []
                 return json.dumps(
                     {
-                        "status": "error",
+                        "status": "timeout" if dp_timed_out else "error",
                         "returncode": proc.returncode,
+                        **({"timed_out": True} if dp_timed_out else {}),
+                        "unrouted_diagnostics": dp_unr_diag,
+                        **({"session_diagnostics": dp_session_diags} if dp_session_diags else {}),
+                        **({"session_fallback_error": session_fallback_error} if session_fallback_error else {}),
                         "stdout_tail": (proc.stdout or "")[-800:],
                         "stderr_tail": (proc.stderr or "")[-800:],
                         "elapsed_s": _elapsed(),
                     },
-                    indent=2,
+                    separators=(",", ":"),
                 )
 
         if used_dp_session_only:
@@ -3958,10 +4269,16 @@ def autoroute_diff_pairs(
         segs_added, vias_added = 0, 0
         if copper_changed and inject_nets:
             t0 = time.perf_counter()
-            in_shorts, in_crossings, _ = _count_short_cross_drc(in_pcb)
+            if fast:
+                in_shorts, in_crossings, _, _, _ = _snapshot_copper_gate(in_pcb, ignore_zone_items=True)
+            else:
+                in_shorts, in_crossings, _ = _count_short_cross_drc(in_pcb)
             _tick("drc_pre", t0)
             t0 = time.perf_counter()
-            out_shorts, out_crossings, bad_samples = _count_short_cross_drc(out_pcb)
+            if fast:
+                out_shorts, out_crossings, _, _, bad_samples = _snapshot_copper_gate(out_pcb, ignore_zone_items=True)
+            else:
+                out_shorts, out_crossings, bad_samples = _count_short_cross_drc(out_pcb)
             _tick("drc_post", t0)
             if out_shorts > in_shorts or out_crossings > in_crossings:
                 return json.dumps(
@@ -3974,10 +4291,11 @@ def autoroute_diff_pairs(
                         ),
                         "net_patterns": net_patterns,
                         "drc_samples": bad_samples,
-                        "via_in_pad_rejected": via_in_pad_rejected,
+                        **({"via_in_pad_rejected": via_in_pad_rejected} if via_in_pad_rejected else {}),
+                        **({"session_fallback_error": session_fallback_error} if session_fallback_error else {}),
                         "elapsed_s": _elapsed(),
                     },
-                    indent=2,
+                    separators=(",", ":"),
                 )
 
             t0 = time.perf_counter()
@@ -3995,7 +4313,7 @@ def autoroute_diff_pairs(
             _tick("inject", t0)
 
         zones_refilled = False
-        if has_zones and (segs_added or vias_added):
+        if has_zones and should_refill_zones and (segs_added or vias_added):
             t0 = time.perf_counter()
             try:
                 board.refill_zones()
@@ -4008,40 +4326,92 @@ def autoroute_diff_pairs(
             _tick("refill", t0)
 
     diff_summary = _parse_router_summary(proc.stdout or "")
+    failed_pairs = list(diff_summary.get("failed_diff_pairs", []) or [])
+    partial_pairs = list(diff_summary.get("partial_diff_pairs", []) or [])
+    incomplete_pairs = list(diff_summary.get("member_incomplete_pairs", []) or [])
+    if not failed_pairs and dp_session_failed_pairs and not used_dp_session_only and segs_added == 0:
+        failed_pairs = list(dp_session_failed_pairs)
 
-    return json.dumps(
-        {
-            "status": "ok",
-            "engine": dp_engine,
-            "net_patterns": net_patterns,
-            "layers_used": eff_layers,
-            "effective_rules": {
-                "track_width_mm": round(eff_width, 4),
-                "clearance_mm": round(eff_clearance, 4),
-                "via_size_mm": round(eff_via_size, 4),
-                "via_drill_mm": round(eff_via_drill, 4),
-            },
-            "zones_refilled": zones_refilled,
-            "segments_added": segs_added,
-            "vias_added": vias_added,
-            "skew_mm": dp_skew_mm,
-            "failed_pairs": diff_summary.get("failed_diff_pairs", []),
-            "partial_pairs": diff_summary.get("partial_diff_pairs", []),
-            "incomplete_pairs": diff_summary.get("member_incomplete_pairs", []),
-            "body_keepouts": {
-                "enabled": bool(body_keepouts),
-                "count": len(keepouts),
-                "refs": [f"{k['ref']}:{k['tier']}:{k['mode']}" for k in keepouts][:40],
-                "relaxed_to_magnetics_only": keepouts_relaxed,
-            },
-            "emi_protection": emi_protection,
-            "via_in_pad_rejected": via_in_pad_rejected,
-            "router_summary": "\n".join((proc.stdout or "").splitlines()[-8:]),
-            "elapsed_s": _elapsed(),
-            "undoable": True,
-        },
-        indent=2,
+    any_dp_failed = bool(
+        failed_pairs or partial_pairs or incomplete_pairs or via_in_pad_rejected
+        or (segs_added == 0 and vias_added == 0 and bool(matched_diff_nets))
     )
+    dp_unrouted_diags: list[dict[str, Any]] = []
+    if any_dp_failed:
+        try:
+            dp_unrouted_diags = _diagnose_unrouted_endpoints(
+                board,
+                target_nets=set(matched_diff_nets) or None,
+                clearance_mm=eff_clearance,
+                via_diam_mm=eff_via_size,
+            )
+        except Exception:
+            dp_unrouted_diags = []
+
+    dp_ko_refs = [f"{k['ref']}:{k['tier']}:{k['mode']}" for k in keepouts]
+    dp_body_ko: dict[str, Any] = {
+        "enabled": bool(body_keepouts),
+        "count": len(keepouts),
+    }
+    if verbose:
+        dp_body_ko["refs"] = dp_ko_refs[:40]
+        dp_body_ko["relaxed_to_magnetics_only"] = keepouts_relaxed
+    else:
+        if dp_ko_refs:
+            mag_refs = [r for r in dp_ko_refs if ":magnetic:" in r]
+            other_refs = [r for r in dp_ko_refs if ":magnetic:" not in r]
+            short_refs = (mag_refs + other_refs)[:5]
+            dp_body_ko["refs"] = short_refs
+            if len(dp_ko_refs) > len(short_refs):
+                dp_body_ko["refs_truncated"] = len(dp_ko_refs) - len(short_refs)
+        if keepouts_relaxed:
+            dp_body_ko["relaxed_to_magnetics_only"] = True
+
+    dp_emi_active = bool(
+        emi_protection.get("emi_soft_zones", 0)
+        or emi_protection.get("noisy_components")
+        or emi_protection.get("sensitive_nets")
+    )
+
+    dp_payload: dict[str, Any] = {
+        "status": "ok",
+        "engine": dp_engine,
+        "net_patterns": net_patterns,
+        "layers_used": eff_layers,
+        "effective_rules": {
+            "track_width_mm": round(eff_width, 4),
+            "clearance_mm": round(eff_clearance, 4),
+            "via_size_mm": round(eff_via_size, 4),
+            "via_drill_mm": round(eff_via_drill, 4),
+        },
+        "fast_mode": bool(fast),
+        "zones_refilled": zones_refilled,
+        "segments_added": segs_added,
+        "vias_added": vias_added,
+        "skew_mm": dp_skew_mm,
+        "failed_pairs": failed_pairs,
+        "body_keepouts": dp_body_ko,
+        "elapsed_s": _elapsed(),
+        "undoable": True,
+    }
+    if partial_pairs or verbose:
+        dp_payload["partial_pairs"] = partial_pairs
+    if incomplete_pairs or verbose:
+        dp_payload["incomplete_pairs"] = incomplete_pairs
+    if dp_emi_active or verbose:
+        dp_payload["emi_protection"] = emi_protection
+    if via_in_pad_rejected or verbose:
+        dp_payload["via_in_pad_rejected"] = via_in_pad_rejected
+    if any_dp_failed or verbose:
+        dp_payload["unrouted_diagnostics"] = dp_unrouted_diags
+    if dp_session_diags and (any_dp_failed or verbose):
+        dp_payload["session_diagnostics"] = dp_session_diags
+    if session_fallback_error:
+        dp_payload["session_fallback_error"] = session_fallback_error
+    if verbose or any_dp_failed:
+        dp_payload["router_summary"] = "\n".join((proc.stdout or "").splitlines()[-8:])
+
+    return json.dumps(dp_payload, separators=(",", ":"))
 
 
 # ---------------------------------------------------------------------------
@@ -4545,6 +4915,10 @@ def move_group_and_reroute(
     via_drill_mm: float = 0.3,
     verify_drc: bool | None = None,
     abort_on_collision: bool = False,
+    auto_nudge: bool = True,
+    refill_zones: bool = True,
+    auto_stitch_gnd: bool = True,
+    dry_run: bool = False,
 ) -> str:
     """3-Stage Smart Group Move & Re-Route (DRC-rule-aware, high-current-safe, through-hole-collision-aware).
 
@@ -4555,23 +4929,25 @@ def move_group_and_reroute(
       NEVER neck down to thin traces!
     - Routes high-current traces (`>= 0.6mm`) FIRST with planar-layer preference (`layers=[orig_layer]`) and scaled
       high-current vias (`0.9-1.0mm / 0.5-0.6mm`) if a layer jump is unavoidable.
+    - Explicit overrides: `auto_nudge=False` locks exact mechanical coordinates, `refill_zones=False` skips zone refills,
+      `auto_stitch_gnd=False` skips automatic GND island stitching, and `dry_run=True` previews collisions/plan without mutating.
     """
     if not references:
-        return json.dumps({"status": "error", "error": "Provide at least one footprint reference."})
+        return json.dumps({"status": "error", "error": "Provide at least one footprint reference."}, separators=(",", ":"))
 
     _, board = connect()
     proj_rules = load_project_rules_dict(board)
     clearance_mm = max(clearance_mm, float(proj_rules["rules"]["min_clearance_mm"]))
     via_size_mm = max(via_size_mm, float(proj_rules["rules"]["min_via_diameter_mm"]))
     via_drill_mm = max(via_drill_mm, float(proj_rules["rules"]["min_via_drill_mm"]))
-    run_verify_drc = auto_drc_enabled() if verify_drc is None else bool(verify_drc)
+    run_verify_drc = False if dry_run else (auto_drc_enabled() if verify_drc is None else bool(verify_drc))
     before_drc = snapshot_drc_signatures(board) if run_verify_drc else None
 
     by_ref = fp_by_ref(board)
     group_fps = [by_ref[r] for r in references if r in by_ref]
     missing = [r for r in references if r not in by_ref]
     if not group_fps:
-        return json.dumps({"status": "error", "error": "None of the specified references were found.", "missing": missing})
+        return json.dumps({"status": "error", "error": "None of the specified references were found.", "missing": missing}, separators=(",", ":"))
 
     group_set = {fp.reference_field.text.value for fp in group_fps if fp.reference_field}
 
@@ -4639,11 +5015,11 @@ def move_group_and_reroute(
                 "courtyard_collisions": courtyard_collisions,
                 "message": "Move aborted because destination courtyard overlaps existing component(s). Adjust dx_mm/dy_mm or pass abort_on_collision=False.",
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     # Auto-nudge off foreign opposite-layer tracks / wide power buses when a moved PTH pad would land on them
-    auto_nudge: dict[str, Any] | None = None
+    auto_nudge_result: dict[str, Any] | None = None
     _pre_tracks = [tr for tr in board.get_tracks() if isinstance(tr, Track) and tr.net and tr.net.name]
     _moved_th_pads: list[tuple[str, float, float, float, int]] = []
     for mfp in group_fps:
@@ -4654,7 +5030,7 @@ def move_group_and_reroute(
                 pn = p.net.name if p.net and p.net.name else ""
                 _moved_th_pads.append((pn, to_mm(p.position.x), to_mm(p.position.y), max(0.65, _pad_copper_radius_mm(p)), int(mfp.layer)))
 
-    if _moved_th_pads and _pre_tracks:
+    if auto_nudge and _moved_th_pads and _pre_tracks:
         def _count_pth_track_hits(cdx: float, cdy: float) -> list[str]:
             hits: list[str] = []
             for pn, px, py, pr, fp_lyr in _moved_th_pads:
@@ -4693,7 +5069,7 @@ def move_group_and_reroute(
 
             stat_boxes = [
                 (_fp_box(sfp), any(_pad_is_through_hole(p) for p in (sfp.definition.pads if sfp.definition else [])), sfp.layer)
-                for sref, sfp in all_fps.items()
+                for sref, sfp in by_ref.items()
                 if sref not in group_set
             ]
             for ndx, ndy in cand_nudges:
@@ -4718,7 +5094,7 @@ def move_group_and_reroute(
                     if not ok_nudge:
                         break
                 if ok_nudge:
-                    auto_nudge = {
+                    auto_nudge_result = {
                         "requested_delta_mm": [dx_mm, dy_mm],
                         "nudge_mm": [ndx, ndy],
                         "applied_delta_mm": [tdx, tdy],
@@ -4969,6 +5345,27 @@ def move_group_and_reroute(
             if fn not in stage2_nets:
                 stage2_nets.append(fn)
 
+    if dry_run:
+        return json.dumps(
+            {
+                "status": "dry_run",
+                "dry_run": True,
+                "board_modified": False,
+                "references": sorted(group_set),
+                "delta_mm": [dx_mm, dy_mm],
+                "auto_nudge": auto_nudge_result,
+                "courtyard_collisions": courtyard_collisions,
+                "internal_nets_preserved_rigidly": sorted(internal_nets),
+                "stage1_slid_cleanly_zero_vias": stage1_slid_nets,
+                "stage2_local_ripped_nets": stage2_nets,
+                "foreign_nets_displaced_and_rerouted": sorted(foreign_colliding_nets),
+                "preserved_widths_mm": {n: orig_net_width[n] for n in stage2_nets if n in orig_net_width},
+                "saved_to_disk": False,
+                "missing": missing,
+            },
+            separators=(",", ":"),
+        )
+
     # Apply rigid group move + internal copper + GND fanout stubs + Stage 1 slid tracks + Stage 2 local rip
     to_update: list[Any] = []
     for fp in group_fps:
@@ -5080,6 +5477,7 @@ def move_group_and_reroute(
                     via_size_mm=via_size_mm,
                     via_drill_mm=via_drill_mm,
                     via_cost=15000,
+                    refill_zones=refill_zones,
                 )
             )
             stage3_reports.append({"mode": "diff_pair", "pair": [p_net, n_net], "width_mm": w, "result": rep})
@@ -5105,6 +5503,7 @@ def move_group_and_reroute(
                     rip_existing=True,
                     bus=True,
                     via_cost=12000,
+                    fast=not refill_zones,
                 )
             )
             stage3_reports.append({"mode": "diff_pair_bus_fallback", "nets": fallback_bus_nets, "result": fb_rep})
@@ -5143,6 +5542,7 @@ def move_group_and_reroute(
                             layers=[hc_layer],
                             rip_existing=False,
                             via_cost=40000,
+                            fast=not refill_zones,
                         )
                     )
                     planar_failed = (
@@ -5171,6 +5571,7 @@ def move_group_and_reroute(
                             via_drill_mm=pwr_drill,
                             rip_existing=False,
                             via_cost=40000,
+                            fast=not refill_zones,
                         )
                     )
                     stage3_reports.append(
@@ -5199,6 +5600,7 @@ def move_group_and_reroute(
                         via_cost=15000,
                         power_nets=wider_nets or None,
                         power_widths_mm=wider_widths or None,
+                        fast=not refill_zones,
                     )
                 )
                 stage3_reports.append(
@@ -5219,21 +5621,23 @@ def move_group_and_reroute(
 
     # Refill copper zones live and auto-stitch any isolated GND pour islands cleanly out of the way of routed traces
     zones_refilled = False
-    zones_refilled = any(
-        bool((r.get("result") or {}).get("zones_refilled")) for r in stage3_reports
-    )
-    if (not zones_refilled) or stubs_pruned > 0 or jogs_smoothed > 0:
+    if refill_zones:
+        zones_refilled = any(
+            bool((r.get("result") or {}).get("zones_refilled")) for r in stage3_reports
+        )
+        if (not zones_refilled) or stubs_pruned > 0 or jogs_smoothed > 0:
+            try:
+                if board.get_zones():
+                    board.refill_zones()
+                    zones_refilled = True
+            except Exception:
+                pass
+    if auto_stitch_gnd:
         try:
-            if board.get_zones():
-                board.refill_zones()
-                zones_refilled = True
+            from tools.codesign import _auto_stitch_isolated_gnd_pads
+            _auto_stitch_isolated_gnd_pads(board)
         except Exception:
             pass
-    try:
-        from tools.codesign import _auto_stitch_isolated_gnd_pads
-        _auto_stitch_isolated_gnd_pads(board)
-    except Exception:
-        pass
 
     drc_delta = None
     if run_verify_drc and before_drc is not None:
@@ -5248,7 +5652,7 @@ def move_group_and_reroute(
             "status": "ok",
             "moved_footprints": [fp_to_dict(fp, board) for fp in group_fps],
             "delta_mm": [dx_mm, dy_mm],
-            "auto_nudge": auto_nudge,
+            "auto_nudge": auto_nudge_result,
             "internal_nets_preserved_rigidly": sorted(internal_nets),
             "internal_tracks_shifted": internal_tracks_moved,
             "plane_fanout_stubs_shifted": len(plane_stub_track_ids),
@@ -5275,7 +5679,7 @@ def move_group_and_reroute(
             "missing": missing,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

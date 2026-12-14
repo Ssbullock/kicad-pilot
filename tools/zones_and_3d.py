@@ -104,7 +104,7 @@ def add_keepout_zone(
 
     return json.dumps(
         {"status": "ok", "name": name, "rect_mm": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)], "layers": layers, "undoable": True},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -163,7 +163,7 @@ def add_copper_pour(
             "refilled": refill,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -554,7 +554,7 @@ def refill_zones() -> str:
                 )
         except Exception:
             pass
-    return json.dumps(payload, indent=2)
+    return json.dumps(payload, separators=(",", ":"))
 
 
 def delete_zones(name_query: str = "", net_name: str = "", keepouts_only: bool = False) -> str:
@@ -583,7 +583,7 @@ def delete_zones(name_query: str = "", net_name: str = "", keepouts_only: bool =
         return json.dumps({"status": "no_op", "note": "No matching zones found."})
     with live_commit(board, f"KiCad Pilot: delete {len(matches)} zone(s)"):
         board.remove_items(matches)
-    return json.dumps({"status": "ok", "zones_deleted": len(matches), "undoable": True}, indent=2)
+    return json.dumps({"status": "ok", "zones_deleted": len(matches), "undoable": True}, separators=(",", ":"))
 
 
 def stitch_gnd_vias(
@@ -850,7 +850,7 @@ def stitch_gnd_vias(
                     f"Add a second '{net.name}' pour (e.g. on B.Cu) with `add_copper_pour` before stitching."
                 ),
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     # Scan full grid first, then subsample evenly if len(valid_pts) > max_vias (no top-heavy bias!)
@@ -934,7 +934,7 @@ def stitch_gnd_vias(
             "allow_under_parts": allow_under_parts,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -966,7 +966,7 @@ def inspect_3d_models(query: str = "") -> str:
                     }
                 )
         items.append({"reference": ref, "value": val, "models": models})
-    return json.dumps({"count": len(items), "footprints": items[:60]}, indent=2)
+    return json.dumps({"count": len(items), "footprints": items[:60]}, separators=(",", ":"))
 
 
 def find_missing_3d_models() -> str:
@@ -984,7 +984,7 @@ def find_missing_3d_models() -> str:
             with_models += 1
     return json.dumps(
         {"with_3d_model": with_models, "missing_count": len(missing), "missing": missing},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1047,7 +1047,7 @@ def set_3d_model(
             "visible": bool(model.visible),
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1089,7 +1089,7 @@ def get_board_outline() -> str:
             "edge_cuts_shape_count": len(edge_shapes),
             "shapes_by_type": by_kind,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1166,7 +1166,7 @@ def set_board_outline(
             "created_shapes": len(new_items),
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1212,7 +1212,7 @@ def add_board_cutout(
 
     return json.dumps(
         {"status": "ok", "shape": sh_l, "center_mm": [x_mm, y_mm], "size_mm": [width_mm, height_mm], "undoable": True},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1272,7 +1272,7 @@ def get_zones(
             }
         )
 
-    return json.dumps({"zone_count": len(out), "zones": out}, indent=2)
+    return json.dumps({"zone_count": len(out), "zones": out}, separators=(",", ":"))
 
 
 def fix_gnd_islands_and_thermals(
@@ -1402,7 +1402,7 @@ def fix_gnd_islands_and_thermals(
                 "elapsed_s": round(time.perf_counter() - t_start, 2),
                 "undoable": False,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     fcu_id = resolve_layer(board, "F.Cu")
@@ -2152,7 +2152,7 @@ def fix_gnd_islands_and_thermals(
             "elapsed_s": round(time.perf_counter() - t_start, 2),
             "undoable": bool(new_items),
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

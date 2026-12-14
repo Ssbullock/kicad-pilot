@@ -199,7 +199,7 @@ def audit_decoupling(max_distance_mm: float = 8.0) -> str:
             "orphaned_decoupling_caps": orphaned_caps[:20],
             "issues": findings[:30],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -275,7 +275,7 @@ def audit_pullups_and_buses() -> str:
     overall = "FAIL" if fails else ("PASS" if passes else "UNDECIDED")
     return json.dumps(
         {"verdict": overall, "buses_checked": len(results), "failing": fails, "details": results},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -399,7 +399,7 @@ def audit_power_rails() -> str:
             "short_hop_signal_vias": short_hop_signal_vias[:15],
             "clustered_gnd_vias": clustered_gnd_vias,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -466,7 +466,7 @@ def audit_bom_health() -> str:
             "missing_mpn_or_lcsc_count": missing_lcsc_or_mpn,
             "issues": issues[:30],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -534,7 +534,7 @@ def inspect_pin_sides(reference: str) -> str:
             },
             "sides": {k: v for k, v in by_side.items() if v},
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

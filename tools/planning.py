@@ -330,27 +330,27 @@ def build_routing_guidance(
 
     order = [
         _step(1, "diff_pairs", diff, "Route coupled differential pairs first (autoroute_diff_pairs): continuous reference plane, no 2-via under-pad hops."),
-        _step(2, "sensitive_analog", analog, "Route short local analog/sensor connections (e.g. Q5->R11, J8->R14->U5, U9->R20/R21) BEFORE wide global power trunks so power buses never wall off local subcircuits."),
-        _step(3, "power_trunks", power, "Widest netclasses (+12V/VIN/VBAT -> +5V -> +3.3V); route as clean straight buses outside local analog/sensor corridors."),
+        _step(2, "sensitive_analog", analog, "Route short local analog/sensor/decoupling connections (e.g. transistor-to-bias passive, connector-to-series passive/AFE, IC-to-pull-up/feedback network) BEFORE wide global power trunks so power buses never wall off local subcircuits."),
+        _step(3, "power_trunks", power, "Widest netclasses (high-current input/supply -> intermediate -> logic rails); route as clean straight buses outside local analog/sensor corridors."),
         _step(4, "general_signals", general, "Remaining digital/control signals (batch with autoroute_nets, then run simplify_traces).", cap=8),
     ]
 
     guidance: list[str] = [
-        "Routing order: diff pairs -> short local analog/subcircuit nets -> power trunks -> general signals; finish with simplify_traces, pours/stitching, tidy_silkscreen, and DRC.",
+        "Routing order: diff pairs & critical local analog/decoupling -> power trunks -> general signals; finish with simplify_traces, pours/stitching, tidy_silkscreen, and DRC.",
         "Preserve existing isolated ground islands & driven guard rings (never delete a guard ring or cram parts onto its moat border); keep >= 4 mm clearance between isolation bridges and neighboring ICs/pull-ups.",
-        "Keep symmetric subcircuit pairs (e.g. dual FETs Q5/Q6, I2C pull-ups R17/R19 & R20/R21, diode/connector channels D5-D8/J3-J6) aligned with matching orientation and power-pin polarity so buses stay straight and planar.",
+        "Keep symmetric subcircuit pairs (e.g. dual FETs, bus pull-ups, multi-channel diode/connector arrays) aligned with matching orientation and power-pin polarity so buses stay straight and planar.",
     ]
     hc_nets = [n for n in power if _power_rank(n)[1] == 0][:6]
     if analog_conns:
         guidance.append(
-            f"Keep noisy/high-current trunks ({', '.join(hc_nets) or 'pump/motor supply'}) away from analog connectors/probe inputs "
+            f"Keep noisy/high-current trunks ({', '.join(hc_nets) or 'high-current supply'}) away from analog connectors/sensor inputs "
             f"({', '.join(analog_conns[:8])}): do NOT run them along the board edge under/behind these connectors; keep >= 3 mm "
             "separation and cross analog lines at 90 degrees."
         )
     else:
         guidance.append(
-            "Keep noisy/high-current trunks (e.g. pump/motor +12V) away from analog connectors and probe inputs "
-            "(e.g. EC/pH probes); never run them along the board edge under those connectors."
+            "Keep noisy/high-current trunks (e.g. motor/actuator supply rails) away from analog connectors and sensitive sensor inputs; "
+            "never run them along the board edge under those connectors."
         )
     noisy = inductors + [s for s in switchers if s not in inductors]
     if noisy and buses:
@@ -818,7 +818,7 @@ def analyze_board_for_planning() -> str:
             "routing_guidance": guidance["routing_guidance"],
             "recommended_questions": questions,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1058,7 +1058,7 @@ def _default_phases(plan: dict[str, Any]) -> list[dict[str, Any]]:
         {
             "id": "p0_rules",
             "title": "Configure NetClasses & Design Rules",
-            "goal": "Call set_net_class for power rails, diff pairs, and default signals before placing/routing so trace widths stay 100% consistent.",
+            "goal": "Call set_net_classes (or set_net_class) for power rails, diff pairs, and default signals before placing/routing so trace widths stay 100% consistent.",
             "refs": [],
             "status": "pending",
         },
@@ -1098,9 +1098,9 @@ def _default_phases(plan: dict[str, Any]) -> list[dict[str, Any]]:
             "id": "p_route_priority",
             "title": "Route Nets in Priority Order",
             "goal": (
-                "Route power trunks first (widest netclasses, +12V/VIN feeding loads), then diff pairs, then sensitive analog, "
-                "then general signals. Keep high-current trunks away from analog/probe connectors and I2C/USB away from "
-                "switching regulators/inductors (see plan.routing_order / routing_guidance)."
+                "Route coupled diff pairs and critical local analog/decoupling nets first, then power trunks "
+                "(widest netclasses along clean corridors), then general signals. Keep high-current trunks away from "
+                "analog/sensor connectors and I2C/USB away from switching regulators/inductors (see plan.routing_order / routing_guidance)."
             ),
             "refs": [],
             "status": "pending",
@@ -1296,7 +1296,7 @@ def save_board_plan(
             "phase_count": len(plan["phases"]),
             "feasibility": feasibility,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1415,7 +1415,7 @@ def get_board_plan(compact: bool = True) -> str:
             {"status": "ok", "compact": True, "plan_json_path": str(plan_json_path), "plan": compact_plan(plan)},
             separators=(",", ":"),
         )
-    return json.dumps({"status": "ok", "plan_json_path": str(plan_json_path), "plan": plan}, indent=2)
+    return json.dumps({"status": "ok", "plan_json_path": str(plan_json_path), "plan": plan}, separators=(",", ":"))
 
 
 def update_plan_phase(
@@ -1501,7 +1501,7 @@ def update_plan_phase(
     if not_found:
         resp["not_found"] = not_found
         resp["available_phases"] = list(by_id.keys())
-    return json.dumps(resp, indent=2)
+    return json.dumps(resp, separators=(",", ":"))
 
 
 def render_floorplan_plan(max_size: int = 1200) -> list[Any]:
@@ -1707,7 +1707,7 @@ def render_floorplan_plan(max_size: int = 1200) -> list[Any]:
         "coverage_pct": feas.get("coverage_pct", 0),
     }
     return [
-        mtypes.TextContent(type="text", text=json.dumps(meta, indent=2)),
+        mtypes.TextContent(type="text", text=json.dumps(meta, separators=(",", ":"))),
         MCPImage(path=out_png).to_image_content(),
     ]
 
@@ -1776,7 +1776,7 @@ def preview_floorplan_overlay(action: str = "draw", layer: str = "User.Drawings"
             overlay_meta_path.unlink(missing_ok=True)
         except Exception:
             pass
-        return json.dumps({"status": "ok", "action": "clear", "layer": matched_lyr, "removed": len(to_remove)}, indent=2)
+        return json.dumps({"status": "ok", "action": "clear", "layer": matched_lyr, "removed": len(to_remove)}, separators=(",", ":"))
 
     if not plan_json_path.is_file():
         return json.dumps({"status": "error", "error": "No saved board_plan.json found. Call save_board_plan first."})
@@ -1826,7 +1826,7 @@ def preview_floorplan_overlay(action: str = "draw", layer: str = "User.Drawings"
             "boxes_drawn": len(drawn_boxes),
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

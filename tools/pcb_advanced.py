@@ -56,7 +56,7 @@ def flip_footprints(references: list[str]) -> str:
             "missing": missing,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -135,7 +135,7 @@ def swap_tracks_layer_with_vias(
             "transition_vias_added": len(new_vias),
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -167,7 +167,7 @@ def set_values_visibility(visible: bool = False, references: list[str] | None = 
     with live_commit(board, f"KiCad Pilot: {'show' if visible else 'hide'} {len(updated)} value labels"):
         board.update_items(updated)
 
-    return json.dumps({"status": "ok", "updated_count": len(updated), "visible": visible, "undoable": True}, indent=2)
+    return json.dumps({"status": "ok", "updated_count": len(updated), "visible": visible, "undoable": True}, separators=(",", ":"))
 
 
 def _read_text_angle_deg(attrs) -> float:
@@ -224,7 +224,7 @@ def move_reference_text(
 
     return json.dumps(
         {"status": "ok", "reference": reference, "pos_mm": [round(nx, 3), round(ny, 3)], "undoable": True},
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -485,7 +485,7 @@ def tidy_silkscreen(
             "font_size_mm": font_size_mm,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -815,7 +815,7 @@ def tune_trace_length(
                 "current_length_mm": round(cur_len, 3),
                 "requested_delta_mm": round(delta, 3),
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     best_seg = best_choice["seg"]
@@ -863,7 +863,7 @@ def tune_trace_length(
             "zones_refilled": zones_refilled,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1123,7 +1123,7 @@ def fanout_ic(
                 "skipped_nc_or_single_pin": skipped_nc,
                 "skipped_blocked": skipped_blocked,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     with live_commit(board, f"KiCad Pilot: fanout {label} ({len(created_vias)} vias)"):
@@ -1139,7 +1139,7 @@ def fanout_ic(
             "skipped_blocked": skipped_blocked,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1226,7 +1226,7 @@ def export_jlcpcb_fab(output_dir: str = "") -> str:
             "cpl_csv": str(cpl_csv) if cpl_csv.exists() else None,
             "cpl_ok": cpl_ok,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

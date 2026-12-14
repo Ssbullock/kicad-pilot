@@ -1094,7 +1094,7 @@ def split_power_plane(
                     f"(File -> Board Setup -> Physical Stackup)."
                 ),
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     target_layer_id = _resolve_copper_layer_id(board, canonical_layer)
@@ -1126,7 +1126,7 @@ def split_power_plane(
                         "Pass `rail_nets=['+5V', '+3.3V', ...]` explicitly."
                     ),
                 },
-                indent=2,
+                separators=(",", ":"),
             )
     else:
         requested_names = [str(n).strip() for n in rail_nets if str(n).strip()]
@@ -1137,7 +1137,7 @@ def split_power_plane(
                     "layer": canonical_layer,
                     "error": "`rail_nets` was empty; provide at least one valid net name or omit for auto-detection.",
                 },
-                indent=2,
+                separators=(",", ":"),
             )
 
     resolved_nets: dict[str, Any] = {}
@@ -1159,7 +1159,7 @@ def split_power_plane(
                 "error": f"None of the requested rail_nets {requested_names} exist on the board.",
                 "warnings": extra_warnings,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     # 4. Collect pad & via coordinates for each resolved rail (skipping far off-board ratsnest parts)
@@ -1210,7 +1210,7 @@ def split_power_plane(
                 ),
                 "warnings": extra_warnings,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     # 5. Run pure-Python Voronoi split-plane geometry solver
@@ -1299,7 +1299,7 @@ def split_power_plane(
         "undoable": not dry_run,
         "warnings": all_warnings,
     }
-    return json.dumps(payload, indent=2)
+    return json.dumps(payload, separators=(",", ":"))
 
 
 SPLIT_PLANE_TOOLS = [split_power_plane]

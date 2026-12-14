@@ -1,4 +1,4 @@
-"""KiCad Pilot MCP Server — 88 Live KiCad 9/10 IPC + Schematic + Datasheet + Rust A* Tools.
+"""KiCad Pilot MCP Server — Live KiCad 9/10 IPC + Schematic + Datasheet + Rust A* Tools.
 
 Works with Claude Code, OpenAI Codex, Cursor, Antigravity, or any MCP-compatible agent.
 Every mutating board/schematic tool captures a synchronous before/after snapshot in
@@ -35,40 +35,27 @@ from tools.snapshots import (
 )
 
 HARNESS_INSTRUCTIONS = (
-    "KiCad Pilot — Interoperable KiCad 9/10 MCP Engineering Harness (works with Claude Code, Codex, Cursor, and Antigravity).\n"
-    "MANDATORY ENGINEERING RULES:\n"
-    "1. DATASHEET-FIRST RULE FOR ACTIVE COMPONENTS: Before modifying, moving, swapping pins on, or routing "
-    "around ANY IC, MCU, power converter, regulator, isolator, op-amp, or active device (U*, PS*, VR*, IC*), "
-    "ALWAYS call `get_component_datasheet(reference)` (and `get_mcu_pin_constraints(reference)` before any pin swap) "
-    "to inspect its official PDF datasheet cached in `<project>/datasheets/` and `~/.kicad-mcp/datasheets/`. "
-    "Never guess strapping pins, ADC1/ADC2 Wi-Fi conflicts, keepout zones, or thermal requirements.\n"
-    "2. SCOPED PIN SWAPPING: When untangling highlighted nets on an MCU/IC, pass `target_nets=[...]` to "
-    "`analyze_pin_swaps` so only the targeted tangled nets are optimized while datasheet-locked pins "
-    "(strapping/boot, USB, EN/RST, switches, unlabeled wires) and ADC1 analog domains stay strictly protected.\n"
-    "3. DRC/ERC-SAFE MOVES & ROUTING: Use `move_group_and_reroute` for moving component clusters with connected "
-    "tracks; prefer `autoroute_nets` / `autoroute_diff_pairs` over manual straight-line segments; verify with "
-    "`verify_drc_and_erc` and report any `drc_delta` or `unrouted` regressions honestly.\n"
-    "4. CLOSED-LOOP HUMAN-STYLE ROUTING: Never stop with open airwires (`unrouted > 0`) after routing, moving, or "
-    "replicating. Inspect `unrouted_diagnostics` (or call `diagnose_unrouted_net`) to see exact blocking tracks/vias "
-    "and clear 2-layer `open_via_escape_sites`, then execute the cleanest fix: (a) draw a short `F.Cu` escape stub to "
-    "an open via site (`route_net_segments` + `add_vias`) and finish with `autoroute_nets`, (b) shove/co-route the "
-    "blocking signal trace (`autoroute_nets([net, blocker], rip_existing=True, bus=True)`), or (c) remove a blocking "
-    "standalone GND stitching via. Re-verify `get_unrouted_nets()` == 0 and `drc_delta.verdict == 'PASS'`. "
-    "5. OFF-BOARD / RATSNEST PLACEMENT & CHANNEL REPLICATION: When components sit outside `Edge.Cuts` in the "
-    "ratsnest, use `place_offboard_parts` to auto-place them inside the board near their ratsnest gravity centers "
-    "(avoiding existing footprints and keepouts). For repeated channels whose targets are off-board, call "
-    "`replicate_channel(source_refs, target_refs)` directly (omit `anchor_offset_mm` to auto-stack cleanly inside "
-    "`Edge.Cuts` next to the source channel, clone copper, tap power rails locally, and route). Never pass "
-    "board-wide power rails (`+12V`, `+5V`, `+3.3V`, `GND`) to `autoroute_nets`.\n"
-    "6. NON-DESTRUCTIVE LIVE IPC: Never overwrite the user's saved `.kicad_pcb` on disk from tools; all PCB edits "
-    "apply live in RAM via KiCad IPC and are atomically journaled for Review Changes Accept/Reject."
+    "KiCad Pilot — Live KiCad 9/10 PCB + Schematic MCP Harness.\n"
+    "CORE RULES:\n"
+    "1. NON-DESTRUCTIVE LIVE IPC: PCB edits apply in KiCad RAM (never overwrite `.kicad_pcb` on disk) and are "
+    "journaled for Review Changes. Use `checkpoint_board` / `diff_since_checkpoint` / `rollback_board` before "
+    "risky multi-step refactors.\n"
+    "2. DATASHEET-FIRST & SCOPED PIN SWAPS: Before moving, modifying, or routing around any active IC/MCU/"
+    "regulator (`U*`, `PS*`, `VR*`, `IC*`), call `get_component_datasheet(ref)` (and `get_mcu_pin_constraints(ref)` "
+    "before pin swaps). Pass `target_nets=[...]` to `analyze_pin_swaps` so strapping/boot/USB/ADC1 pins stay protected.\n"
+    "3. CLOSED-LOOP ROUTING: Use `move_group_and_reroute` for moving routed clusters and `autoroute_nets` / "
+    "`autoroute_diff_pairs` over manual straight lines (never pass `GND`/pour nets to `autoroute_nets`). If airwires "
+    "remain, read `unrouted_diagnostics` or `diagnose_unrouted_net` to add an escape stub to an open via site, shove "
+    "the blocker (`rip_existing=True`), or remove a blocking stitching via—never re-call blindly on unchanged failures.\n"
+    "4. OFF-BOARD & REPLICATION: Use `place_offboard_parts` for off-board parts and `replicate_channel(source_refs, "
+    "target_refs)` (omit `anchor_offset_mm` to auto-stack inside `Edge.Cuts`) for repeated channels."
 )
 
 try:
     mcp = _MCPServer(
         "kicad-pilot",
         title="KiCad Pilot MCP Server",
-        description="Interoperable KiCad 9/10 PCB + Schematic + Datasheet + Rust A* Autorouting MCP Harness (88 tools).",
+        description=f"Interoperable KiCad 9/10 PCB + Schematic + Datasheet + Rust A* Autorouting MCP Harness ({len(ALL_TOOLS)} tools).",
         instructions=HARNESS_INSTRUCTIONS,
     )
 except TypeError:
@@ -100,7 +87,7 @@ def _add_notes(result, notes: list[str]):
     if not isinstance(data, dict):
         return result
     data.setdefault("schematic_editor_notes", notes)
-    return json.dumps(data, indent=2)
+    return json.dumps(data, separators=(",", ":"))
 
 
 def _wrap_with_journal(fn: Callable) -> Callable:
@@ -184,11 +171,73 @@ def _wrap_stdio_safe(fn: Callable) -> Callable:
     return wrapper
 
 
+def _slim_input_schema(schema: dict) -> dict:
+    """Recursively strip Pydantic schema boilerplate while preserving valid JSON Schema.
+
+    - Removes redundant auto-generated `"title"` strings (never touching property names under `"properties"`).
+    - Simplifies nullable `{"anyOf": [{"type": T, ...}, {"type": "null"}]}` into `{"type": [T, "null"], ...}`.
+    """
+    out: dict = {}
+    for k, v in schema.items():
+        if k == "title" and isinstance(v, str):
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {
+                pk: (_slim_input_schema(pv) if isinstance(pv, dict) else pv)
+                for pk, pv in v.items()
+            }
+        elif isinstance(v, dict):
+            out[k] = _slim_input_schema(v)
+        elif isinstance(v, list):
+            out[k] = [_slim_input_schema(x) if isinstance(x, dict) else x for x in v]
+        else:
+            out[k] = v
+
+    any_of = out.get("anyOf")
+    if isinstance(any_of, list) and len(any_of) == 2 and {"type": "null"} in any_of:
+        non_null = [b for b in any_of if b != {"type": "null"}]
+        if len(non_null) == 1 and isinstance(non_null[0], dict) and isinstance(non_null[0].get("type"), str):
+            branch = dict(non_null[0])
+            t = branch.pop("type")
+            del out["anyOf"]
+            out["type"] = [t, "null"]
+            for bk, bv in branch.items():
+                out.setdefault(bk, bv)
+    return out
+
+
+def _register_tool(fn: Callable) -> None:
+    """Register an MCP tool with structured_output disabled when supported by FastMCP."""
+    try:
+        mcp.tool(structured_output=False)(fn)
+    except TypeError:
+        mcp.tool()(fn)
+
+
+def _slim_registered_tools(server_obj) -> None:
+    """Strip outputSchema, redundant schema titles, anyOf null wrappers, and docstring indent bloat."""
+    tm = getattr(server_obj, "_tool_manager", None)
+    list_fn = getattr(tm, "list_tools", None)
+    if not callable(list_fn):
+        return
+    for t in list_fn():
+        if hasattr(t, "output_schema"):
+            t.output_schema = None
+        params = getattr(t, "parameters", None)
+        if isinstance(params, dict):
+            t.parameters = _slim_input_schema(params)
+        desc = getattr(t, "description", None)
+        if isinstance(desc, str) and desc:
+            t.description = inspect.cleandoc(desc)
+
+
 for _tool_fn in ALL_TOOLS:
     if _tool_fn.__name__ in MUTATING_KICAD_TOOLS:
-        mcp.tool()(_wrap_with_journal(_tool_fn))
+        _register_tool(_wrap_with_journal(_tool_fn))
     else:
-        mcp.tool()(_wrap_stdio_safe(_tool_fn))
+        _register_tool(_wrap_stdio_safe(_tool_fn))
+
+_slim_registered_tools(mcp)
 
 
 def main() -> None:

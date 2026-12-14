@@ -187,7 +187,7 @@ def check_schematic_legibility(sheet_name: str | None = None) -> str:
             "sample_label_wire_hits": label_wire_hits[:15],
             "sample_crowded_symbols": crowded_symbols[:10],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -284,7 +284,7 @@ def sync_firmware_pinout(
             "written_files": written,
             "c_header_preview": h_text,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

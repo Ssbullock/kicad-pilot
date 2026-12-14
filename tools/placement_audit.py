@@ -190,7 +190,7 @@ def check_local_routability(
             "blocked_pins": blocked_pins[:25],
             "tight_pins": tight_pins[:20],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -387,7 +387,7 @@ def audit_placement(
             "screw_head_warnings": screw_head_warnings[:15],
             "switch_node_warnings": switch_node_warnings[:10],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

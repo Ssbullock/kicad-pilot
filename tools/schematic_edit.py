@@ -205,15 +205,6 @@ def _run_erc_count(sch_path: Path) -> dict[str, int]:
         out_j.unlink(missing_ok=True)
 
 
-def _collect_circuit_block_indices(
-    blocks: list[tuple[int, int, str, str]],
-    target_refs: set[str],
-    include_connected_wires: bool = True,
-    include_power_symbols: bool = True,
-    include_labels: bool = True,
-) -> list[int]:
-    """Collect block indices for `target_refs` plus connected wires, junctions, labels, and power symbols."""
-    selected_syms: list[int] = []
 def _symbol_world_pins(raw: str, sym_blk: str) -> tuple[float, list[dict[str, Any]]]:
     """Return (rotation_deg, [{'number', 'name', 'x_mm', 'y_mm'}, ...]) for a placed symbol block."""
     m_lib = re.search(r'\(lib_id\s+"([^"]+)"\)', sym_blk)
@@ -801,9 +792,9 @@ def duplicate_schematic_circuit(
             "labels_copied": labels_copied,
             "erc_before": erc_before,
             "erc_after": erc_after,
-            "next_step": "In KiCad Schematic Editor, click File -> Revert to reload the new circuit visually (then F8 in PCB Editor to sync footprints, or Reject in Review Changes to undo).",
+            "next_step": "KiCad Schematic Editor reloads automatically when clean (only use File -> Revert if the sheet had unsaved edits; press F8 in PCB Editor to sync footprints, or Reject in Review Changes to undo).",
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -847,9 +838,9 @@ def move_schematic_circuit(
             "offset_mm": [dx, dy],
             "blocks_moved": len(chosen),
             "erc_after": _run_erc_count(sch_path),
-            "next_step": "Click File -> Revert in KiCad Schematic Editor to refresh the canvas.",
+            "next_step": "KiCad Schematic Editor reloads automatically when clean (only use File -> Revert if the sheet has unsaved edits).",
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -890,9 +881,9 @@ def delete_schematic_items(
             "backup": str(backup),
             "blocks_deleted": len(chosen),
             "erc_after": _run_erc_count(sch_path),
-            "next_step": "Click File -> Revert in KiCad Schematic Editor to refresh the canvas.",
+            "next_step": "KiCad Schematic Editor reloads automatically when clean (only use File -> Revert if the sheet has unsaved edits).",
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -963,9 +954,9 @@ def add_schematic_symbol(
             "pins_xy_mm": pins_xy,
             "value": value,
             "erc_after": _run_erc_count(sch_path),
-            "next_step": "Click File -> Revert in KiCad Schematic Editor to refresh the canvas.",
+            "next_step": "KiCad Schematic Editor reloads automatically when clean (only use File -> Revert if the sheet has unsaved edits).",
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1022,9 +1013,9 @@ def add_schematic_wire_and_label(
             "wire_segments_added": len(segs),
             "label_added": label_name,
             "erc_after": _run_erc_count(sch_path),
-            "next_step": "Click File -> Revert in KiCad Schematic Editor to refresh the canvas.",
+            "next_step": "KiCad Schematic Editor reloads automatically when clean (only use File -> Revert if the sheet has unsaved edits).",
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1076,9 +1067,9 @@ def rename_schematic_net_labels(
             "new_net": new_net,
             "labels_renamed": renamed_total,
             "sheets_updated": touched_sheets,
-            "next_step": "Click File -> Revert in KiCad Schematic Editor to refresh the canvas.",
+            "next_step": "KiCad Schematic Editor reloads automatically when clean (only use File -> Revert if the sheet has unsaved edits).",
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -1156,7 +1147,7 @@ def add_schematic_wires_batch(
             "labels_added": labels_added,
             "erc_after": _run_erc_count(sch_path),
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

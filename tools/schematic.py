@@ -241,7 +241,7 @@ def get_schematic_summary() -> str:
             "labels_sample": sorted(all_labels)[:40],
             "key_parts": ics[:40],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -320,7 +320,7 @@ def inspect_schematic_part(reference: str) -> str:
             "pcb_pos_mm": pcb_pos,
             "pins": enriched_pins[:80],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -360,7 +360,7 @@ def find_schematic_pcb_mismatches() -> str:
             "extra_on_pcb": only_in_pcb,
             "value_mismatches": value_mismatches,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -418,7 +418,7 @@ def update_schematic_symbol_property(reference: str, property_name: str, new_val
                 "backup": sp.with_suffix(".kicad_sch.bak").name,
                 "note": "If the Schematic Editor is open, KiCad Pilot reloads it (File -> Revert) to show the update.",
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
     return json.dumps({"status": "error", "error": f"Symbol '{reference}' not found in any schematic sheet."})
@@ -468,7 +468,7 @@ def run_schematic_erc() -> str:
             "violations_by_type": by_type,
             "sample_violations": violations,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

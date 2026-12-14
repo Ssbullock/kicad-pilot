@@ -81,6 +81,7 @@ MUTATING_KICAD_TOOLS = {
     "add_schematic_wires_batch",
     "rename_schematic_net_labels",
     "update_schematic_symbol_property",
+    "rollback_board",
 }
 
 MUTATING_SCHEMATIC_TOOLS = {
@@ -111,10 +112,11 @@ def compute_schematic_revert(before: dict[str, str], after: dict[str, str]) -> d
     return {p: btxt for p, btxt in before.items() if after.get(p) != btxt}
 
 
-def capture_board_snapshot() -> dict[str, Any] | None:
+def capture_board_snapshot(board: Any = None) -> dict[str, Any] | None:
     """Capture a fast (~15ms) snapshot of all footprint poses, tracks, vias, and zone IDs."""
     try:
-        _, board = connect()
+        if board is None:
+            _, board = connect()
         fps: dict[str, list[Any]] = {}
         pad_nets: dict[str, dict[str, str]] = {}
         for fp in board.get_footprints():
@@ -1152,3 +1154,173 @@ def restore_discarded_schematic_if_unmodified(change: dict[str, Any], *, raise_o
         except Exception:
             pass
     return restored
+
+
+# ---------------------------------------------------------------------------
+# Agent-Callable In-Memory Transactional Checkpoints (Zero Disk Writes)
+# ---------------------------------------------------------------------------
+
+_MAX_AGENT_CHECKPOINTS = 20
+_AGENT_CHECKPOINTS: dict[str, dict[str, Any]] = {}
+
+
+def _norm_checkpoint_label(label: str) -> str:
+    return str(label or "default").strip() or "default"
+
+
+def checkpoint_board(label: str = "default") -> str:
+    """Save a named in-memory snapshot of the live KiCad board (footprints, tracks, vias, zones).
+
+    Zero disk writes; keeps up to 20 LRU checkpoints in RAM so you can inspect deltas with
+    `diff_since_checkpoint` or atomically revert via `rollback_board` before risky edits.
+    """
+    lbl = _norm_checkpoint_label(label)
+    _, board = connect()
+    snap = capture_board_snapshot(board)
+    if snap is None:
+        return json.dumps(
+            {"status": "error", "error": "Failed to capture live board snapshot."},
+            separators=(",", ":"),
+        )
+    _AGENT_CHECKPOINTS.pop(lbl, None)
+    _AGENT_CHECKPOINTS[lbl] = snap
+    while len(_AGENT_CHECKPOINTS) > _MAX_AGENT_CHECKPOINTS:
+        _AGENT_CHECKPOINTS.pop(next(iter(_AGENT_CHECKPOINTS)))
+    return json.dumps(
+        {
+            "status": "ok",
+            "label": lbl,
+            "footprints": len(snap.get("fps") or {}),
+            "tracks": len(snap.get("all_track_ids") or snap.get("tracks") or {}),
+            "vias": len(snap.get("vias") or {}),
+            "zones": len(snap.get("zone_ids") or []),
+            "checkpoints": list(_AGENT_CHECKPOINTS.keys()),
+        },
+        separators=(",", ":"),
+    )
+
+
+def diff_since_checkpoint(label: str = "default") -> str:
+    """Compare the live KiCad board against a stored checkpoint without modifying the board."""
+    lbl = _norm_checkpoint_label(label)
+    before = _AGENT_CHECKPOINTS.get(lbl)
+    if before is None:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": f"Checkpoint '{lbl}' not found.",
+                "checkpoints": list(_AGENT_CHECKPOINTS.keys()),
+            },
+            separators=(",", ":"),
+        )
+    _, board = connect()
+    after = capture_board_snapshot(board)
+    if after is None:
+        return json.dumps(
+            {"status": "error", "error": "Failed to capture live board snapshot."},
+            separators=(",", ":"),
+        )
+    rev = compute_revert_payload(before, after)
+    tracks_added = len(set(after.get("all_track_ids") or []) - set(before.get("all_track_ids") or []))
+    vias_added = len(set((after.get("vias") or {}).keys()) - set((before.get("vias") or {}).keys()))
+    footprints_moved = sorted((rev.get("fp_restore") or {}).keys())
+    tracks_removed = len(rev.get("deleted_tracks") or [])
+    tracks_modified = len(rev.get("track_restore") or {})
+    vias_removed = len(rev.get("deleted_vias") or [])
+    vias_modified = len(rev.get("via_restore") or {})
+    zones_added = len(rev.get("created_zone_ids") or [])
+    pad_nets_changed = sorted((rev.get("pad_net_restore") or {}).keys())
+    return json.dumps(
+        {
+            "status": "ok",
+            "label": lbl,
+            "changed": has_revert_data(rev),
+            "footprints_moved": footprints_moved,
+            "tracks_added": tracks_added,
+            "tracks_removed": tracks_removed,
+            "tracks_modified": tracks_modified,
+            "vias_added": vias_added,
+            "vias_removed": vias_removed,
+            "vias_modified": vias_modified,
+            "zones_added": zones_added,
+            "pad_nets_changed": pad_nets_changed,
+        },
+        separators=(",", ":"),
+    )
+
+
+def rollback_board(label: str = "default", keep_checkpoint: bool = True) -> str:
+    """Atomically restore the live KiCad board back to a stored checkpoint via live IPC (zero disk writes)."""
+    lbl = _norm_checkpoint_label(label)
+    before = _AGENT_CHECKPOINTS.get(lbl)
+    if before is None:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": f"Checkpoint '{lbl}' not found.",
+                "checkpoints": list(_AGENT_CHECKPOINTS.keys()),
+            },
+            separators=(",", ":"),
+        )
+    _, board = connect()
+    after = capture_board_snapshot(board)
+    if after is None:
+        return json.dumps(
+            {"status": "error", "error": "Failed to capture live board snapshot."},
+            separators=(",", ":"),
+        )
+    b_path = str(before.get("board_path") or "")
+    a_path = str(after.get("board_path") or "")
+    if b_path and a_path and Path(b_path).resolve() != Path(a_path).resolve():
+        return json.dumps(
+            {
+                "status": "error",
+                "error": f"Checkpoint '{lbl}' belongs to '{Path(b_path).name}', not active board '{Path(a_path).name}'.",
+            },
+            separators=(",", ":"),
+        )
+    rev = compute_revert_payload(before, after)
+    if not has_revert_data(rev):
+        if not keep_checkpoint:
+            _AGENT_CHECKPOINTS.pop(lbl, None)
+        return json.dumps(
+            {
+                "status": "ok",
+                "label": lbl,
+                "restored": False,
+                "updated": 0,
+                "removed": 0,
+                "recreated": 0,
+                "zones_refilled": False,
+                "checkpoints": list(_AGENT_CHECKPOINTS.keys()),
+            },
+            separators=(",", ":"),
+        )
+    res = apply_revert_on_board({"label": f"checkpoint '{lbl}'", "revert": rev}, refill_zones=True)
+    if not res.get("ok"):
+        return json.dumps(
+            {"status": "error", "label": lbl, "error": res.get("error") or "Rollback failed."},
+            separators=(",", ":"),
+        )
+    if not keep_checkpoint:
+        _AGENT_CHECKPOINTS.pop(lbl, None)
+    return json.dumps(
+        {
+            "status": "ok",
+            "label": lbl,
+            "restored": True,
+            "updated": int(res.get("updated", 0)),
+            "removed": int(res.get("removed", 0)),
+            "recreated": int(res.get("recreated", 0)),
+            "zones_refilled": bool(res.get("zones_refilled", False)),
+            "checkpoints": list(_AGENT_CHECKPOINTS.keys()),
+        },
+        separators=(",", ":"),
+    )
+
+
+CHECKPOINT_TOOLS = [
+    checkpoint_board,
+    diff_since_checkpoint,
+    rollback_board,
+]

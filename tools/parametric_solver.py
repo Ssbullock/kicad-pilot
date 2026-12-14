@@ -139,7 +139,7 @@ def solve_component_values(
         ]
         return json.dumps(
             {"status": "ok", "topology": topo, "target_v": target_value, "series": series, "tolerance_pct": tolerance_pct, "solutions": top5},
-            indent=2,
+            separators=(",", ":"),
         )
 
     if topo == "led_resistor":
@@ -167,7 +167,7 @@ def solve_component_values(
                     "recommended_pkg": "0402/0603" if pwr_mw < 60 else ("0805" if pwr_mw < 125 else "1206+"),
                 }
             )
-        return json.dumps({"status": "ok", "topology": topo, "target_ma": target_value, "solutions": sols}, indent=2)
+        return json.dumps({"status": "ok", "topology": topo, "target_ma": target_value, "solutions": sols}, separators=(",", ":"))
 
     if topo == "rc_filter":
         r_vals = _series_values(series, float(p.get("r_min_ohm", 100.0)), float(p.get("r_max_ohm", 100_000.0)))
@@ -195,7 +195,7 @@ def solve_component_values(
             }
             for err, r, c, fc, lo, hi in cands[:5]
         ]
-        return json.dumps({"status": "ok", "topology": topo, "target_fc_hz": target_value, "solutions": sols}, indent=2)
+        return json.dumps({"status": "ok", "topology": topo, "target_fc_hz": target_value, "solutions": sols}, separators=(",", ":"))
 
     if topo == "current_shunt":
         i_max = float(p.get("i_max_a", 1.0))
@@ -212,7 +212,7 @@ def solve_component_values(
             }
             for r in best
         ]
-        return json.dumps({"status": "ok", "topology": topo, "target_v": target_value, "i_max_a": i_max, "solutions": sols}, indent=2)
+        return json.dumps({"status": "ok", "topology": topo, "target_v": target_value, "i_max_a": i_max, "solutions": sols}, separators=(",", ":"))
 
     return json.dumps({"status": "error", "error": f"Unknown topology '{topology}'. Use voltage_divider, fb_divider, led_resistor, rc_filter, or current_shunt."})
 
@@ -268,8 +268,8 @@ def semantic_block_sync(
                 }
             )
         store["blocks"][block_name] = {"anchor": anchor_ref, "members": members}
-        sfile.write_text(json.dumps(store, indent=2), encoding="utf-8")
-        return json.dumps({"status": "ok", "saved_block": block_name, "anchor": anchor_ref, "member_count": len(members), "file": str(sfile)}, indent=2)
+        sfile.write_text(json.dumps(store, separators=(",", ":")), encoding="utf-8")
+        return json.dumps({"status": "ok", "saved_block": block_name, "anchor": anchor_ref, "member_count": len(members), "file": str(sfile)}, separators=(",", ":"))
 
     if act == "apply":
         if not block_name or block_name not in store["blocks"]:
@@ -298,7 +298,7 @@ def semantic_block_sync(
         if to_update:
             with live_commit(board, f"KiCad Pilot: sync semantic block '{block_name}'"):
                 board.update_items(to_update)
-        return json.dumps({"status": "ok", "block": block_name, "anchor": tgt_anchor_ref, "synced_parts": moved}, indent=2)
+        return json.dumps({"status": "ok", "block": block_name, "anchor": tgt_anchor_ref, "synced_parts": moved}, separators=(",", ":"))
 
     # Default: inspect all saved semantic blocks & measure live drift
     report = []
@@ -314,7 +314,7 @@ def semantic_block_sync(
                     d = math.hypot((to_mm(fp.position.x) - ax) - m["dx_mm"], (to_mm(fp.position.y) - ay) - m["dy_mm"])
                     max_drift = max(max_drift, d)
         report.append({"block": bname, "anchor": aref, "members": [m["ref"] for m in blk["members"]], "max_drift_mm": round(max_drift, 3)})
-    return json.dumps({"status": "ok", "blocks_file": str(sfile), "blocks": report}, indent=2)
+    return json.dumps({"status": "ok", "blocks_file": str(sfile), "blocks": report}, separators=(",", ":"))
 
 
 PARAMETRIC_SOLVER_TOOLS = [

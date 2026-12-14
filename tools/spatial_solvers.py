@@ -112,7 +112,7 @@ def check_routing_congestion(grid_cols: int = 8, grid_rows: int = 6) -> str:
             "peak_utilization_pct": max_util,
             "hotspots": hotspots[:10],
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -454,7 +454,7 @@ def pack_cluster(
             "deferred_hint": tp_hint,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 
@@ -833,7 +833,7 @@ def simplify_traces(
             "zones_refilled": zones_refilled,
             "undoable": True,
         },
-        indent=2,
+        separators=(",", ":"),
     )
 
 

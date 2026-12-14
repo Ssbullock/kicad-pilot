@@ -17,6 +17,7 @@ import base64
 import contextlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -32,12 +33,15 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 import uvicorn
+from kipy.util.units import to_mm
 from tools.ipc_client import (
     KICAD_CLI,
     connect,
     fp_by_ref,
     get_board_file_path,
     highlight_items_on_pcb_and_schematic,
+    normalize_net_name,
+    resolve_net_name,
     temp_board_snapshot,
 )
 from tools.snapshots import (
@@ -1212,6 +1216,62 @@ def _nat_key(text: str) -> list[Any]:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", text)]
 
 
+_BOARD_ENTITIES_TTL_CONNECTED = 10.0
+_BOARD_ENTITIES_TTL_DISCONNECTED = 2.0
+_board_entities_cache: dict[str, Any] = {
+    "ts": 0.0,
+    "connected": False,
+    "refs": [],
+    "nets": [],
+}
+
+
+def _invalidate_board_entities_cache() -> None:
+    _board_entities_cache["ts"] = 0.0
+
+
+def _get_board_entities_sync(force: bool = False) -> dict[str, Any]:
+    """Fetch naturally sorted board refs and non-empty net names via KiCad IPC with TTL caching."""
+    now = time.monotonic()
+    ttl = _BOARD_ENTITIES_TTL_CONNECTED if _board_entities_cache["connected"] else _BOARD_ENTITIES_TTL_DISCONNECTED
+    if not force and _board_entities_cache["ts"] > 0.0 and (now - _board_entities_cache["ts"]) < ttl:
+        return {
+            "connected": bool(_board_entities_cache["connected"]),
+            "refs": list(_board_entities_cache["refs"]),
+            "nets": list(_board_entities_cache["nets"]),
+        }
+    try:
+        _, board = connect()
+        refs_set: set[str] = set()
+        for fp in board.get_footprints():
+            rfield = getattr(fp, "reference_field", None)
+            rtext = getattr(rfield, "text", None) if rfield is not None else None
+            ref = str(getattr(rtext, "value", "") or "").strip()
+            if ref:
+                refs_set.add(ref)
+        nets_set: set[str] = set()
+        for n in board.get_nets():
+            nname = str(getattr(n, "name", "") or "").strip()
+            if nname:
+                nets_set.add(nname)
+        refs_sorted = sorted(refs_set, key=_nat_key)
+        nets_sorted = sorted(nets_set, key=_nat_key)
+        _board_entities_cache.update(
+            {"ts": now, "connected": True, "refs": refs_sorted, "nets": nets_sorted}
+        )
+        return {"connected": True, "refs": refs_sorted, "nets": nets_sorted}
+    except Exception:
+        _board_entities_cache.update({"ts": now, "connected": False, "refs": [], "nets": []})
+        return {"connected": False, "refs": [], "nets": []}
+
+
+async def get_board_entities(request: Request) -> JSONResponse:
+    """Return lightweight cached active board refs and net names for chat entity linkification."""
+    force = str(request.query_params.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+    res = await asyncio.to_thread(_get_board_entities_sync, force)
+    return JSONResponse(res)
+
+
 async def get_mentions(_request: Request) -> JSONResponse:
     """Return naturally sorted live board footprints, nets, and special tokens for `@` autocomplete."""
     parts: list[dict[str, str]] = []
@@ -1673,9 +1733,11 @@ async def board_lifecycle(request: Request) -> JSONResponse:
     saved = bool(body.get("saved", False))
 
     if editor == "pcb" and ev == "closed":
+        _invalidate_board_entities_cache()
         res = _mark_discarded_on_board_close(board_path, board_mtime_ns, saved)
         return JSONResponse(res)
     if editor == "pcb" and ev == "opened":
+        _invalidate_board_entities_cache()
         res = await asyncio.to_thread(_reconcile_pending_changes_sync, True)
         return JSONResponse(res)
     return JSONResponse({"ok": True, "marked": 0})
@@ -1688,20 +1750,283 @@ async def reconcile_changes_endpoint(_request: Request) -> JSONResponse:
     return JSONResponse({**res, "changes": pub})
 
 
-async def highlight_on_pcb(request: Request) -> JSONResponse:
-    body = await request.json()
-    refs = [str(r) for r in (body.get("refs") or []) if r]
-    nets = [str(n) for n in (body.get("nets") or []) if n]
-    pins = [p for p in (body.get("pins") or []) if isinstance(p, dict) and p.get("ref")]
+_COORD_STR_RE = re.compile(
+    r"^\s*\(?\s*([+-]?\d+(?:\.\d+)?)\s*(?:mm)?\s*,\s*([+-]?\d+(?:\.\d+)?)\s*(?:mm)?\s*\)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_coord_value(val: Any) -> tuple[float, float] | None:
+    """Parse [x_mm, y_mm] or '182.4, 114.2' (optional parens/'mm') into finite (x_mm, y_mm)."""
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        if isinstance(val[0], bool) or isinstance(val[1], bool):
+            return None
+        try:
+            x, y = float(val[0]), float(val[1])
+        except (TypeError, ValueError):
+            return None
+        if math.isfinite(x) and math.isfinite(y):
+            return (x, y)
+        return None
+    if isinstance(val, str):
+        m = _COORD_STR_RE.match(val)
+        if m:
+            x, y = float(m.group(1)), float(m.group(2))
+            if math.isfinite(x) and math.isfinite(y):
+                return (x, y)
+    return None
+
+
+def _pt_seg_dist_mm(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq <= 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / seg_len_sq))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _try_run_kicad_action(board: Any, action_name: str) -> bool:
+    """Best-effort KiCad UI action (e.g. zoomFitSelection / cross-probe); never raises."""
     try:
+        from kipy.proto.common.commands import RunAction, RunActionResponse
+
+        kicad_client = getattr(board, "_kicad", None) or getattr(board, "_ag_kicad_client", None)
+        if kicad_client is None:
+            return False
+        cmd = RunAction()
+        cmd.action = action_name
+        resp = kicad_client.send(cmd, RunActionResponse)
+        return int(getattr(resp, "status", 0)) == 1
+    except Exception:
+        return False
+
+
+def _highlight_entity_sync(kind: str, value: Any) -> dict[str, Any]:
+    """Select and pan/zoom to a footprint ref, net, or (x, y) board coordinate in KiCad IPC."""
+    try:
+        _, board = connect()
+    except Exception:
+        return {"ok": False, "error": "KiCad IPC not connected"}
+
+    if kind == "ref":
+        ref = str(value).strip()
+        by_ref = fp_by_ref(board)
+        matched_ref = ref if ref in by_ref else next((k for k in by_ref if k.lower() == ref.lower()), None)
+        if matched_ref is None:
+            return {
+                "ok": True,
+                "kind": "ref",
+                "value": ref,
+                "selected": 0,
+                "pos_mm": None,
+                "message": f"Component {ref} not found on active board",
+            }
+        fp = by_ref[matched_ref]
+        pos_mm: list[float] | None = None
+        try:
+            pos_mm = [round(to_mm(fp.position.x), 2), round(to_mm(fp.position.y), 2)]
+        except Exception:
+            pos_mm = None
+        board.clear_selection()
+        board.add_to_selection([fp])
+        _try_run_kicad_action(board, "pcbnew.InteractiveSelection.SelectOnSchematic")
+        _try_run_kicad_action(board, "pcbnew.Control.zoomFitSelection")
+        msg = (
+            f"Highlighted {matched_ref} at ({pos_mm[0]:.1f}, {pos_mm[1]:.1f} mm)"
+            if pos_mm is not None
+            else f"Highlighted {matched_ref}"
+        )
+        return {
+            "ok": True,
+            "kind": "ref",
+            "value": matched_ref,
+            "selected": 1,
+            "pos_mm": pos_mm,
+            "message": msg,
+        }
+
+    if kind == "net":
+        raw_net = str(value).strip()
+        try:
+            all_net_names = [n.name for n in board.get_nets() if getattr(n, "name", None)]
+        except Exception:
+            all_net_names = []
+        resolved = resolve_net_name(all_net_names, raw_net)
+        target_norm = normalize_net_name(resolved)
+        display_net = resolved.replace("{slash}", "/")
+
+        matched_tracks: list[Any] = []
+        for tr in board.get_tracks():
+            tnet = tr.net.name if getattr(tr, "net", None) and getattr(tr.net, "name", None) else ""
+            if tnet and normalize_net_name(tnet) == target_norm:
+                matched_tracks.append(tr)
+        matched_vias: list[Any] = []
+        for v in board.get_vias():
+            vnet = v.net.name if getattr(v, "net", None) and getattr(v.net, "name", None) else ""
+            if vnet and normalize_net_name(vnet) == target_norm:
+                matched_vias.append(v)
+
+        to_select: list[Any] = matched_tracks + matched_vias
+        n_pads = 0
+        if not to_select:
+            for fp in board.get_footprints():
+                defn = getattr(fp, "definition", None)
+                if not defn:
+                    continue
+                for pad in getattr(defn, "pads", None) or []:
+                    pnet = pad.net.name if getattr(pad, "net", None) and getattr(pad.net, "name", None) else ""
+                    if pnet and normalize_net_name(pnet) == target_norm:
+                        to_select.append(pad)
+                        n_pads += 1
+
+        board.clear_selection()
+        if to_select:
+            board.add_to_selection(to_select)
+            _try_run_kicad_action(board, "pcbnew.EditorControl.highlightNetSelection")
+            _try_run_kicad_action(board, "pcbnew.Control.zoomFitSelection")
+
+        n_tr, n_v = len(matched_tracks), len(matched_vias)
+        if n_tr or n_v:
+            t_lbl = "track" if n_tr == 1 else "tracks"
+            v_lbl = "via" if n_v == 1 else "vias"
+            msg = f"Highlighted net {display_net} ({n_tr} {t_lbl}, {n_v} {v_lbl})"
+        elif n_pads:
+            p_lbl = "pad" if n_pads == 1 else "pads"
+            msg = f"Highlighted net {display_net} ({n_pads} {p_lbl}, 0 tracks, 0 vias)"
+        else:
+            msg = f"No tracks or vias found on net {display_net}"
+        return {
+            "ok": True,
+            "kind": "net",
+            "value": resolved,
+            "selected": len(to_select),
+            "tracks": n_tr,
+            "vias": n_v,
+            "message": msg,
+        }
+
+    # kind == "coord"
+    x_mm, y_mm = value
+    radius_mm = 3.5
+    fallback_radius_mm = 8.0
+    near_fps: list[tuple[float, str, Any]] = []
+    closest_fp: tuple[float, str, Any] | None = None
+    for fp in board.get_footprints():
+        rfield = getattr(fp, "reference_field", None)
+        rtext = getattr(rfield, "text", None) if rfield is not None else None
+        ref = str(getattr(rtext, "value", "") or "").strip()
+        try:
+            fx = to_mm(fp.position.x)
+            fy = to_mm(fp.position.y)
+        except Exception:
+            continue
+        dist = math.hypot(fx - x_mm, fy - y_mm)
+        if dist <= radius_mm:
+            near_fps.append((dist, ref, fp))
+        if dist <= fallback_radius_mm and (closest_fp is None or dist < closest_fp[0]):
+            closest_fp = (dist, ref, fp)
+    near_fps.sort(key=lambda item: item[0])
+    if not near_fps and closest_fp is not None:
+        near_fps = [closest_fp]
+
+    near_tracks: list[Any] = []
+    for tr in board.get_tracks():
+        try:
+            sx, sy = to_mm(tr.start.x), to_mm(tr.start.y)
+            ex, ey = to_mm(tr.end.x), to_mm(tr.end.y)
+            d = _pt_seg_dist_mm(x_mm, y_mm, sx, sy, ex, ey)
+            if d <= radius_mm:
+                near_tracks.append(tr)
+        except Exception:
+            continue
+
+    near_vias: list[Any] = []
+    for v in board.get_vias():
+        try:
+            vx, vy = to_mm(v.position.x), to_mm(v.position.y)
+            if math.hypot(vx - x_mm, vy - y_mm) <= radius_mm:
+                near_vias.append(v)
+        except Exception:
+            continue
+
+    nearest_ref = next((ref for _, ref, _ in near_fps if ref), None)
+    to_select = [fp for _, _, fp in near_fps] + near_tracks + near_vias
+    board.clear_selection()
+    if to_select:
+        board.add_to_selection(to_select)
+        _try_run_kicad_action(board, "pcbnew.Control.zoomFitSelection")
+
+    if nearest_ref:
+        msg = f"Highlighted {nearest_ref} near ({x_mm:.1f}, {y_mm:.1f} mm)"
+    elif to_select:
+        lbl = "item" if len(to_select) == 1 else "items"
+        msg = f"Highlighted {len(to_select)} copper {lbl} near ({x_mm:.1f}, {y_mm:.1f} mm)"
+    else:
+        msg = f"No footprints or tracks found near ({x_mm:.1f}, {y_mm:.1f} mm)"
+    return {
+        "ok": True,
+        "kind": "coord",
+        "value": [round(x_mm, 3), round(y_mm, 3)],
+        "nearest_ref": nearest_ref,
+        "selected": len(to_select),
+        "message": msg,
+    }
+
+
+async def highlight_on_pcb(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+
+    if "kind" in body:
+        kind = str(body.get("kind") or "").strip().lower()
+        if kind not in ("ref", "net", "coord"):
+            return JSONResponse(
+                {"ok": False, "error": f"Invalid highlight kind: {kind!r}. Expected 'ref', 'net', or 'coord'."},
+                status_code=400,
+            )
+        raw_val = body.get("value")
+        if kind in ("ref", "net"):
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                return JSONResponse(
+                    {"ok": False, "error": f"Highlight value for kind '{kind}' must be a non-empty string."},
+                    status_code=400,
+                )
+            parsed_val: Any = raw_val.strip()
+        else:
+            parsed_coord = _parse_coord_value(raw_val)
+            if parsed_coord is None:
+                return JSONResponse(
+                    {"ok": False, "error": "Invalid coordinate value; expected [x_mm, y_mm] or 'x, y'."},
+                    status_code=400,
+                )
+            parsed_val = parsed_coord
+        res = await asyncio.to_thread(_highlight_entity_sync, kind, parsed_val)
+        return JSONResponse(res)
+
+    if any(k in body for k in ("refs", "nets", "pins")):
+        refs = [str(r) for r in (body.get("refs") or []) if r]
+        nets = [str(n) for n in (body.get("nets") or []) if n]
+        pins = [p for p in (body.get("pins") or []) if isinstance(p, dict) and p.get("ref")]
+
         def _do_hl() -> dict[str, Any]:
-            _, board = connect()
+            try:
+                _, board = connect()
+            except Exception:
+                return {"ok": False, "error": "KiCad IPC not connected"}
             return highlight_items_on_pcb_and_schematic(board, refs=refs, nets=nets, pins=pins)
 
         res = await asyncio.to_thread(_do_hl)
         return JSONResponse(res)
-    except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    return JSONResponse(
+        {"ok": False, "error": "Missing required 'kind' field ('ref', 'net', or 'coord')."},
+        status_code=400,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2651,6 +2976,7 @@ async def chat(request: Request) -> StreamingResponse:
                             yield _emit({"type": "plan_updated", "plan": latest_plan, "mode": chat_mode})
                 except Exception:
                     pass
+                _invalidate_board_entities_cache()
                 yield _emit({"type": "done", "local_id": convo["local_id"], "title": convo["title"]})
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -2973,6 +3299,7 @@ app = Starlette(
         Route("/messages/{msg_id}/schematic-preview", get_msg_schematic_preview, methods=["GET"]),
         Route("/changes/clear", accept_all_changes, methods=["POST"]),
         Route("/board/lifecycle", board_lifecycle, methods=["POST"]),
+        Route("/board/entities", get_board_entities, methods=["GET"]),
         Route("/highlight", highlight_on_pcb, methods=["POST"]),
         Route("/reset", new_conversation, methods=["POST"]),
         Route("/plan", get_plan_endpoint, methods=["GET"]),

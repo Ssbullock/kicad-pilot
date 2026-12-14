@@ -550,6 +550,7 @@ def test_no_unguarded_schematic_writes_left() -> None:
         ("autoroute.py", "out_path.write_text(_inject_keepouts_into_pcb_text("),
         ("autoroute.py", "relax_in.write_text(_inject_keepouts_into_pcb_text("),
         ("autoroute.py", "staged_pcb.write_text("),
+        ("autoroute.py", "out_pcb.write_text("),
         ("datasheets.py", "dest.write_bytes("),
         ("server.py", "fpath.write_bytes(raw)"),  # chat screenshot attachments
     }

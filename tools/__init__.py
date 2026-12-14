@@ -19,6 +19,7 @@ from tools.schematic_edit import SCHEMATIC_EDIT_TOOLS
 from tools.schematic_quality import SCHEMATIC_QUALITY_TOOLS
 from tools.spatial_and_vision import SPATIAL_AND_VISION_TOOLS
 from tools.spatial_solvers import SPATIAL_SOLVER_TOOLS
+from tools.split_plane import SPLIT_PLANE_TOOLS
 from tools.zones_and_3d import ZONES_AND_3D_TOOLS
 
 ALL_TOOLS = (
@@ -27,6 +28,7 @@ ALL_TOOLS = (
     + AUTOROUTE_TOOLS
     + PCB_ADVANCED_TOOLS
     + ZONES_AND_3D_TOOLS
+    + SPLIT_PLANE_TOOLS
     + SCHEMATIC_TOOLS
     + SCHEMATIC_EDIT_TOOLS
     + DESIGN_RULES_TOOLS

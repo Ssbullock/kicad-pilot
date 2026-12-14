@@ -399,6 +399,93 @@
   }
   .msg-ai h3, .msg-ai h4 { margin: 8px 0 4px 0; font-size: 12.5px; font-weight: 600; }
 
+  /* Clickable chat entity chips (refs, nets, board coordinates -> live KiCad highlight) */
+  .kp-entity-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px;
+    line-height: 1.32;
+    font-weight: 500;
+    padding: 0 5px;
+    margin: 0 0.5px;
+    border-radius: 5px;
+    vertical-align: baseline;
+    cursor: pointer;
+    background: var(--chip-bg);
+    border: 1px solid var(--chip-border);
+    color: var(--chip-text);
+    transition: filter 0.12s ease, border-color 0.14s ease, box-shadow 0.18s ease, transform 0.1s ease;
+  }
+  .kp-entity-chip:hover {
+    filter: brightness(1.14);
+    border-color: var(--accent);
+  }
+  .kp-entity-chip:active { transform: scale(0.97); }
+  .kp-entity-chip.kp-entity-net {
+    background: var(--copper-bg);
+    border-color: var(--copper-border);
+    color: var(--copper-text);
+  }
+  .kp-entity-chip.kp-entity-coord {
+    background: rgba(16, 185, 129, 0.11);
+    border-color: rgba(16, 185, 129, 0.34);
+    color: #6ee7b7;
+  }
+  body.light .kp-entity-chip.kp-entity-coord {
+    background: #ecfdf5;
+    border-color: #a7f3d0;
+    color: #047857;
+  }
+  .kp-entity-chip.kp-chip-active {
+    animation: kpChipPulse 0.6s ease-out;
+  }
+  @keyframes kpChipPulse {
+    0% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.72); border-color: var(--accent); }
+    60% { box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.22); border-color: var(--accent); }
+    100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+  }
+  .kp-toast {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: calc(100% + 8px);
+    z-index: 45;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+  }
+  .kp-toast.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .kp-toast-pill {
+    max-width: 100%;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: var(--popover-bg);
+    border: 1px solid var(--composer-border);
+    color: var(--text);
+    font-size: 11px;
+    font-weight: 500;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  body.light .kp-toast-pill {
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+  }
+  .kp-toast.is-error .kp-toast-pill {
+    border-color: rgba(248, 113, 113, 0.55);
+    color: var(--err-fg);
+  }
+
   .activity-live {
     display: flex;
     align-items: center;
@@ -1535,6 +1622,7 @@
   <div id="messages" class="messages"></div>
 
   <div class="composer-wrap">
+    <div id="kpHighlightToast" class="kp-toast" role="status" aria-live="polite"><span id="kpHighlightToastText" class="kp-toast-pill"></span></div>
     <div id="mentionMenu" class="mention-menu"></div>
     <div id="agentPopover" class="agent-popover" role="dialog" aria-label="Model and effort">
       <div id="agentTabs" class="agent-tabs" role="tablist" aria-label="Provider" hidden></div>
@@ -1628,6 +1716,9 @@ window.fetch = (input, init = {}) => {
   }
   return _origFetch(input, init);
 };
+function apiFetch(input, init = {}) {
+  return window.fetch(input, init);
+}
 function authAssetUrl(url) {
   if (!url || !KP_TOKEN) return url || '';
   try {
@@ -1808,6 +1899,234 @@ function renderSelectionTray() {
 
 function esc(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ---------------------------------------------------------------------------
+// Clickable Board Entity Chips (refs, nets, coordinates -> live KiCad highlight)
+// ---------------------------------------------------------------------------
+window._kpBoardEntities = { refs: new Set(), nets: new Set(), connected: false };
+
+function _unescapeHtmlBasic(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+const _KP_COORD_RE = /\(\s*(-?\d+(?:\.\d+)?)\s*(mm)?\s*,\s*(-?\d+(?:\.\d+)?)\s*(mm)?\s*\)/gi;
+const _KP_COORD_EXACT_RE = /^\(\s*(-?\d+(?:\.\d+)?)\s*(mm)?\s*,\s*(-?\d+(?:\.\d+)?)\s*(mm)?\s*\)$/i;
+const _KP_FALLBACK_REF_RE = /(?<![A-Za-z0-9_\-\/&#])((?:SW|TP|FB|[URCLQJDFY])\d+[A-Z]?)(?![A-Za-z0-9_\-\/])/g;
+const _KP_KNOWN_REF_RE = /(?<![A-Za-z0-9_\/&#])([A-Za-z][A-Za-z0-9]*\d+[A-Za-z]?)(?![A-Za-z0-9_\/])/g;
+
+function _isValidBoardCoord(xStr, u1, yStr, u2) {
+  const hasDecimalOrUnit = xStr.includes('.') || yStr.includes('.') || Boolean(u1) || Boolean(u2);
+  if (!hasDecimalOrUnit) return false;
+  const x = parseFloat(xStr);
+  const y = parseFloat(yStr);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  return x >= -500 && x <= 1000 && y >= -500 && y <= 1000;
+}
+
+function _makeEntityChip(kind, value, labelHtml, titleText) {
+  const t = titleText || 'Click to highlight in KiCad';
+  return `<button type="button" class="kp-entity-chip kp-entity-${esc(kind)}" data-kind="${esc(kind)}" data-value="${esc(value)}" title="${esc(t)}">${labelHtml}</button>`;
+}
+
+function linkifyBoardEntities(html, entitiesOpt) {
+  if (!html || typeof html !== 'string') return html || '';
+  const ent = entitiesOpt || (typeof window !== 'undefined' && window._kpBoardEntities) || {};
+  const refSet = ent.refs instanceof Set ? ent.refs : new Set(Array.isArray(ent.refs) ? ent.refs : []);
+  const netSet = ent.nets instanceof Set ? ent.nets : new Set(Array.isArray(ent.nets) ? ent.nets : []);
+  const netLookup = new Map();
+  netSet.forEach(n => {
+    const s = String(n || '').trim();
+    if (!s) return;
+    netLookup.set(s, s);
+    const norm = s.replace(/\{slash\}/g, '/');
+    if (!netLookup.has(norm)) netLookup.set(norm, s);
+  });
+
+  const hasKnownRefs = refSet.size > 0;
+  const refRe = hasKnownRefs ? _KP_KNOWN_REF_RE : _KP_FALLBACK_REF_RE;
+
+  function linkifyPlainText(text) {
+    if (!text) return text;
+    const chunks = [];
+    let lastIdx = 0;
+    _KP_COORD_RE.lastIndex = 0;
+    let m;
+    while ((m = _KP_COORD_RE.exec(text)) !== null) {
+      const [full, xStr, u1, yStr, u2] = m;
+      if (!_isValidBoardCoord(xStr, u1, yStr, u2)) continue;
+      if (m.index > lastIdx) chunks.push({ isHtml: false, str: text.slice(lastIdx, m.index) });
+      const xNum = parseFloat(xStr);
+      const yNum = parseFloat(yStr);
+      chunks.push({
+        isHtml: true,
+        str: _makeEntityChip('coord', `${xNum},${yNum}`, full, `Click to highlight (${xNum}, ${yNum} mm) in KiCad`),
+      });
+      lastIdx = m.index + full.length;
+    }
+    if (lastIdx < text.length) chunks.push({ isHtml: false, str: text.slice(lastIdx) });
+
+    return chunks.map(ch => {
+      if (ch.isHtml) return ch.str;
+      refRe.lastIndex = 0;
+      return ch.str.replace(refRe, (match, tok) => {
+        if (hasKnownRefs && !refSet.has(tok)) return match;
+        return _makeEntityChip('ref', tok, match, `Click to highlight ${tok} in KiCad`);
+      });
+    }).join('');
+  }
+
+  const tokens = html.match(/<[^>]+>|[^<]+/g) || [];
+  const out = [];
+  let preDepth = 0;
+  let aDepth = 0;
+  let btnDepth = 0;
+  let skipDepth = 0;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.startsWith('<')) {
+      const tm = tok.match(/^<\s*(\/?)\s*([a-zA-Z0-9]+)/);
+      const isClose = Boolean(tm && tm[1] === '/');
+      const tag = tm ? tm[2].toLowerCase() : '';
+      const isSelfClose = /\/\s*>$/.test(tok);
+
+      if (tag === 'pre' && !isSelfClose) preDepth = Math.max(0, preDepth + (isClose ? -1 : 1));
+      else if (tag === 'a' && !isSelfClose) aDepth = Math.max(0, aDepth + (isClose ? -1 : 1));
+      else if (tag === 'button' && !isSelfClose) btnDepth = Math.max(0, btnDepth + (isClose ? -1 : 1));
+      else if ((tag === 'script' || tag === 'style') && !isSelfClose) skipDepth = Math.max(0, skipDepth + (isClose ? -1 : 1));
+
+      if (
+        tag === 'code' && !isClose && !isSelfClose &&
+        preDepth === 0 && aDepth === 0 && btnDepth === 0 && skipDepth === 0 &&
+        i + 2 < tokens.length &&
+        !tokens[i + 1].startsWith('<') &&
+        /^<\s*\/\s*code\s*>$/i.test(tokens[i + 2])
+      ) {
+        const innerRawHtml = tokens[i + 1];
+        const innerText = _unescapeHtmlBasic(innerRawHtml).trim();
+        const canonicalNet = netLookup.get(innerText);
+        if (canonicalNet) {
+          out.push(_makeEntityChip('net', canonicalNet, innerRawHtml, `Click to highlight net ${innerText} in KiCad`));
+          i += 2;
+          continue;
+        }
+        const isExactRef = hasKnownRefs
+          ? refSet.has(innerText)
+          : /^(?:SW|TP|FB|[URCLQJDFY])\d+[A-Z]?$/.test(innerText);
+        if (isExactRef) {
+          out.push(_makeEntityChip('ref', innerText, innerRawHtml, `Click to highlight ${innerText} in KiCad`));
+          i += 2;
+          continue;
+        }
+        const cm = innerText.match(_KP_COORD_EXACT_RE);
+        if (cm && _isValidBoardCoord(cm[1], cm[2], cm[3], cm[4])) {
+          const xNum = parseFloat(cm[1]);
+          const yNum = parseFloat(cm[3]);
+          out.push(_makeEntityChip('coord', `${xNum},${yNum}`, innerRawHtml, `Click to highlight (${xNum}, ${yNum} mm) in KiCad`));
+          i += 2;
+          continue;
+        }
+        out.push(tok, tokens[i + 1], tokens[i + 2]);
+        i += 2;
+        continue;
+      }
+
+      out.push(tok);
+    } else {
+      if (preDepth > 0 || aDepth > 0 || btnDepth > 0 || skipDepth > 0) {
+        out.push(tok);
+      } else {
+        out.push(linkifyPlainText(tok));
+      }
+    }
+  }
+  return out.join('');
+}
+window.linkifyBoardEntities = linkifyBoardEntities;
+
+let _kpToastTimer = null;
+function showHighlightToast(message, isError = false) {
+  const wrap = document.getElementById('kpHighlightToast');
+  const txt = document.getElementById('kpHighlightToastText');
+  if (!wrap || !txt || !message) return;
+  txt.textContent = String(message);
+  wrap.classList.toggle('is-error', Boolean(isError));
+  wrap.classList.add('visible');
+  if (_kpToastTimer) clearTimeout(_kpToastTimer);
+  _kpToastTimer = setTimeout(() => {
+    wrap.classList.remove('visible');
+    _kpToastTimer = null;
+  }, 2800);
+}
+
+function _updateBoardEntities(refsArr, netsArr, connected) {
+  const nextRefs = new Set((refsArr || []).map(r => String(r || '').trim()).filter(Boolean));
+  const nextNets = new Set((netsArr || []).map(n => String(n || '').trim()).filter(Boolean));
+  const prev = window._kpBoardEntities || { refs: new Set(), nets: new Set(), connected: false };
+  const changed =
+    prev.refs.size !== nextRefs.size ||
+    prev.nets.size !== nextNets.size ||
+    Array.from(nextRefs).some(r => !prev.refs.has(r)) ||
+    Array.from(nextNets).some(n => !prev.nets.has(n));
+  window._kpBoardEntities = { refs: nextRefs, nets: nextNets, connected: Boolean(connected) };
+  if (changed && state.messages.length && !state.busy) {
+    renderMessages();
+  }
+}
+
+async function loadBoardEntities(force = false) {
+  try {
+    const resp = await apiFetch(force ? '/board/entities?refresh=1' : '/board/entities');
+    if (!resp || !resp.ok) return;
+    const data = await resp.json();
+    if (data && Array.isArray(data.refs) && Array.isArray(data.nets)) {
+      _updateBoardEntities(data.refs, data.nets, Boolean(data.connected));
+    }
+  } catch (_) {}
+}
+
+async function handleEntityChipClick(chip) {
+  if (!chip) return;
+  const kind = (chip.dataset.kind || '').trim();
+  const rawVal = (chip.dataset.value || '').trim();
+  if (!kind || !rawVal) return;
+
+  chip.classList.remove('kp-chip-active');
+  void chip.offsetWidth;
+  chip.classList.add('kp-chip-active');
+  setTimeout(() => chip.classList.remove('kp-chip-active'), 650);
+
+  let value = rawVal;
+  if (kind === 'coord') {
+    const parts = rawVal.split(',').map(p => parseFloat(p.trim()));
+    if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+      value = parts;
+    }
+  }
+
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (KP_TOKEN) headers['X-KiCad-Pilot-Token'] = KP_TOKEN;
+    const resp = await apiFetch('/highlight', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ kind, value }),
+    });
+    const data = await resp.json();
+    if (data && data.ok) {
+      showHighlightToast(data.message || `Highlighted ${rawVal}`, false);
+    } else {
+      showHighlightToast((data && data.error) || 'KiCad IPC not connected', true);
+    }
+  } catch (err) {
+    showHighlightToast('Could not reach KiCad Pilot backend', true);
+  }
 }
 
 function mdToHtml(md) {
@@ -2670,7 +2989,7 @@ function renderMessages(forceScroll = false) {
           <div class="review-list${isExpanded ? '' : ' collapsed'}${hasOpenSwap ? ' has-swap-open' : ''}">${rowsHtml}</div>
         </div>`;
       }
-      htmlParts.push(`<div class="msg-ai">${stepBlock}${mdToHtml(m.text)}${reviewCardHtml}</div>`);
+      htmlParts.push(`<div class="msg-ai">${stepBlock}${linkifyBoardEntities(mdToHtml(m.text))}${reviewCardHtml}</div>`);
     } else {
       htmlParts.push(`<div class="msg-err">${esc(m.text)}</div>`);
     }
@@ -3162,6 +3481,7 @@ function applyStreamEvent(ev) {
     setSendButtonMode(false);
     renderMessages();
     refreshHistory(false);
+    loadBoardEntities();
   }
 }
 
@@ -3183,6 +3503,7 @@ function connectLiveBus() {
           state.changes = ev.changes || [];
           renderReviewTray();
         }
+        loadBoardEntities();
         return;
       }
       if (ev.type === 'convo_changed') {
@@ -3599,8 +3920,17 @@ document.getElementById('modeToggleBtn').onclick = () => {
 };
 document.getElementById('topNewBtn').onclick = startNewChat;
 
+document.getElementById('messages').addEventListener('click', (e) => {
+  const chip = e.target && e.target.closest ? e.target.closest('.kp-entity-chip') : null;
+  if (!chip) return;
+  e.preventDefault();
+  e.stopPropagation();
+  handleEntityChipClick(chip);
+});
+
 loadAgents();
 loadMentions();
+loadBoardEntities();
 loadBoardPlan();
 refreshHistory(true);
 connectLiveBus();

@@ -14,6 +14,7 @@ from kipy.geometry import Angle, Vector2
 from kipy.proto.board.board_types_pb2 import PadType as _PbPadType
 from kipy.util.units import from_mm, to_mm
 
+from tools.cluster_optimizer import compute_corridor_boxes, is_gnd_net, is_test_point, solve_cluster_layout
 from tools.ipc_client import connect, fp_by_ref, fp_to_dict, get_board_bounds_mm, live_commit, normalize_net_name
 
 
@@ -2768,7 +2769,9 @@ def place_offboard_parts(
         kept = []
         for fp in targets:
             r_ = fp.reference_field.text.value if fp.reference_field else ""
-            if _is_test_point_ref(r_):
+            v_ = fp.value_field.text.value if fp.value_field else ""
+            fpn_ = str(fp.definition.id.name) if fp.definition and getattr(fp.definition, "id", None) else ""
+            if is_test_point(r_, v_, fpn_):
                 deferred_tps.append(r_)
             else:
                 kept.append(fp)
@@ -2888,6 +2891,17 @@ def place_offboard_parts(
 
     for fp in targets:
         ref = fp.reference_field.text.value if fp.reference_field else ""
+        val = fp.value_field.text.value if fp.value_field else ""
+        fpn = str(fp.definition.id.name) if fp.definition and getattr(fp.definition, "id", None) else ""
+        fp_is_tp = is_test_point(ref, val, fpn)
+        tp_corridor_boxes: list[tuple[float, float, float, float]] = []
+        if fp_is_tp:
+            active_anchor_pads = [
+                {"x": ox, "y": oy, "net": pn, "ref": f"onboard_{pi}", "is_tp": False}
+                for pn, pts in onboard_pads_by_net.items()
+                for pi, (ox, oy, _os) in enumerate(pts)
+            ]
+            tp_corridor_boxes = compute_corridor_boxes(active_anchor_pads, [], pad_margin_mm=1.0)
         fx_orig, fy_orig = to_mm(fp.position.x), to_mm(fp.position.y)
         deg_orig = float(fp.orientation.degrees)
         t_sides = _fp_copper_sides(board, fp)
@@ -3012,7 +3026,13 @@ def place_offboard_parts(
                         return False
             return True
 
-        def _pose_score(cx: float, cy: float, rpads: list[tuple[float, float, float, str]], cand_deg: float) -> float:
+        def _pose_score(
+            cx: float,
+            cy: float,
+            rpads: list[tuple[float, float, float, str]],
+            cand_deg: float,
+            rbb: tuple[float, float, float, float],
+        ) -> float:
             hpwl = 0.0
             for rox, roy, _pr, pn in rpads:
                 ancs = net_anchors.get(pn)
@@ -3023,9 +3043,17 @@ def place_offboard_parts(
             stub_term = 0.0
             if stub_hints:
                 stub_term = 0.35 * min(math.hypot(cx - sx, cy - sy) for sx, sy in stub_hints)
+            # Keep test points strictly outside active signal routing corridors
+            corridor_pen = 0.0
+            if fp_is_tp and tp_corridor_boxes:
+                bx0_c, by0_c, bx1_c, by1_c = cx + rbb[0], cy + rbb[1], cx + rbb[2], cy + rbb[3]
+                for cb in tp_corridor_boxes:
+                    if bx0_c < cb[2] and bx1_c > cb[0] and by0_c < cb[3] and by1_c > cb[1]:
+                        corridor_pen += 50.0
+                        break
             # Tiny preference for preserving original rotation on exact ties
             rot_tie = 0.0 if abs(((cand_deg - deg_orig + 180.0) % 360.0) - 180.0) < 1.0 else 0.08
-            return hpwl + 0.45 * math.hypot(cx - gx, cy - gy) + stub_term + rot_tie
+            return hpwl + 0.45 * math.hypot(cx - gx, cy - gy) + stub_term + corridor_pen + rot_tie
 
         best_clean: tuple[float, float, float, float, tuple[float, float, float, float], list[tuple[float, float, float, str]]] | None = None
         best_fallback: tuple[float, float, float, float, tuple[float, float, float, float], list[tuple[float, float, float, str]]] | None = None
@@ -3057,7 +3085,7 @@ def place_offboard_parts(
                     tx1, ty1 = cx + rdx1 + clearance_mm, cy + rdy1 + clearance_mm
                     if any(not (tx1 < ob[0] or ob[2] < tx0 or ty1 < ob[1] or ob[3] < ty0) for ob in rel_obs):
                         continue
-                    sc = _pose_score(cx, cy, rpads, cand_deg)
+                    sc = _pose_score(cx, cy, rpads, cand_deg, rbb)
                     if _pads_clear_copper(cx, cy, rpads):
                         if first_clean_ring is None:
                             first_clean_ring = ring_idx
@@ -4468,6 +4496,310 @@ def _place_test_points_core(
     }
 
 
+def optimize_cluster_layout(
+    refs: list[str] | None = None,
+    anchor_ref: str | None = None,
+    allow_translate: bool = True,
+    move_test_points_to_perimeter: bool = True,
+    max_shift_mm: float = 4.0,
+    dry_run: bool = False,
+) -> str:
+    """Jointly optimize cluster component placement, rotation, and corridor-aware test-point perimeter positioning.
+
+    Eliminates backwards component rotations (e.g. fuse/diode wrap-around U-turns), untangles
+    coupled subcircuit passives (e.g. I2C pull-ups R20/R21 + decoupling caps around U9) via
+    2-pass Gauss-Seidel coordinate descent + pair swaps, and relocates test points (TP*) sitting
+    inside active signal routing corridors onto the clean outer perimeter of their subcircuit.
+    Strictly enforces zero courtyard collisions, locked footprints, Edge.Cuts boundaries, and keepouts.
+
+    Args:
+        refs: Optional explicit list of footprint references to optimize. If omitted and `anchor_ref`
+            is given, automatically gathers the 1-hop non-GND/non-global-rail neighbors of `anchor_ref`
+            plus nearby decoupling passives and test points.
+        anchor_ref: Optional anchor IC/connector reference (e.g. 'U9') around which to gather and sort the cluster.
+        allow_translate: Evaluate local micro-shifts, pin-aligned slots, and pair swaps in addition to
+            cardinal rotations (default True).
+        move_test_points_to_perimeter: Relocate unlocked TP* footprints out of active signal routing
+            corridors onto the clean outer perimeter (default True).
+        max_shift_mm: Maximum translation radius from each non-TP component's starting position in mm (default 4.0).
+        dry_run: If True, compute and return proposed moves and metrics without modifying the board.
+    """
+    t_start = time.perf_counter()
+    _, board = connect()
+    by_ref = fp_by_ref(board)
+    board_bbox = _get_board_edge_bbox(board)
+
+    def _onboard(bb: tuple[float, float, float, float]) -> bool:
+        if board_bbox is None:
+            return True
+        cx, cy = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+        return board_bbox[0] <= cx <= board_bbox[2] and board_bbox[1] <= cy <= board_bbox[3]
+
+    # Snapshot all on-board footprints into uniform metadata dicts
+    fp_meta: dict[str, dict[str, Any]] = {}
+    net_to_refs: dict[str, set[str]] = {}
+    for ref, fp in by_ref.items():
+        if not ref:
+            continue
+        bb = _fp_bbox_mm(board, fp)
+        if not _onboard(bb):
+            continue
+        val = fp.value_field.text.value if getattr(fp, "value_field", None) and fp.value_field.text else ""
+        fp_name = str(fp.definition.id.name) if fp.definition and getattr(fp.definition, "id", None) else ""
+        sides = _fp_copper_sides(board, fp)
+        pads: list[dict[str, Any]] = []
+        fp_nets: set[str] = set()
+        for p in (fp.definition.pads if fp.definition else []):
+            pn = p.net.name if getattr(p, "net", None) and p.net.name else ""
+            try:
+                sz = p.padstack.copper_layers[0].size
+                pr = max(to_mm(sz.x), to_mm(sz.y)) * 0.5
+            except Exception:
+                pr = 0.45
+            pads.append(
+                {
+                    "num": str(getattr(p, "number", "") or ""),
+                    "net": pn,
+                    "x_mm": to_mm(p.position.x),
+                    "y_mm": to_mm(p.position.y),
+                    "radius_mm": max(pr, 0.2),
+                }
+            )
+            if pn and not pn.lower().startswith("unconnected-"):
+                fp_nets.add(pn)
+                net_to_refs.setdefault(pn, set()).add(ref)
+        fp_meta[ref] = {
+            "ref": ref,
+            "fp": fp,
+            "value": val,
+            "footprint": fp_name,
+            "x_mm": to_mm(fp.position.x),
+            "y_mm": to_mm(fp.position.y),
+            "rotation_deg": float(fp.orientation.degrees) % 360.0,
+            "bbox": bb,
+            "sides": sides,
+            "locked": _fp_is_locked(fp),
+            "pads": pads,
+            "nets": fp_nets,
+            "is_test_point": is_test_point(ref, val, fp_name),
+        }
+
+    # Global high-fanout rails (GND or nets spanning >= 10 footprints)
+    global_nets = {
+        n for n, rset in net_to_refs.items() if is_gnd_net(n) or len(rset) >= 10
+    }
+
+    missing: list[str] = []
+    target_refs: set[str] = set()
+    context_refs: set[str] = set()
+
+    if anchor_ref and anchor_ref not in fp_meta:
+        return json.dumps({"status": "error", "error": f"Anchor footprint '{anchor_ref}' not found on board."})
+
+    def _box_gap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        return math.hypot(max(0.0, b[0] - a[2], a[0] - b[2]), max(0.0, b[1] - a[3], a[1] - b[3]))
+
+    if refs is not None:
+        for r in refs:
+            if r in fp_meta:
+                target_refs.add(r)
+            else:
+                missing.append(r)
+        if anchor_ref and anchor_ref in fp_meta:
+            context_refs.add(anchor_ref)
+    elif anchor_ref:
+        anc = fp_meta[anchor_ref]
+        context_refs.add(anchor_ref)
+        # 1-hop non-GND, non-global-rail neighbors of anchor_ref
+        for n in anc["nets"]:
+            if n in global_nets:
+                continue
+            for nb in net_to_refs.get(n, ()):
+                if nb != anchor_ref and nb in fp_meta:
+                    target_refs.add(nb)
+        # Nearby passives and test points sharing any non-GND net with anchor_ref or its 1-hop neighbors
+        cluster_non_gnd_nets = {
+            n
+            for r in (target_refs | {anchor_ref})
+            for n in fp_meta[r]["nets"]
+            if not is_gnd_net(n)
+        }
+        for ref, m in fp_meta.items():
+            if ref == anchor_ref or ref in target_refs:
+                continue
+            if not (m["nets"] & cluster_non_gnd_nets):
+                continue
+            if _box_gap(m["bbox"], anc["bbox"]) <= 8.0 and (m["is_test_point"] or len(m["pads"]) <= 3):
+                target_refs.add(ref)
+    else:
+        for ref, m in fp_meta.items():
+            if m["locked"]:
+                context_refs.add(ref)
+            else:
+                target_refs.add(ref)
+
+    if not target_refs:
+        return json.dumps(
+            {
+                "status": "ok",
+                "dry_run": bool(dry_run),
+                "applied": False,
+                "anchor_ref": anchor_ref,
+                "cluster_refs": [],
+                "missing": missing,
+                "moves": [],
+                "moved_count": 0,
+                "wirelength_before_mm": 0.0,
+                "wirelength_after_mm": 0.0,
+                "crossings_before": 0,
+                "crossings_after": 0,
+                "tps_relocated": 0,
+                "note": "No movable target footprints found for cluster optimization.",
+                "elapsed_s": round(time.perf_counter() - t_start, 3),
+                "undoable": False,
+            },
+            indent=2,
+        )
+
+    # Include 1-hop non-GND neighbors of target_refs as locked context anchors so airwires & crossings are exact
+    for r in list(target_refs):
+        for n in fp_meta[r]["nets"]:
+            if is_gnd_net(n):
+                continue
+            rset = net_to_refs.get(n, ())
+            # For global power rails, only pull nearby context anchors within 12 mm so we stay local
+            for nb in rset:
+                if nb in target_refs or nb not in fp_meta:
+                    continue
+                if n not in global_nets or _box_gap(fp_meta[nb]["bbox"], fp_meta[r]["bbox"]) <= 12.0:
+                    context_refs.add(nb)
+
+    cluster_all = target_refs | context_refs
+    cx0 = min(fp_meta[r]["bbox"][0] for r in cluster_all)
+    cy0 = min(fp_meta[r]["bbox"][1] for r in cluster_all)
+    cx1 = max(fp_meta[r]["bbox"][2] for r in cluster_all)
+    cy1 = max(fp_meta[r]["bbox"][3] for r in cluster_all)
+    obs_pad = float(max_shift_mm) + 12.0
+
+    solver_parts: list[dict[str, Any]] = []
+    for r in sorted(cluster_all):
+        m = fp_meta[r]
+        is_locked = m["locked"] or (r not in target_refs)
+        solver_parts.append(
+            {
+                "ref": m["ref"],
+                "value": m["value"],
+                "footprint": m["footprint"],
+                "x_mm": m["x_mm"],
+                "y_mm": m["y_mm"],
+                "rotation_deg": m["rotation_deg"],
+                "bbox": m["bbox"],
+                "sides": set(m["sides"]),
+                "locked": is_locked,
+                "pads": list(m["pads"]),
+                "is_test_point": m["is_test_point"],
+            }
+        )
+
+    fixed_obstacles: list[tuple[float, float, float, float, set[str]]] = []
+    for r, m in fp_meta.items():
+        if r in cluster_all:
+            continue
+        b = m["bbox"]
+        if b[2] < cx0 - obs_pad or b[0] > cx1 + obs_pad or b[3] < cy0 - obs_pad or b[1] > cy1 + obs_pad:
+            continue
+        fixed_obstacles.append((b[0], b[1], b[2], b[3], set(m["sides"])))
+
+    # Extract keepout zones (rule areas from board.get_zones + polygon keepouts if snapshot available)
+    keepouts: list[dict[str, Any]] = []
+    try:
+        for z in board.get_zones():
+            try:
+                is_rule = z.is_rule_area() if hasattr(z, "is_rule_area") else not (getattr(z, "net", None) and z.net.name)
+            except Exception:
+                is_rule = False
+            if not is_rule:
+                continue
+            bb = board.get_item_bounding_box(z)
+            if bb:
+                zx0, zy0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
+                z_layers = set()
+                for lid in getattr(z, "layers", []) or []:
+                    try:
+                        ln = board.get_layer_name(int(lid))
+                        if ln in ("F.Cu", "B.Cu"):
+                            z_layers.add(ln)
+                    except Exception:
+                        pass
+                keepouts.append(
+                    {
+                        "bbox": (zx0, zy0, zx0 + to_mm(bb.size.x), zy0 + to_mm(bb.size.y)),
+                        "layers": z_layers or {"F.Cu", "B.Cu"},
+                    }
+                )
+    except Exception:
+        pass
+
+    try:
+        from tools.autoroute import _extract_keepout_polys
+        from tools.ipc_client import temp_board_snapshot
+
+        with temp_board_snapshot(board) as snap_path:
+            ko_polys = _extract_keepout_polys(snap_path.read_text(encoding="utf-8", errors="replace"))
+        if ko_polys:
+            # Prefer exact polygons over raw zone AABBs when available
+            keepouts = [
+                {
+                    "pts": k["pts"],
+                    "bbox": k["bbox"],
+                    "layers": k["layers"] if k["layers"] is not None else {"F.Cu", "B.Cu"},
+                }
+                for k in ko_polys
+            ]
+    except Exception:
+        pass
+
+    sol = solve_cluster_layout(
+        parts=solver_parts,
+        fixed_obstacles=fixed_obstacles,
+        board_bbox=board_bbox,
+        keepouts=keepouts,
+        allow_translate=bool(allow_translate),
+        move_test_points_to_perimeter=bool(move_test_points_to_perimeter),
+        max_shift_mm=float(max_shift_mm),
+        anchor_refs=[anchor_ref] if anchor_ref else None,
+    )
+
+    applied = False
+    updated_fps: list[Any] = []
+    if not dry_run and sol["moves"]:
+        for m in sol["moves"]:
+            fp = by_ref.get(m["ref"])
+            if fp is None:
+                continue
+            fp.position = Vector2.from_xy_mm(float(m["x_mm"]), float(m["y_mm"]))
+            fp.orientation = Angle.from_degrees(float(m["rotation_deg"]))
+            updated_fps.append(fp)
+        if updated_fps:
+            with live_commit(board, f"KiCad Pilot: optimize cluster layout ({len(updated_fps)} parts)"):
+                board.update_items(updated_fps)
+            applied = True
+
+    sol.update(
+        {
+            "dry_run": bool(dry_run),
+            "applied": applied,
+            "anchor_ref": anchor_ref,
+            "cluster_refs": sorted(target_refs),
+            "context_refs": sorted(context_refs - target_refs),
+            "missing": missing,
+            "elapsed_s": round(time.perf_counter() - t_start, 3),
+            "undoable": applied,
+        }
+    )
+    return json.dumps(sol, indent=2)
+
+
 PLACEMENT_TOOLS = [
     get_board_summary,
     get_selected_footprints,
@@ -4482,6 +4814,7 @@ PLACEMENT_TOOLS = [
     place_near_pin,
     place_offboard_parts,
     optimize_orientations,
+    optimize_cluster_layout,
     place_test_points,
     replicate_channel,
     align_and_distribute,

@@ -80,14 +80,21 @@ def _find_project_schematics() -> tuple[Path | None, list[Path]]:
     """Resolve the active project's root .kicad_sch and all .kicad_sch sheets in the project folder."""
     proj_dir: Path | None = None
     stem: str | None = None
-    try:
-        _, board = connect()
-        pcb_path = get_board_file_path(board)
-        if pcb_path is not None:
+    headless_pcb = os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip()
+    if headless_pcb:
+        pcb_path = Path(headless_pcb).expanduser().resolve()
+        if pcb_path.parent.exists():
             proj_dir = pcb_path.parent
             stem = pcb_path.stem
-    except Exception:
-        pass
+    if proj_dir is None:
+        try:
+            _, board = connect()
+            pcb_path = get_board_file_path(board)
+            if pcb_path is not None:
+                proj_dir = pcb_path.parent
+                stem = pcb_path.stem
+        except Exception:
+            pass
 
     if proj_dir is None:
         # Fallback to current working directory (or KICAD_PILOT_CWD) if KiCad IPC is disconnected

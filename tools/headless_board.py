@@ -80,6 +80,29 @@ def _find_kicad_python() -> str:
     return shutil.which("python3") or shutil.which("python") or sys.executable
 
 
+_PCBNEW_CHECK_CACHE: dict[str, bool] = {}
+
+
+def has_kicad_pcbnew() -> bool:
+    """Return True if the resolved KiCad Python interpreter can import `pcbnew`."""
+    py = _find_kicad_python()
+    cached = _PCBNEW_CHECK_CACHE.get(py)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [py, "-c", "import pcbnew"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        ok = proc.returncode == 0
+    except Exception:
+        ok = False
+    _PCBNEW_CHECK_CACHE[py] = ok
+    return ok
+
+
 class HeadlessBoard:
     """Drop-in `kipy.board.Board` replacement backed by a persistent headless `pcbnew` worker."""
 

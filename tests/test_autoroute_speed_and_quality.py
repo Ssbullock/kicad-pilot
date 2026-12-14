@@ -41,7 +41,10 @@ def test_autoroute_nets_handles_timeout_gracefully_with_diagnostics(tmp_path: Pa
     def _raise_timeout(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd=args[0] if args else ["route.py"], timeout=kwargs.get("timeout", 38.0))
 
-    with mock.patch("tools.autoroute.subprocess.run", side_effect=_raise_timeout):
+    with (
+        mock.patch("tools.autoroute._ensure_krt_available", return_value=None),
+        mock.patch("tools.autoroute.subprocess.run", side_effect=_raise_timeout),
+    ):
         res = json.loads(autoroute_nets(net_names=["SIG_A"], fast=True))
 
     assert res["status"] == "timeout"

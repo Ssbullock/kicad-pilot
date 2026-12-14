@@ -205,11 +205,18 @@ def test_codex_thread_id_kept_on_transient_error_and_cancel(tmp_path: Path) -> N
 
 def test_refresh_models_groups_and_caches(tmp_path: Path) -> None:
     cache = tmp_path / "c.json"
-    fake = tmp_path / "agy"
-    fake.write_text("#!/bin/sh\nprintf 'm-low\\tM (Low)\\nm-high\\tM (High)\\n'\n")
-    fake.chmod(0o755)
+    if sys.platform.startswith("win"):
+        fake = tmp_path / "agy.cmd"
+        fake.write_text(
+            f'@echo off\r\n"{sys.executable}" -c "print(\'m-low\\tM (Low)\\nm-high\\tM (High)\')"\r\n',
+            encoding="utf-8",
+        )
+    else:
+        fake = tmp_path / "agy"
+        fake.write_text("#!/bin/sh\nprintf 'm-low\\tM (Low)\\nm-high\\tM (High)\\n'\n", encoding="utf-8")
+        fake.chmod(0o755)
     with mock.patch.object(server, "MODELS_CACHE_FILE", cache), mock.patch.object(server, "AGY_BIN", str(fake)), \
             mock.patch.object(server, "CODEX_BIN", None), mock.patch.dict(server._discovered, clear=True):
         server._refresh_models_sync()
         assert server._discovered["agy"][0]["efforts"] == ["low", "high"]
-        assert json.loads(cache.read_text())["agy"][0]["id"] == "m"
+        assert json.loads(cache.read_text(encoding="utf-8"))["agy"][0]["id"] == "m"

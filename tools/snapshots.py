@@ -82,6 +82,21 @@ MUTATING_KICAD_TOOLS = {
     "rename_schematic_net_labels",
     "update_schematic_symbol_property",
     "rollback_board",
+    # Consolidated MCP surface mutating dispatchers
+    "place_parts",
+    "optimize_placement",
+    "route_manual",
+    "edit_tracks",
+    "autoroute",
+    "polish_traces",
+    "manage_zones",
+    "stitch_ground",
+    "manage_silkscreen",
+    "manage_3d_models",
+    "edit_board_outline",
+    "add_schematic_wires",
+    "edit_footprints",
+    "pin_swaps",
 }
 
 MUTATING_SCHEMATIC_TOOLS = {
@@ -91,9 +106,11 @@ MUTATING_SCHEMATIC_TOOLS = {
     "add_schematic_symbol",
     "add_schematic_wire_and_label",
     "add_schematic_wires_batch",
+    "add_schematic_wires",
     "rename_schematic_net_labels",
     "update_schematic_symbol_property",
     "apply_pin_swaps",
+    "pin_swaps",
 }
 
 

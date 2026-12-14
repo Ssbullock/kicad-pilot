@@ -8,6 +8,7 @@ from tools.datasheets import DATASHEET_TOOLS
 from tools.design_review import DESIGN_REVIEW_TOOLS
 from tools.design_rules import DESIGN_RULES_TOOLS
 from tools.ipc_client import connect
+from tools.library_lookup import LIBRARY_LOOKUP_TOOLS
 from tools.parametric_solver import PARAMETRIC_SOLVER_TOOLS
 from tools.pcb_advanced import PCB_ADVANCED_TOOLS
 from tools.placement import PLACEMENT_TOOLS
@@ -21,6 +22,7 @@ from tools.snapshots import CHECKPOINT_TOOLS
 from tools.spatial_and_vision import SPATIAL_AND_VISION_TOOLS
 from tools.spatial_solvers import SPATIAL_SOLVER_TOOLS
 from tools.split_plane import SPLIT_PLANE_TOOLS
+from tools.stackup_and_si import STACKUP_SI_TOOLS
 from tools.zones_and_3d import ZONES_AND_3D_TOOLS
 
 ALL_TOOLS = (
@@ -30,6 +32,8 @@ ALL_TOOLS = (
     + PCB_ADVANCED_TOOLS
     + ZONES_AND_3D_TOOLS
     + SPLIT_PLANE_TOOLS
+    + STACKUP_SI_TOOLS
+    + LIBRARY_LOOKUP_TOOLS
     + CHECKPOINT_TOOLS
     + SCHEMATIC_TOOLS
     + SCHEMATIC_EDIT_TOOLS

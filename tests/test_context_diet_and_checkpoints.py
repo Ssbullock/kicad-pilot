@@ -54,16 +54,18 @@ def _headless_or_skip():
 
 
 def test_mcp_list_tools_schema_diet() -> None:
-    """list_tools() JSON must shrink >= 20% vs 135,103 chars with zero outputSchema, titles, or null anyOf wrappers."""
+    """list_tools() JSON must shrink >= 60% vs 135,103 chars with zero outputSchema, titles, or null anyOf wrappers."""
     import mcp_server
+    from tools import ALL_TOOLS
 
     tools = asyncio.run(mcp_server.mcp.list_tools())
-    assert len(tools) >= 100
+    assert 45 <= len(tools) <= 60
+    assert len(ALL_TOOLS) >= 107
     dumped_list = [t.model_dump(by_alias=True, exclude_none=True) for t in tools]
     serialized = json.dumps(dumped_list)
 
     reduction_pct = (1.0 - len(serialized) / BASELINE_LIST_TOOLS_CHARS) * 100.0
-    assert reduction_pct >= 20.0, f"Expected >= 20% reduction, got {reduction_pct:.2f}% ({len(serialized)} chars)"
+    assert reduction_pct >= 60.0, f"Expected >= 60% reduction, got {reduction_pct:.2f}% ({len(serialized)} chars)"
 
     redundant_titles: list[str] = []
     null_anyofs: list[str] = []

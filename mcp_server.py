@@ -12,6 +12,7 @@ import functools
 import hashlib
 import inspect
 import json
+import os
 import sys
 from typing import Callable
 
@@ -21,7 +22,11 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer
 
 from tools import ALL_TOOLS
+from tools.consolidated import CONSOLIDATED_TOOLS
 from tools.planning import PLANNING_SAFE_TOOLS, get_plan_mode_state
+
+_USE_LEGACY_TOOLS = os.environ.get("KICAD_PILOT_LEGACY_TOOLS", "").strip().lower() in ("1", "true", "yes")
+ACTIVE_MCP_TOOLS = ALL_TOOLS if _USE_LEGACY_TOOLS else CONSOLIDATED_TOOLS
 from tools.sch_guard import SchematicGuardError, check_schematic_writable, guard_error_payload
 from tools.snapshots import (
     MUTATING_KICAD_TOOLS,
@@ -55,7 +60,7 @@ try:
     mcp = _MCPServer(
         "kicad-pilot",
         title="KiCad Pilot MCP Server",
-        description=f"Interoperable KiCad 9/10 PCB + Schematic + Datasheet + Rust A* Autorouting MCP Harness ({len(ALL_TOOLS)} tools).",
+        description=f"Interoperable KiCad 9/10 PCB + Schematic + Datasheet + Rust A* Autorouting MCP Harness ({len(ACTIVE_MCP_TOOLS)} tools).",
         instructions=HARNESS_INSTRUCTIONS,
     )
 except TypeError:
@@ -67,6 +72,13 @@ except TypeError:
 
 def _writes_schematic_now(fn: Callable, args: tuple, kwargs: dict) -> bool:
     """Whether this call will write `.kicad_sch` immediately (pin swaps are staged by default)."""
+    if fn.__name__ == "pin_swaps":
+        try:
+            bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+            return bound.arguments.get("action") == "apply" and bool(bound.arguments.get("update_schematic"))
+        except TypeError:
+            return True
     if fn.__name__ != "apply_pin_swaps":
         return True
     try:
@@ -231,7 +243,7 @@ def _slim_registered_tools(server_obj) -> None:
             t.description = inspect.cleandoc(desc)
 
 
-for _tool_fn in ALL_TOOLS:
+for _tool_fn in ACTIVE_MCP_TOOLS:
     if _tool_fn.__name__ in MUTATING_KICAD_TOOLS:
         _register_tool(_wrap_with_journal(_tool_fn))
     else:

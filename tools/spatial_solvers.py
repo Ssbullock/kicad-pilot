@@ -14,20 +14,324 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
-from kipy.board_types import Track, ZoneType
+from kipy.board_types import Track, Via, ZoneType
 from kipy.geometry import Angle, Vector2
+from kipy.proto.board.board_types_pb2 import PadType as _PbPadType
 from kipy.util.units import from_mm, to_mm
 
 from tools.design_rules import load_project_rules_dict
 from tools.ipc_client import connect, fp_by_ref, get_board_bounds_mm, live_commit, mm_to_uv
 
+_GND_ZONE_RE = re.compile(
+    r"(?:^|[/_\-\s])(gnd|agnd|dgnd|pgnd|sgnd|cgnd|fgnd|egnd|vss|avss|dvss|earth|pe)(?:$|[/_\-\s])",
+    re.IGNORECASE,
+)
+
+
+def _point_to_segment_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    len2 = dx * dx + dy * dy
+    if len2 <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _clip_segment_to_box_len(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    rx0: float,
+    ry0: float,
+    rx1: float,
+    ry1: float,
+) -> float:
+    """Return exact length (mm) of segment (x0,y0)-(x1,y1) inside axis-aligned box [rx0,rx1]x[ry0,ry1]."""
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, x0 - rx0),
+        (dx, rx1 - x0),
+        (-dy, y0 - ry0),
+        (dy, ry1 - y0),
+    ):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return 0.0
+        else:
+            t = q / p
+            if p < 0.0:
+                if t > t1:
+                    return 0.0
+                if t > t0:
+                    t0 = t
+            else:
+                if t < t0:
+                    return 0.0
+                if t < t1:
+                    t1 = t
+    if t1 < t0:
+        return 0.0
+    return (t1 - t0) * math.hypot(dx, dy)
+
+
+def _segments_properly_cross(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    cx: float,
+    cy: float,
+    dx: float,
+    dy: float,
+    eps: float = 1e-7,
+) -> bool:
+    """Return True if open segments AB and CD strictly cross in 2D."""
+    if max(ax, bx) <= min(cx, dx) + eps or max(cx, dx) <= min(ax, bx) + eps:
+        return False
+    if max(ay, by) <= min(cy, dy) + eps or max(cy, dy) <= min(ay, by) + eps:
+        return False
+
+    def _orient(ox: float, oy: float, px: float, py: float, qx: float, qy: float) -> float:
+        return (px - ox) * (qy - oy) - (py - oy) * (qx - ox)
+
+    d1 = _orient(ax, ay, bx, by, cx, cy)
+    d2 = _orient(ax, ay, bx, by, dx, dy)
+    if d1 * d2 >= -eps:
+        return False
+    d3 = _orient(cx, cy, dx, dy, ax, ay)
+    d4 = _orient(cx, cy, dx, dy, bx, by)
+    return (d3 * d4) < -eps
+
+
+def _resolve_copper_layer_count(board, tracks: list[Any], zones: list[Any]) -> int:
+    try:
+        n = int(board.get_copper_layer_count())
+        if n >= 2:
+            return n
+    except Exception:
+        pass
+    seen: set[str] = set()
+    for tr in tracks:
+        try:
+            lname = board.get_layer_name(tr.layer)
+            if isinstance(lname, str) and lname.endswith(".Cu"):
+                seen.add(lname)
+        except Exception:
+            pass
+    for z in zones:
+        for lyr in getattr(z, "layers", None) or []:
+            try:
+                lname = board.get_layer_name(lyr)
+                if isinstance(lname, str) and lname.endswith(".Cu"):
+                    seen.add(lname)
+            except Exception:
+                pass
+    return max(2, len(seen))
+
+
+def _compute_unrouted_mst_airwires(
+    footprints: list[Any],
+    tracks: list[Any],
+    vias: list[Any],
+    zones: list[Any],
+) -> list[tuple[str, float, float, float, float]]:
+    """Compute pre-route Prim MST ratsnest airwires from pad clusters not yet joined by tracks/vias.
+
+    Skips global GND nets when a copper GND zone exists on the board.
+    Returns list of `(net_name, x1_mm, y1_mm, x2_mm, y2_mm)`.
+    """
+    gnd_zone_nets: set[str] = set()
+    for z in zones:
+        if getattr(z, "type", None) == ZoneType.ZT_RULE_AREA:
+            continue
+        znet = z.net.name if getattr(z, "net", None) and z.net.name else ""
+        if znet and _GND_ZONE_RE.search(znet.replace("{slash}", "/")):
+            gnd_zone_nets.add(znet.strip().lower())
+
+    # Collect pads per net: (x_mm, y_mm, layer_id_or_None_for_PTH, touch_radius_mm)
+    pads_by_net: dict[str, list[tuple[float, float, int | None, float]]] = {}
+    canon_net_name: dict[str, str] = {}
+    for fp in footprints:
+        if not getattr(fp, "definition", None):
+            continue
+        fp_layer = getattr(fp, "layer", None)
+        for p in fp.definition.pads:
+            nname = p.net.name if getattr(p, "net", None) and p.net.name else ""
+            if not nname or nname.lower().startswith("unconnected-"):
+                continue
+            nlow = nname.strip().lower()
+            if nlow in gnd_zone_nets:
+                continue
+            canon_net_name.setdefault(nlow, nname)
+            px, py = to_mm(p.position.x), to_mm(p.position.y)
+            ptype = getattr(p, "pad_type", None)
+            is_pth = ptype in (_PbPadType.PT_PTH, _PbPadType.PT_NPTH)
+            lyr_id: int | None = None if is_pth else (int(fp_layer) if fp_layer is not None else None)
+            touch_r = 0.55
+            try:
+                pstack = getattr(p, "padstack", None)
+                clayers = getattr(pstack, "copper_layers", None) if pstack else None
+                if clayers:
+                    sx = to_mm(clayers[0].size.x)
+                    sy = to_mm(clayers[0].size.y)
+                    touch_r = max(0.55, 0.5 * math.hypot(sx, sy) + 0.15)
+            except Exception:
+                pass
+            pads_by_net.setdefault(nlow, []).append((px, py, lyr_id, touch_r))
+
+    tracks_by_net: dict[str, list[tuple[float, float, float, float, int]]] = {}
+    for tr in tracks:
+        nname = tr.net.name if getattr(tr, "net", None) and tr.net.name else ""
+        if not nname:
+            continue
+        nlow = nname.strip().lower()
+        if nlow not in pads_by_net:
+            continue
+        tracks_by_net.setdefault(nlow, []).append(
+            (to_mm(tr.start.x), to_mm(tr.start.y), to_mm(tr.end.x), to_mm(tr.end.y), int(tr.layer))
+        )
+
+    vias_by_net: dict[str, list[tuple[float, float]]] = {}
+    for v in vias:
+        nname = v.net.name if getattr(v, "net", None) and v.net.name else ""
+        if not nname:
+            continue
+        nlow = nname.strip().lower()
+        if nlow not in pads_by_net:
+            continue
+        vias_by_net.setdefault(nlow, []).append((to_mm(v.position.x), to_mm(v.position.y)))
+
+    airwires: list[tuple[str, float, float, float, float]] = []
+
+    for nlow, pads in pads_by_net.items():
+        if len(pads) < 2:
+            continue
+        net_tracks = tracks_by_net.get(nlow, [])
+        net_vias = vias_by_net.get(nlow, [])
+        n_p = len(pads)
+        n_v = len(net_vias)
+        n_t = len(net_tracks)
+        total_nodes = n_p + n_v + n_t
+
+        parent = list(range(total_nodes))
+
+        def _find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(a: int, b: int) -> None:
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[ra] = rb
+
+        # Union coincident/stacked pads
+        for i in range(n_p):
+            xi, yi, li, _ = pads[i]
+            for j in range(i + 1, n_p):
+                xj, yj, lj, _ = pads[j]
+                if (li is None or lj is None or li == lj) and math.hypot(xi - xj, yi - yj) <= 0.15:
+                    _union(i, j)
+
+        # Union pads <-> vias
+        for vi, (vx, vy) in enumerate(net_vias):
+            v_node = n_p + vi
+            for pi, (px, py, _, pr) in enumerate(pads):
+                if math.hypot(px - vx, py - vy) <= pr:
+                    _union(pi, v_node)
+
+        # Union tracks <-> pads, tracks <-> vias, tracks <-> tracks
+        for ti, (sx, sy, ex, ey, tlyr) in enumerate(net_tracks):
+            t_node = n_p + n_v + ti
+            for pi, (px, py, plyr, pr) in enumerate(pads):
+                if plyr is not None and plyr != tlyr:
+                    continue
+                if _point_to_segment_dist(px, py, sx, sy, ex, ey) <= pr:
+                    _union(pi, t_node)
+            for vi, (vx, vy) in enumerate(net_vias):
+                if _point_to_segment_dist(vx, vy, sx, sy, ex, ey) <= 0.4:
+                    _union(n_p + vi, t_node)
+            for tj in range(ti + 1, n_t):
+                sx2, sy2, ex2, ey2, tlyr2 = net_tracks[tj]
+                if tlyr != tlyr2:
+                    continue
+                if (
+                    _point_to_segment_dist(sx, sy, sx2, sy2, ex2, ey2) <= 0.25
+                    or _point_to_segment_dist(ex, ey, sx2, sy2, ex2, ey2) <= 0.25
+                    or _point_to_segment_dist(sx2, sy2, sx, sy, ex, ey) <= 0.25
+                    or _point_to_segment_dist(ex2, ey2, sx, sy, ex, ey) <= 0.25
+                ):
+                    _union(t_node, n_p + n_v + tj)
+
+        # Group pads by connected component
+        comp_pads: dict[int, list[tuple[float, float]]] = {}
+        for pi, (px, py, _, _) in enumerate(pads):
+            comp_pads.setdefault(_find(pi), []).append((px, py))
+
+        clusters = list(comp_pads.values())
+        if len(clusters) <= 1:
+            continue
+
+        # Prim's MST over pad clusters
+        def _closest_pair(
+            ca: list[tuple[float, float]], cb: list[tuple[float, float]]
+        ) -> tuple[float, tuple[float, float], tuple[float, float]]:
+            best_d2 = float("inf")
+            best_p1 = ca[0]
+            best_p2 = cb[0]
+            for ax, ay in ca:
+                for bx, by in cb:
+                    d2 = (ax - bx) ** 2 + (ay - by) ** 2
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_p1 = (ax, ay)
+                        best_p2 = (bx, by)
+            return math.sqrt(best_d2), best_p1, best_p2
+
+        n_c = len(clusters)
+        in_tree = [False] * n_c
+        in_tree[0] = True
+        best_dist = [float("inf")] * n_c
+        best_pts: list[tuple[tuple[float, float], tuple[float, float]] | None] = [None] * n_c
+        for j in range(1, n_c):
+            d, p1, p2 = _closest_pair(clusters[0], clusters[j])
+            best_dist[j] = d
+            best_pts[j] = (p1, p2)
+
+        net_label = canon_net_name[nlow]
+        for _ in range(n_c - 1):
+            next_c = -1
+            min_d = float("inf")
+            for j in range(n_c):
+                if not in_tree[j] and best_dist[j] < min_d:
+                    min_d = best_dist[j]
+                    next_c = j
+            if next_c < 0 or best_pts[next_c] is None:
+                break
+            in_tree[next_c] = True
+            (x1, y1), (x2, y2) = best_pts[next_c]
+            airwires.append((net_label, x1, y1, x2, y2))
+            for j in range(n_c):
+                if not in_tree[j]:
+                    d, p1, p2 = _closest_pair(clusters[next_c], clusters[j])
+                    if d < best_dist[j]:
+                        best_dist[j] = d
+                        best_pts[j] = (p1, p2)
+
+    return airwires
+
 
 def check_routing_congestion(grid_cols: int = 8, grid_rows: int = 6) -> str:
     """Estimate routing congestion hotspots across a board capacity mesh (TSCircuit CapacityMeshSolver pattern).
 
-    Computes per-cell track occupancy, via density, pad blockage, and estimated channel utilization (%)
+    Computes real multi-layer channel capacity, pre-route Prim MST ratsnest airwires & 2D crossings,
+    per-cell track + airwire occupancy, via density, pad blockage, and estimated channel utilization (%)
     under the project's live clearance + track-width rules.
     """
     _, board = connect()
@@ -39,8 +343,27 @@ def check_routing_congestion(grid_cols: int = 8, grid_rows: int = 6) -> str:
     cw = bw / max(1, grid_cols)
     ch = bh / max(1, grid_rows)
 
+    tracks = [tr for tr in board.get_tracks() if isinstance(tr, Track)]
+    vias = list(board.get_vias())
+    footprints = list(board.get_footprints())
+    try:
+        zones = list(board.get_zones())
+    except Exception:
+        zones = []
+
+    copper_layers = _resolve_copper_layer_count(board, tracks, zones)
+
     cells = [
-        {"col": c, "row": r, "tracks": 0, "vias": 0, "pads": 0, "track_len_mm": 0.0}
+        {
+            "col": c,
+            "row": r,
+            "tracks": 0,
+            "airwires": 0,
+            "vias": 0,
+            "pads": 0,
+            "track_len_mm": 0.0,
+            "airwire_len_mm": 0.0,
+        }
         for r in range(grid_rows)
         for c in range(grid_cols)
     ]
@@ -52,24 +375,46 @@ def check_routing_congestion(grid_cols: int = 8, grid_rows: int = 6) -> str:
             return r * grid_cols + c
         return None
 
-    for tr in board.get_tracks():
-        if not isinstance(tr, Track):
-            continue
+    def _accumulate_segment(
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        count_key: str,
+        len_key: str,
+    ) -> None:
+        if math.hypot(x1 - x0, y1 - y0) <= 1e-6:
+            idx = _cell_idx(x0, y0)
+            if idx is not None:
+                cells[idx][count_key] += 1
+            return
+        c_min = max(0, min(grid_cols - 1, int((min(x0, x1) - bx0) / cw)))
+        c_max = max(0, min(grid_cols - 1, int((max(x0, x1) - bx0) / cw)))
+        r_min = max(0, min(grid_rows - 1, int((min(y0, y1) - by0) / ch)))
+        r_max = max(0, min(grid_rows - 1, int((max(y0, y1) - by0) / ch)))
+        for r in range(r_min, r_max + 1):
+            ry0 = by0 + r * ch
+            ry1 = ry0 + ch
+            for c in range(c_min, c_max + 1):
+                rx0 = bx0 + c * cw
+                rx1 = rx0 + cw
+                seg_len = _clip_segment_to_box_len(x0, y0, x1, y1, rx0, ry0, rx1, ry1)
+                if seg_len > 1e-6:
+                    idx = r * grid_cols + c
+                    cells[idx][count_key] += 1
+                    cells[idx][len_key] += seg_len
+
+    for tr in tracks:
         sx, sy = to_mm(tr.start.x), to_mm(tr.start.y)
         ex, ey = to_mm(tr.end.x), to_mm(tr.end.y)
-        seg_len = math.hypot(ex - sx, ey - sy)
-        mx, my = (sx + ex) / 2.0, (sy + ey) / 2.0
-        idx = _cell_idx(mx, my)
-        if idx is not None:
-            cells[idx]["tracks"] += 1
-            cells[idx]["track_len_mm"] += seg_len
+        _accumulate_segment(sx, sy, ex, ey, "tracks", "track_len_mm")
 
-    for v in board.get_vias():
+    for v in vias:
         idx = _cell_idx(to_mm(v.position.x), to_mm(v.position.y))
         if idx is not None:
             cells[idx]["vias"] += 1
 
-    for fp in board.get_footprints():
+    for fp in footprints:
         if not fp.definition:
             continue
         for p in fp.definition.pads:
@@ -77,12 +422,42 @@ def check_routing_congestion(grid_cols: int = 8, grid_rows: int = 6) -> str:
             if idx is not None:
                 cells[idx]["pads"] += 1
 
-    # Realistic 2-layer usable routing channel length per cell (accounting for clearance, pads & 45-deg turns)
+    # Real pre-route Prim MST ratsnest airwires & 2D crossings
+    airwires = _compute_unrouted_mst_airwires(footprints, tracks, vias, zones)
+    for _, x1, y1, x2, y2 in airwires:
+        _accumulate_segment(x1, y1, x2, y2, "airwires", "airwire_len_mm")
+
+    crossings_total = 0
+    crossing_pair_counts: dict[tuple[str, str], int] = {}
+    n_aw = len(airwires)
+    for i in range(n_aw):
+        ni, ax, ay, bx, by = airwires[i]
+        for j in range(i + 1, n_aw):
+            nj, cx, cy, dx, dy = airwires[j]
+            if ni == nj:
+                continue
+            if _segments_properly_cross(ax, ay, bx, by, cx, cy, dx, dy):
+                crossings_total += 1
+                pair = (ni, nj) if ni <= nj else (nj, ni)
+                crossing_pair_counts[pair] = crossing_pair_counts.get(pair, 0) + 1
+
+    top_crossing_net_pairs = [
+        {"nets": [p[0], p[1]], "crossings": cnt}
+        for p, cnt in sorted(crossing_pair_counts.items(), key=lambda item: (-item[1], item[0]))[:10]
+    ]
+
+    # Multi-layer usable routing channel length per cell (accounting for clearance, pads & 45-deg turns)
     usable_tracks_across = (min(cw, ch) / max(pitch, 0.3)) * 0.55
-    layer_cap_mm = max(20.0, 2.0 * usable_tracks_across * max(cw, ch))
+    layer_cap_mm = max(20.0, float(copper_layers) * usable_tracks_across * max(cw, ch))
     all_cells = []
     for cell in cells:
-        demand_mm = cell["track_len_mm"] + cell["vias"] * 3.5 + cell["pads"] * 2.5
+        demand_mm = (
+            cell["track_len_mm"]
+            + cell["airwire_len_mm"]
+            + cell["vias"] * 3.5
+            + cell["pads"] * 2.5
+        )
+        demand_ratio = round(demand_mm / layer_cap_mm, 3)
         util_pct = round(min(200.0, (demand_mm / layer_cap_mm) * 100.0), 1)
         cx = bx0 + (cell["col"] + 0.5) * cw
         cy = by0 + (cell["row"] + 0.5) * ch
@@ -93,7 +468,9 @@ def check_routing_congestion(grid_cols: int = 8, grid_rows: int = 6) -> str:
                 "center_mm": [round(cx, 2), round(cy, 2)],
                 "uv": [u, v],
                 "utilization_pct": util_pct,
+                "demand_ratio": demand_ratio,
                 "tracks": cell["tracks"],
+                "airwires": cell["airwires"],
                 "vias": cell["vias"],
                 "pads": cell["pads"],
             }
@@ -107,9 +484,13 @@ def check_routing_congestion(grid_cols: int = 8, grid_rows: int = 6) -> str:
         {
             "verdict": verdict,
             "grid": f"{grid_cols}x{grid_rows}",
+            "copper_layers": copper_layers,
             "cell_size_mm": [round(cw, 2), round(ch, 2)],
             "rule_pitch_mm": round(pitch, 3),
             "peak_utilization_pct": max_util,
+            "unrouted_airwires": len(airwires),
+            "airwire_crossings": crossings_total,
+            "top_crossing_net_pairs": top_crossing_net_pairs,
             "hotspots": hotspots[:10],
         },
         separators=(",", ":"),

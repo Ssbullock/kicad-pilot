@@ -56,6 +56,23 @@ PLANNING_SAFE_TOOLS: frozenset[str] = frozenset(
         "update_plan_phase",
         "render_floorplan_plan",
         "preview_floorplan_overlay",
+        # Consolidated MCP surface read-only & planning dispatchers
+        "board_plan",
+        "inspect_context",
+        "run_verification",
+        "get_design_rules",
+        "inspect_unrouted",
+        "measure_nets",
+        "run_design_audit",
+        "highlight_in_kicad",
+        "render_board",
+        "get_datasheet",
+        "checkpoint_board",
+        "diff_since_checkpoint",
+        "analyze_stackup_and_impedance",
+        "audit_reference_planes",
+        "search_kicad_libraries",
+        "inspect_library_symbol",
     }
 )
 

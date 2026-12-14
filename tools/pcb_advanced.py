@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 import subprocess
 import zipfile
 from pathlib import Path
@@ -1143,13 +1144,469 @@ def fanout_ic(
     )
 
 
-def export_jlcpcb_fab(output_dir: str = "") -> str:
-    """Export turnkey JLCPCB fabrication files (Gerbers, Excellon drill, gerbers.zip, and JLCPCB CPL CSV).
+# ---------------------------------------------------------------------------
+# JLCPCB BOM Generation & CPL Pin-1 Rotation Normalization Helpers
+# ---------------------------------------------------------------------------
+
+# Ordered (regex_pattern, offset_deg) rules for well-known KiCad-vs-JLCPCB
+# footprint Pin-1 / polarity orientation discrepancies (matched against the
+# footprint name with any "Library:" prefix stripped, case-insensitively).
+JLCPCB_CPL_ROTATION_OFFSETS: list[tuple[str, int]] = [
+    (r"(?:^|[_-])SOT-?23(?:$|[_-])", 180),
+    (r"(?:^|[_-])SOT-?323(?:$|[_-])", 180),
+    (r"(?:^|[_-])SOT-?363(?:$|[_-])", 180),
+    (r"(?:^|[_-])SC-?70(?:$|[_-])", 180),
+    (r"(?:^|[_-])SOT-?223(?:$|[_-])", 180),
+    (r"(?:^|[_-])SOIC(?:$|[_\d-])", 270),
+    (r"(?:^|[_-])T?SSOP(?:$|[_\d-])", 270),
+    (r"(?:^|[_-])(?:MSOP|HSOP|QSOP|VSOP|SOP)(?:$|[_\d-])", 270),
+    (r"(?:^|[_-])(?:[VWU]?QFN|[VWU]?DFN|H?L?T?QFP)(?:$|[_\d-])", 270),
+    (r"(?:^|[_-])D_SOD-?(?:123|323|523)(?:$|[_-])", 180),
+    (r"(?:^|[_-])D_SM[ABC](?:$|[_-])", 180),
+    (r"^LED_", 180),
+    (r"USB_C_Receptacle", 180),
+]
+_COMPILED_JLCPCB_ROTATION_OFFSETS: list[tuple[re.Pattern[str], int]] = [
+    (re.compile(pat, re.IGNORECASE), deg) for pat, deg in JLCPCB_CPL_ROTATION_OFFSETS
+]
+
+_REF_NUM_SPLIT_RE = re.compile(r"(\d+)")
+_LCSC_CODE_RE = re.compile(r"\b(C\d{4,9})\b", re.IGNORECASE)
+_LCSC_PROP_KEYS: tuple[str, ...] = (
+    "lcsc",
+    "lcsc part",
+    "lcsc part #",
+    "lcsc_part",
+    "lcsc#",
+    "lcsc_pn",
+    "lcsc pn",
+    "jlc",
+    "jlcpcb",
+    "jlc part",
+    "jlcpcb part",
+    "partnumber",
+    "part_number",
+    "part number",
+)
+_EXCLUDED_REF_RE = re.compile(
+    r"^(?:TP(?:\d|[_-]|$)|H(?:\d|[_-]|$)|MH(?:\d|[_-]|$)|FID|LOGO|G\*\*\*|REF\*\*)",
+    re.IGNORECASE,
+)
+_EXCLUDED_FP_OR_VAL_RE = re.compile(
+    r"(?:mounting[_\s-]?hole|fiducial|test[_\s-]?point|silkscreen[_\s-]?logo|oshw[_\s-]?logo)",
+    re.IGNORECASE,
+)
+_DNP_WORD_RE = re.compile(r"(?:\bDNP\b|do\s+not\s+populate)", re.IGNORECASE)
+
+
+def _natural_ref_key(ref: str) -> tuple[tuple[int, Any], ...]:
+    """Natural sort key for designators so C1, C2, C10 sort numerically."""
+    out: list[tuple[int, Any]] = []
+    for tok in _REF_NUM_SPLIT_RE.split(ref.strip()):
+        if not tok:
+            continue
+        if tok.isdigit():
+            out.append((1, int(tok)))
+        else:
+            out.append((0, tok.upper()))
+    return tuple(out)
+
+
+def _strip_fp_lib(footprint: str) -> str:
+    fp = (footprint or "").strip()
+    return fp.split(":", 1)[-1].strip() if ":" in fp else fp
+
+
+def get_jlcpcb_cpl_rotation_offset(footprint: str) -> int:
+    """Return the JLCPCB Pin-1 rotation offset in degrees (0, 90, 180, or 270) for a footprint name."""
+    short_fp = _strip_fp_lib(footprint)
+    if not short_fp:
+        return 0
+    for rx, offset_deg in _COMPILED_JLCPCB_ROTATION_OFFSETS:
+        if rx.search(short_fp):
+            return int(offset_deg)
+    return 0
+
+
+def compute_jlcpcb_cpl_rotation(
+    footprint: str,
+    kicad_rot_deg: float,
+    layer: str = "Top",
+) -> tuple[float, int]:
+    """Compute JLCPCB CPL rotation (0..360) and Pin-1 offset from KiCad footprint rotation and layer.
+
+    Bottom-layer footprints undergo `(-rot) % 360` mirroring normalization before applying the
+    JLCPCB package Pin-1 offset.
+    """
+    is_bottom = (layer or "Top").strip().lower().startswith("b")
+    offset_deg = get_jlcpcb_cpl_rotation_offset(footprint)
+    base = (-float(kicad_rot_deg)) % 360.0 if is_bottom else float(kicad_rot_deg) % 360.0
+    jlcpcb_rot = round((base + offset_deg) % 360.0, 4) % 360.0
+    if jlcpcb_rot == 0.0:
+        jlcpcb_rot = 0.0  # avoid -0.0
+    return jlcpcb_rot, offset_deg
+
+
+def _format_rot(val: float) -> str:
+    rounded = round(float(val), 4)
+    if rounded == 0.0:
+        return "0"
+    if abs(rounded - round(rounded)) < 1e-6:
+        return str(int(round(rounded)))
+    return f"{rounded:.4f}".rstrip("0").rstrip(".")
+
+
+def _extract_lcsc_code(properties: dict[str, str] | None) -> str:
+    """Extract a valid `C\\d{4,9}` LCSC part number from component properties."""
+    if not properties:
+        return ""
+    norm_map: dict[str, str] = {}
+    for k, v in properties.items():
+        if k is None or v is None:
+            continue
+        nk = re.sub(r"\s+", " ", str(k).strip().lower())
+        sv = str(v).strip()
+        if sv and nk not in norm_map:
+            norm_map[nk] = sv
+    for key in _LCSC_PROP_KEYS:
+        raw = norm_map.get(key)
+        if not raw:
+            continue
+        m = _LCSC_CODE_RE.search(raw)
+        if m:
+            return m.group(1).upper()
+    # Also scan any custom property key containing "lcsc" or "jlc"
+    for nk, raw in norm_map.items():
+        if "lcsc" in nk or "jlc" in nk:
+            m = _LCSC_CODE_RE.search(raw)
+            if m:
+                return m.group(1).upper()
+    return ""
+
+
+def _is_excluded_from_bom(
+    ref: str,
+    value: str,
+    footprint: str,
+    *,
+    dnp: bool = False,
+    exclude_from_bom: bool = False,
+    properties: dict[str, str] | None = None,
+) -> bool:
+    """Return True if a component is mechanical, fiducial, testpoint, DNP, or excluded from BOM."""
+    if dnp or exclude_from_bom:
+        return True
+    ref_s = (ref or "").strip()
+    if not ref_s or ref_s.startswith("#"):
+        return True
+    if _EXCLUDED_REF_RE.match(ref_s):
+        return True
+    val_s = (value or "").strip()
+    fp_s = (footprint or "").strip()
+    if _DNP_WORD_RE.search(val_s):
+        return True
+    if _EXCLUDED_FP_OR_VAL_RE.search(fp_s) or _EXCLUDED_FP_OR_VAL_RE.search(val_s):
+        return True
+    if properties:
+        for k, v in properties.items():
+            kl = str(k).strip().lower()
+            vl = str(v).strip().lower()
+            if kl in ("dnp", "do_not_populate", "do not populate") and vl in ("1", "yes", "true", "dnp"):
+                return True
+            if kl in ("populate", "in_bom") and vl in ("0", "no", "false"):
+                return True
+            if kl == "exclude_from_bom" and vl in ("1", "yes", "true"):
+                return True
+    return False
+
+
+def _unescape_sexpr_str(s: str) -> str:
+    return s.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _parse_pcb_footprints_for_bom(pcb_text: str) -> list[dict[str, Any]]:
+    """Extract footprint metadata (ref, value, footprint, dnp, exclude_from_bom, properties) from `.kicad_pcb` text."""
+    parts: list[dict[str, Any]] = []
+    if not pcb_text:
+        return parts
+
+    n = len(pcb_text)
+    depth = 0
+    in_str = False
+    i = 0
+    prop_re = re.compile(r'\(property\s+"((?:\\.|[^"\\])*)"\s+"((?:\\.|[^"\\])*)"')
+    fp_head_re = re.compile(r'^\(footprint\s+"((?:\\.|[^"\\])*)"')
+    attr_re = re.compile(r'\(attr\s+([^\)]+)\)')
+    fp_ref_re = re.compile(r'\(fp_text\s+reference\s+"((?:\\.|[^"\\])*)"')
+    fp_val_re = re.compile(r'\(fp_text\s+value\s+"((?:\\.|[^"\\])*)"')
+
+    while i < n:
+        ch = pcb_text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "(":
+            if depth == 1 and pcb_text.startswith("(footprint", i) and (i + 10 < n and pcb_text[i + 10] in " \t\r\n"):
+                start = i
+                sub_depth = 0
+                sub_str = False
+                j = i
+                while j < n:
+                    c2 = pcb_text[j]
+                    if sub_str:
+                        if c2 == "\\" and j + 1 < n:
+                            j += 2
+                            continue
+                        if c2 == '"':
+                            sub_str = False
+                        j += 1
+                        continue
+                    if c2 == '"':
+                        sub_str = True
+                        j += 1
+                        continue
+                    if c2 == "(":
+                        sub_depth += 1
+                    elif c2 == ")":
+                        sub_depth -= 1
+                        if sub_depth == 0:
+                            j += 1
+                            break
+                    j += 1
+                block = pcb_text[start:j]
+                m_head = fp_head_re.match(block)
+                fp_id = _unescape_sexpr_str(m_head.group(1)) if m_head else ""
+                props: dict[str, str] = {}
+                for pm in prop_re.finditer(block):
+                    pk = _unescape_sexpr_str(pm.group(1))
+                    pv = _unescape_sexpr_str(pm.group(2))
+                    props[pk] = pv
+                ref = props.get("Reference", "")
+                val = props.get("Value", "")
+                if not ref:
+                    m_r = fp_ref_re.search(block)
+                    if m_r:
+                        ref = _unescape_sexpr_str(m_r.group(1))
+                if not val:
+                    m_v = fp_val_re.search(block)
+                    if m_v:
+                        val = _unescape_sexpr_str(m_v.group(1))
+                attrs_tokens: set[str] = set()
+                for am in attr_re.finditer(block):
+                    attrs_tokens.update(tok.strip().lower() for tok in am.group(1).split())
+                dnp = ("dnp" in attrs_tokens) or bool(re.search(r"\(dnp\s+yes\)", block))
+                excl_bom = ("exclude_from_bom" in attrs_tokens) or bool(re.search(r"\(exclude_from_bom\s+yes\)", block))
+                if ref:
+                    parts.append({
+                        "ref": ref.strip(),
+                        "value": val.strip(),
+                        "footprint": fp_id.strip(),
+                        "dnp": dnp,
+                        "exclude_from_bom": excl_bom,
+                        "properties": props,
+                    })
+                i = j
+                continue
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        i += 1
+
+    return parts
+
+
+def _collect_board_bom_parts(board, snap_pcb: Path | None, real_pcb: Path | None) -> list[dict[str, Any]]:
+    """Collect component BOM metadata from snapshot `.kicad_pcb`, live board footprints, and project schematics."""
+    by_ref: dict[str, dict[str, Any]] = {}
+
+    # 1. Full S-expression parse from temp board snapshot (authoritative for properties, attrs, DNP, footprint ID)
+    if snap_pcb is not None and snap_pcb.exists():
+        try:
+            pcb_txt = snap_pcb.read_text(encoding="utf-8", errors="replace")
+            for p in _parse_pcb_footprints_for_bom(pcb_txt):
+                by_ref[p["ref"]] = p
+        except Exception:
+            pass
+
+    # 2. Merge / supplement from live or mocked board.get_footprints()
+    try:
+        for fp in board.get_footprints():
+            ref = ""
+            if getattr(fp, "reference_field", None) and getattr(fp.reference_field, "text", None):
+                ref = str(fp.reference_field.text.value or "").strip()
+            if not ref:
+                continue
+            val = ""
+            if getattr(fp, "value_field", None) and getattr(fp.value_field, "text", None):
+                val = str(fp.value_field.text.value or "").strip()
+            fp_id = ""
+            defn = getattr(fp, "definition", None)
+            if defn is not None and getattr(defn, "id", None) is not None:
+                did = defn.id
+                lib = str(getattr(did, "library_nickname", "") or getattr(did, "library", "") or "").strip()
+                name = str(getattr(did, "name", "") or "").strip()
+                if lib and name:
+                    fp_id = f"{lib}:{name}"
+                elif name:
+                    fp_id = name
+            if not fp_id and isinstance(getattr(fp, "footprint", None), str):
+                fp_id = fp.footprint.strip()
+
+            attrs = getattr(fp, "attributes", None)
+            dnp = bool(getattr(attrs, "do_not_populate", False)) if attrs is not None else False
+            excl_bom = bool(getattr(attrs, "exclude_from_bill_of_materials", False)) if attrs is not None else False
+
+            fp_props: dict[str, str] = {}
+            raw_props = getattr(fp, "properties", None)
+            if isinstance(raw_props, dict):
+                for pk, pv in raw_props.items():
+                    if pv is not None:
+                        fp_props[str(pk)] = str(pv)
+            for fld in getattr(fp, "texts_and_fields", None) or ():
+                fname = str(getattr(fld, "name", "") or "").strip()
+                ftxt = getattr(fld, "text", None)
+                fval = str(getattr(ftxt, "value", "") or "").strip() if ftxt is not None else ""
+                if fname and fval:
+                    fp_props[fname] = fval
+
+            if ref in by_ref:
+                entry = by_ref[ref]
+                if not entry["value"] and val:
+                    entry["value"] = val
+                if not entry["footprint"] and fp_id:
+                    entry["footprint"] = fp_id
+                entry["dnp"] = bool(entry["dnp"] or dnp)
+                entry["exclude_from_bom"] = bool(entry["exclude_from_bom"] or excl_bom)
+                for pk, pv in fp_props.items():
+                    entry["properties"].setdefault(pk, pv)
+            else:
+                by_ref[ref] = {
+                    "ref": ref,
+                    "value": val,
+                    "footprint": fp_id,
+                    "dnp": dnp,
+                    "exclude_from_bom": excl_bom,
+                    "properties": fp_props,
+                }
+    except Exception:
+        pass
+
+    # 3. Enrich with schematic symbol properties (LCSC, Value, Footprint, DNP) safely
+    try:
+        from tools.schematic import _extract_schematic_data, _find_project_schematics
+
+        _, sheets = _find_project_schematics()
+        if real_pcb is not None:
+            proj_parent = real_pcb.parent.resolve()
+            sheets = [s for s in sheets if s.parent.resolve() == proj_parent]
+        for sp in sheets:
+            sch_data = _extract_schematic_data(sp)
+            # Also scan raw sheet for explicit (dnp yes) / (in_bom no) on symbols if needed
+            for sym in sch_data.get("symbols") or []:
+                sref = str(sym.get("reference") or "").strip()
+                if not sref or sref not in by_ref:
+                    continue
+                entry = by_ref[sref]
+                if not entry["value"] and sym.get("value"):
+                    entry["value"] = str(sym["value"]).strip()
+                if not entry["footprint"] and sym.get("footprint"):
+                    entry["footprint"] = str(sym["footprint"]).strip()
+                sprops = sym.get("properties") or {}
+                # If PCB lacks a valid LCSC code, copy schematic properties (including LCSC)
+                pcb_has_lcsc = bool(_extract_lcsc_code(entry["properties"]))
+                for pk, pv in sprops.items():
+                    if not pv:
+                        continue
+                    if pk not in entry["properties"] or (
+                        not pcb_has_lcsc and any(tok in pk.lower() for tok in ("lcsc", "jlc", "part"))
+                    ):
+                        entry["properties"][pk] = str(pv)
+    except Exception:
+        pass
+
+    return list(by_ref.values())
+
+
+def build_jlcpcb_bom_rows(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Filter mechanical/DNP parts, extract LCSC codes, and group JLCPCB SMT BOM rows."""
+    excluded_refs: list[str] = []
+    missing_lcsc_refs: list[str] = []
+    groups: dict[tuple[str, str, str], list[str]] = {}
+    total_bom_parts = 0
+
+    for p in parts:
+        ref = str(p.get("ref") or "").strip()
+        if not ref:
+            continue
+        val = str(p.get("value") or "").strip()
+        fp_raw = str(p.get("footprint") or "").strip()
+        props = p.get("properties") or {}
+        if _is_excluded_from_bom(
+            ref,
+            val,
+            fp_raw,
+            dnp=bool(p.get("dnp", False)),
+            exclude_from_bom=bool(p.get("exclude_from_bom", False)),
+            properties=props,
+        ):
+            excluded_refs.append(ref)
+            continue
+
+        fp_short = _strip_fp_lib(fp_raw)
+        lcsc = _extract_lcsc_code(props)
+        if not lcsc:
+            missing_lcsc_refs.append(ref)
+        key = (val, fp_short, lcsc)
+        groups.setdefault(key, []).append(ref)
+        total_bom_parts += 1
+
+    rows: list[dict[str, Any]] = []
+    for (comment, footprint, lcsc), refs in groups.items():
+        sorted_refs = sorted(set(refs), key=_natural_ref_key)
+        rows.append({
+            "Comment": comment,
+            "Designator": ",".join(sorted_refs),
+            "Footprint": footprint,
+            "LCSC Part #": lcsc,
+            "_sort_key": _natural_ref_key(sorted_refs[0]),
+            "_qty": len(sorted_refs),
+        })
+
+    rows.sort(key=lambda r: r["_sort_key"])
+    for r in rows:
+        r.pop("_sort_key", None)
+
+    return {
+        "rows": rows,
+        "bom_unique_lines": len(rows),
+        "bom_total_parts": total_bom_parts,
+        "missing_lcsc_refs": sorted(set(missing_lcsc_refs), key=_natural_ref_key),
+        "excluded_non_bom_refs": sorted(set(excluded_refs), key=_natural_ref_key),
+    }
+
+
+def export_jlcpcb_fab(output_dir: str = "", apply_cpl_rotations: bool = True) -> str:
+    """Export turnkey JLCPCB fabrication & SMT assembly files (Gerbers, drill, gerbers.zip, BOM CSV, and CPL CSV).
 
     Never overwrites your saved .kicad_pcb file on disk — exports from an in-memory snapshot.
     Filters Gerber layers to standard JLCPCB fabrication layers (copper, solder mask, silkscreen,
-    solder paste, and Edge.Cuts), packages a ready-to-upload `gerbers.zip`, and formats the CPL CSV
-    with JLCPCB headers (`Designator,Mid X,Mid Y,Layer,Rotation`).
+    solder paste, and Edge.Cuts), packages a ready-to-upload `gerbers.zip`, generates a grouped
+    `bom_jlcpcb.csv` (`Comment,Designator,Footprint,LCSC Part #`) excluding mechanical/DNP parts,
+    and formats the CPL CSV (`Designator,Mid X,Mid Y,Layer,Rotation`) with deterministic JLCPCB
+    Pin-1 rotation offsets and bottom-layer mirroring normalization when `apply_cpl_rotations=True`.
     """
     _, board = connect()
     real_pcb = get_board_file_path(board)
@@ -1158,6 +1615,7 @@ def export_jlcpcb_fab(output_dir: str = "") -> str:
     gerber_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(board.name).stem
     cpl_csv = out_root / f"{stem}_cpl.csv"
+    bom_csv = out_root / "bom_jlcpcb.csv"
     raw_pos_csv = out_root / f".{stem}_pos_raw.csv"
     gerber_zip = out_root / f"{stem}_gerbers.zip"
 
@@ -1172,6 +1630,7 @@ def export_jlcpcb_fab(output_dir: str = "") -> str:
     )
 
     with temp_board_snapshot(board) as snap_pcb:
+        bom_parts = _collect_board_bom_parts(board, snap_pcb, real_pcb)
         g_proc = subprocess.run(
             [KICAD_CLI, "pcb", "export", "gerbers", "--layers", fab_layers, "-o", str(gerber_dir), str(snap_pcb)],
             capture_output=True, text=True, timeout=60,
@@ -1185,8 +1644,23 @@ def export_jlcpcb_fab(output_dir: str = "") -> str:
             capture_output=True, text=True, timeout=60,
         )
 
+    # Build and write grouped JLCPCB SMT BOM (`bom_jlcpcb.csv`)
+    bom_result = build_jlcpcb_bom_rows(bom_parts)
+    fp_by_ref_map = {str(p.get("ref") or "").strip(): str(p.get("footprint") or "").strip() for p in bom_parts}
+    with bom_csv.open("w", encoding="utf-8", newline="") as bfout:
+        bwriter = csv.writer(bfout)
+        bwriter.writerow(["Comment", "Designator", "Footprint", "LCSC Part #"])
+        for row in bom_result["rows"]:
+            bwriter.writerow([
+                row["Comment"],
+                row["Designator"],
+                row["Footprint"],
+                row["LCSC Part #"],
+            ])
+
     # Convert KiCad pos CSV (Ref,Val,Package,PosX,PosY,Rot,Side) -> JLCPCB CPL (Designator,Mid X,Mid Y,Layer,Rotation)
     cpl_ok = False
+    cpl_rotation_adjustments: list[dict[str, Any]] = []
     if p_proc.returncode == 0 and raw_pos_csv.exists():
         try:
             with raw_pos_csv.open("r", encoding="utf-8", newline="") as fin, cpl_csv.open("w", encoding="utf-8", newline="") as fout:
@@ -1194,14 +1668,36 @@ def export_jlcpcb_fab(output_dir: str = "") -> str:
                 writer = csv.writer(fout)
                 writer.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
                 for row in reader:
+                    ref = (row.get("Ref") or "").strip()
+                    pkg = (row.get("Package") or "").strip() or fp_by_ref_map.get(ref, "")
                     side_raw = (row.get("Side") or "top").strip().lower()
                     layer_lbl = "Bottom" if side_raw.startswith("b") else "Top"
+                    rot_raw = (row.get("Rot") or "0").strip()
+                    rot_out = rot_raw
+                    if apply_cpl_rotations:
+                        try:
+                            kicad_rot = float(rot_raw or "0")
+                        except ValueError:
+                            kicad_rot = 0.0
+                        jlcpcb_rot, offset_deg = compute_jlcpcb_cpl_rotation(pkg, kicad_rot, layer_lbl)
+                        rot_out = _format_rot(jlcpcb_rot)
+                        is_bottom = layer_lbl == "Bottom"
+                        changed_by_mirror = is_bottom and abs((jlcpcb_rot - (kicad_rot % 360.0) + 180.0) % 360.0 - 180.0) > 1e-4
+                        if offset_deg != 0 or changed_by_mirror:
+                            cpl_rotation_adjustments.append({
+                                "ref": ref,
+                                "footprint": _strip_fp_lib(pkg),
+                                "layer": layer_lbl,
+                                "kicad_rot": round(kicad_rot, 3),
+                                "offset_deg": offset_deg,
+                                "jlcpcb_rot": round(jlcpcb_rot, 3),
+                            })
                     writer.writerow([
-                        (row.get("Ref") or "").strip(),
+                        ref,
                         (row.get("PosX") or "0").strip(),
                         (row.get("PosY") or "0").strip(),
                         layer_lbl,
-                        (row.get("Rot") or "0").strip(),
+                        rot_out,
                     ])
             cpl_ok = cpl_csv.exists() and cpl_csv.stat().st_size > 0
         finally:
@@ -1216,15 +1712,27 @@ def export_jlcpcb_fab(output_dir: str = "") -> str:
             for fname in files:
                 zf.write(gerber_dir / fname, arcname=fname)
 
+    gerber_zip_str = str(gerber_zip) if gerber_zip.exists() else None
+    cpl_csv_str = str(cpl_csv) if cpl_csv.exists() else None
+
     return json.dumps(
         {
             "status": "ok" if (g_proc.returncode == 0 and d_proc.returncode == 0) else "partial",
             "output_dir": str(out_root),
             "gerber_dir": str(gerber_dir),
-            "gerber_zip": str(gerber_zip) if gerber_zip.exists() else None,
+            "gerber_zip": gerber_zip_str,
+            "gerbers_zip": gerber_zip_str,
             "gerber_and_drill_files": files,
-            "cpl_csv": str(cpl_csv) if cpl_csv.exists() else None,
+            "cpl_csv": cpl_csv_str,
+            "cpl_path": cpl_csv_str,
             "cpl_ok": cpl_ok,
+            "cpl_rotations_applied": bool(apply_cpl_rotations),
+            "cpl_rotation_adjustments": cpl_rotation_adjustments,
+            "bom_path": str(bom_csv) if bom_csv.exists() else None,
+            "bom_unique_lines": bom_result["bom_unique_lines"],
+            "bom_total_parts": bom_result["bom_total_parts"],
+            "missing_lcsc_refs": bom_result["missing_lcsc_refs"],
+            "excluded_non_bom_refs": bom_result["excluded_non_bom_refs"],
         },
         separators=(",", ":"),
     )

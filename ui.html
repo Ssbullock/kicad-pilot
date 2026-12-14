@@ -182,6 +182,35 @@
     flex-shrink: 0;
   }
   .icon-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .api-btn {
+    background: var(--surface);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    height: 26px;
+    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 500;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .api-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .api-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--muted);
+    opacity: 0.45;
+    flex-shrink: 0;
+  }
+  .api-status-dot.configured {
+    background: #10b981;
+    opacity: 1;
+  }
 
   /* Floating Conversation Manager Popover */
   .convo-popover {
@@ -1183,6 +1212,200 @@
   .dot-agy { background: #38bdf8; }
   .dot-claude { background: #f59e0b; }
   .dot-codex { background: #a78bfa; }
+  .dot-direct { background: #10b981; }
+
+  /* Inline BYOK banner when Direct API selected without a saved key */
+  .byok-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    padding: 7px 10px;
+    border-radius: 10px;
+    background: rgba(16, 185, 129, 0.10);
+    border: 1px solid rgba(16, 185, 129, 0.34);
+    font-size: 11px;
+    color: var(--text);
+  }
+  .byok-banner[hidden] { display: none; }
+  .byok-banner-btn {
+    border: none;
+    border-radius: 7px;
+    background: var(--accent);
+    color: #ffffff;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 9px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .byok-banner-btn:hover { background: var(--accent-hover); }
+
+  /* Direct API / BYOK Settings Modal */
+  .api-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.56);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    z-index: 140;
+  }
+  .api-modal-backdrop.visible { display: flex; }
+  .api-modal {
+    width: 100%;
+    max-width: 350px;
+    max-height: 92vh;
+    overflow-y: auto;
+    background: var(--popover-bg);
+    border: 1px solid var(--composer-border);
+    border-radius: 13px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+    padding: 14px;
+    color: var(--text);
+  }
+  .api-modal-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 11px;
+  }
+  .api-modal-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .api-modal-title {
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .api-key-badge {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .api-key-badge.ok {
+    background: rgba(16, 185, 129, 0.15);
+    border-color: rgba(16, 185, 129, 0.4);
+    color: #34d399;
+  }
+  body.light .api-key-badge.ok {
+    background: #ecfdf5;
+    border-color: #a7f3d0;
+    color: #047857;
+  }
+  .api-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 10px;
+  }
+  .api-field[hidden] { display: none; }
+  .api-field label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .api-input, .api-select {
+    width: 100%;
+    background: var(--composer-bg);
+    color: var(--text);
+    border: 1px solid var(--composer-border);
+    border-radius: 8px;
+    padding: 6px 8px;
+    font: inherit;
+    font-size: 12px;
+    outline: none;
+  }
+  .api-input:focus, .api-select:focus { border-color: var(--accent); }
+  .api-key-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .api-key-row .api-input { flex: 1; min-width: 0; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11.5px; }
+  .api-clear-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    border-radius: 7px;
+    padding: 6px 8px;
+    font-size: 11px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .api-clear-btn:hover { background: var(--surface-hover); color: var(--err-fg); border-color: rgba(248, 113, 113, 0.45); }
+  .api-clear-btn:disabled { opacity: 0.4; cursor: default; }
+  .api-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .api-preset-chip {
+    border: 1px solid var(--chip-border);
+    background: var(--chip-bg);
+    color: var(--chip-text);
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 10.5px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    cursor: pointer;
+  }
+  .api-preset-chip:hover { filter: brightness(1.12); border-color: var(--accent); }
+  .api-preset-chip.active { background: var(--active-row); border-color: var(--accent); }
+  .api-hint {
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-top: 1px;
+  }
+  .api-err {
+    font-size: 11px;
+    color: var(--err-fg);
+    margin-bottom: 8px;
+  }
+  .api-err:empty { display: none; }
+  .api-modal-footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .api-btn-secondary {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .api-btn-secondary:hover { background: var(--surface-hover); }
+  .api-btn-primary {
+    border: none;
+    background: var(--accent);
+    color: #ffffff;
+    border-radius: 8px;
+    padding: 6px 13px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .api-btn-primary:hover { background: var(--accent-hover); }
+  .api-btn-primary:disabled { opacity: 0.5; cursor: default; }
 
   .composer {
     background: var(--composer-bg);
@@ -1603,6 +1826,7 @@
     </button>
     <input id="convoRenameInput" class="convo-rename-input" type="text" placeholder="Conversation name..." />
     <button id="renameBtn" class="icon-btn" title="Rename conversation">✎</button>
+    <button id="apiSettingsBtn" class="api-btn" title="Configure Direct API (BYOK) key &amp; model"><span id="apiKeyStatusDot" class="api-status-dot"></span><span>⚙ API</span></button>
     <button id="topNewBtn" class="icon-btn" title="New conversation">+</button>
 
     <div id="convoPopover" class="convo-popover">
@@ -1640,6 +1864,10 @@
       </div>
     </div>
     <div id="planCard" class="plan-card"></div>
+    <div id="byokBanner" class="byok-banner" hidden>
+      <span>Direct API (BYOK)</span>
+      <button id="byokBannerBtn" type="button" class="byok-banner-btn">Add API key to start chatting (no CLI needed)</button>
+    </div>
     <div id="composerBox" class="composer">
       <div id="selectionTray" class="selection-tray"></div>
       <div id="attachmentTray" class="attachment-tray"></div>
@@ -1682,6 +1910,50 @@
   </div>
   <div id="svgLightboxStage" class="svg-lightbox-stage">
     <div id="svgLightboxInner" class="svg-lightbox-inner"></div>
+  </div>
+</div>
+
+<div id="apiSettingsModal" class="api-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="apiModalTitle">
+  <div class="api-modal" id="apiSettingsCard">
+    <div class="api-modal-hdr">
+      <div class="api-modal-title-wrap">
+        <span id="apiModalTitle" class="api-modal-title">Direct API (BYOK)</span>
+        <span id="apiKeySourceBadge" class="api-key-badge">Not set</span>
+      </div>
+      <button id="apiModalCloseBtn" type="button" class="mini-act" title="Close">✕</button>
+    </div>
+    <div class="api-field">
+      <label for="apiProviderSelect">Provider</label>
+      <select id="apiProviderSelect" class="api-select">
+        <option value="anthropic">Anthropic (Claude)</option>
+        <option value="openai">OpenAI (GPT)</option>
+        <option value="gemini">Google Gemini</option>
+        <option value="openai_compatible">OpenRouter / Custom API</option>
+      </select>
+    </div>
+    <div class="api-field">
+      <label for="apiKeyInput">API Key</label>
+      <div class="api-key-row">
+        <input id="apiKeyInput" class="api-input" type="password" placeholder="Paste API key..." autocomplete="off" spellcheck="false" />
+        <button id="apiClearKeyBtn" type="button" class="api-clear-btn" title="Remove saved API key">Clear Key</button>
+      </div>
+      <div id="apiKeyHint" class="api-hint">Stored locally with 0600 permissions. Never logged or exposed.</div>
+    </div>
+    <div class="api-field">
+      <label for="apiModelInput">Model</label>
+      <input id="apiModelInput" class="api-input" type="text" placeholder="claude-sonnet-4-20250514" autocomplete="off" spellcheck="false" />
+      <div id="apiPresetChips" class="api-presets"></div>
+    </div>
+    <div id="apiBaseUrlGroup" class="api-field" hidden>
+      <label for="apiBaseUrlInput">Base URL</label>
+      <input id="apiBaseUrlInput" class="api-input" type="text" placeholder="https://openrouter.ai/api/v1" autocomplete="off" spellcheck="false" />
+      <div class="api-hint">OpenRouter, Ollama (http://localhost:11434/v1), vLLM, or custom OpenAI-compatible API.</div>
+    </div>
+    <div id="apiSettingsErr" class="api-err" role="alert"></div>
+    <div class="api-modal-footer">
+      <button id="apiCancelBtn" type="button" class="api-btn-secondary">Cancel</button>
+      <button id="apiSaveBtn" type="button" class="api-btn-primary">Save</button>
+    </div>
   </div>
 </div>
 
@@ -1749,6 +2021,7 @@ const AGENT_META = {
   'claude:sonnet': { group: 'Claude Code', name: 'Claude Code', tier: 'Balanced', dot: 'dot-claude' },
   'claude:opus':   { group: 'Claude Code', name: 'Claude Code', tier: 'Thorough', dot: 'dot-claude' },
   'codex:default': { group: 'Codex CLI',   name: 'Codex',       tier: 'Default',  dot: 'dot-codex' },
+  'direct_api':    { group: 'Direct API',  name: 'Direct API',  tier: 'BYOK',     dot: 'dot-direct' },
 };
 
 const CLIENT_ID = 'c_' + Math.random().toString(36).slice(2, 10);
@@ -1766,6 +2039,7 @@ const state = {
   showArchived: false,
   agents: [],
   providers: null, // from /agents; null on older servers (falls back to `agents`)
+  providerSettings: null, // from /settings/provider
   legacy: {}, // old saved id -> {agent, effort}, from /agents
   customFor: null, // provider id whose custom-model input is open
   popProvider: null, // provider tab shown in the picker
@@ -2591,9 +2865,51 @@ const EFFORT_INFO = {
 };
 const effortInfo = e => EFFORT_INFO[e] || { name: String(e), short: String(e), hint: '' };
 const CUSTOM_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:\/\[\]-]{0,99}$/; // same as server
-const PROVIDER_DOT = { claude: 'dot-claude', codex: 'dot-codex', agy: 'dot-agy' };
-const CUSTOM_PLACEHOLDER = { claude: 'claude-opus-5-5', codex: 'gpt-6-luna', agy: 'gemini-4-neon' };
+const PROVIDER_DOT = { claude: 'dot-claude', codex: 'dot-codex', agy: 'dot-agy', direct_api: 'dot-direct' };
+const CUSTOM_PLACEHOLDER = { claude: 'claude-opus-5-5', codex: 'gpt-6-luna', agy: 'gemini-4-neon', direct_api: 'claude-sonnet-4-20250514' };
 const CHECK_SVG = '<svg class="agent-opt-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>';
+
+const FALLBACK_API_PRESETS = {
+  anthropic: {
+    label: 'Anthropic (Claude)',
+    default_model: 'claude-sonnet-4-20250514',
+    default_base_url: 'https://api.anthropic.com/v1',
+    models: [
+      { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
+      { id: 'claude-opus-4-20250514', label: 'Claude Opus 4' },
+      { id: 'claude-3-5-haiku-20241022', label: 'Claude 3.5 Haiku' },
+    ],
+  },
+  openai: {
+    label: 'OpenAI (GPT)',
+    default_model: 'gpt-4o',
+    default_base_url: 'https://api.openai.com/v1',
+    models: [
+      { id: 'gpt-4o', label: 'GPT-4o' },
+      { id: 'gpt-4.1', label: 'GPT-4.1' },
+      { id: 'o3', label: 'o3' },
+    ],
+  },
+  gemini: {
+    label: 'Google Gemini',
+    default_model: 'gemini-2.5-pro',
+    default_base_url: 'https://generativelanguage.googleapis.com/v1beta',
+    models: [
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+    ],
+  },
+  openai_compatible: {
+    label: 'OpenRouter / Custom API',
+    default_model: 'anthropic/claude-sonnet-4',
+    default_base_url: 'https://openrouter.ai/api/v1',
+    models: [
+      { id: 'anthropic/claude-sonnet-4', label: 'Claude Sonnet 4' },
+      { id: 'openai/gpt-4o', label: 'GPT-4o' },
+      { id: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+    ],
+  },
+};
 
 function loadEffortMap() {
   try { return JSON.parse(localStorage.getItem('kicad_agent_effort')) || {}; } catch (_) { return {}; }
@@ -2606,15 +2922,23 @@ function storeEffort(id, level) { // level null = back to the model default ("Au
 
 // "provider:model" -> {provider, model, dot} or null if not selectable.
 function resolveAgent(id) {
-  const i = String(id || '').indexOf(':');
-  const leg = state.legacy && state.legacy[id];
-  if (i < 1 || (leg && leg.agent !== id)) return null; // legacy ids that map elsewhere are migrated, never custom
-  const pid = id.slice(0, i), mid = id.slice(i + 1);
+  const rawId = String(id || '').trim();
+  if (rawId === 'direct_api') {
+    const dp = (state.providers || []).find(p => p.id === 'direct_api');
+    if (!dp || (!dp.available && !dp.configurable)) return null;
+    const defId = dp.default_model || ((dp.models || [])[0] && dp.models[0].id) || 'direct';
+    const dm = (dp.models || []).find(m => m.id === defId) || { id: defId, label: defId || 'Direct API', description: 'BYOK', efforts: [], default_effort: null };
+    return { provider: dp, model: dm, dot: PROVIDER_DOT.direct_api };
+  }
+  const i = rawId.indexOf(':');
+  const leg = state.legacy && state.legacy[rawId];
+  if (i < 1 || (leg && leg.agent !== rawId)) return null; // legacy ids that map elsewhere are migrated, never custom
+  const pid = rawId.slice(0, i), mid = rawId.slice(i + 1);
   const provider = (state.providers || []).find(p => p.id === pid);
-  if (!provider || !provider.available) return null;
+  if (!provider || (!provider.available && !provider.configurable)) return null;
   let model = (provider.models || []).find(m => m.id === mid);
   if (!model && provider.allow_custom_model && CUSTOM_MODEL_RE.test(mid)) {
-    model = { id: mid, label: mid, description: 'Custom model', efforts: EFFORT_ORDER, default_effort: null, custom: true };
+    model = { id: mid, label: mid, description: 'Custom model', efforts: pid === 'direct_api' ? [] : EFFORT_ORDER, default_effort: null, custom: true };
   }
   return model ? { provider, model, dot: PROVIDER_DOT[pid] || 'dot-agy' } : null;
 }
@@ -2638,12 +2962,14 @@ function renderAgentTrigger() {
     dotEl.className = `agent-dot ${sel.dot}`;
     lbl.innerHTML = `${esc(sel.model.label)}${name ? `<span class="agent-trigger-tier"> · ${esc(name)}</span>` : ''}`;
     trig.title = `${sel.provider.name} · ${sel.model.label}${name ? ` · ${name} effort` : ''}`;
+    renderByokBanner();
     return;
   }
   const meta = AGENT_META[state.selectedAgentId];
   dotEl.className = `agent-dot ${meta ? meta.dot : 'dot-agy'}`;
   lbl.innerHTML = meta ? `${esc(meta.name)}<span class="agent-trigger-tier">${esc(meta.tier)}</span>` : 'Choose model';
   trig.title = 'Switch model or effort';
+  renderByokBanner();
 }
 
 function selectAgent(id) {
@@ -2733,16 +3059,24 @@ function renderAgentSelector(focusSel) {
     }
     tabs.innerHTML = state.providers.map(p => {
       const on = p.id === state.popProvider;
-      return `<button type="button" class="agent-tab${p.available ? '' : ' unavail'}" role="tab" id="agentTab-${esc(p.id)}"
+      const isAvail = p.id === 'direct_api' ? Boolean(p.has_key) : Boolean(p.available);
+      const unavailTitle = p.id === 'direct_api' ? 'Configure API key' : 'Not installed';
+      return `<button type="button" class="agent-tab${isAvail ? '' : ' unavail'}" role="tab" id="agentTab-${esc(p.id)}"
         aria-selected="${on}" aria-controls="agentPopList" tabindex="${on ? 0 : -1}" data-provider="${esc(p.id)}"
-        ${p.available ? '' : 'title="Not installed"'}><span class="agent-dot ${PROVIDER_DOT[p.id] || 'dot-agy'}"></span><span>${esc(p.name)}</span></button>`;
+        ${isAvail ? '' : `title="${unavailTitle}"`}><span class="agent-dot ${PROVIDER_DOT[p.id] || 'dot-agy'}"></span><span>${esc(p.name)}</span></button>`;
     }).join('');
     list.setAttribute('role', 'tabpanel');
     list.setAttribute('aria-labelledby', `agentTab-${state.popProvider}`);
     const p = state.providers.find(x => x.id === state.popProvider);
-    if (p && !p.available) {
+    if (p && p.id === 'direct_api' && !p.has_key) {
+      html.push(`<div class="agent-empty">
+        <div class="agent-empty-title">Direct API (BYOK)</div>
+        <div class="agent-empty-sub">Use Anthropic, OpenAI, Gemini, or OpenRouter directly — no CLI needed.</div>
+        <div style="margin-top:10px;"><button type="button" class="api-btn-primary" id="agentPopConfigApiBtn">⚙ Configure API Key</button></div>
+      </div>`);
+    } else if (p && !p.available) {
       html.push(`<div class="agent-empty"><div class="agent-empty-title">${esc(p.name)} isn't installed</div>
-        <div class="agent-empty-sub">Install its CLI and restart AI Chat.</div></div>`);
+        <div class="agent-empty-sub">Install its CLI and restart AI Chat, or use Direct API (BYOK).</div></div>`);
     } else if (p) {
       html.push(`<div role="listbox" aria-label="${esc(p.name)} models">`);
       (p.models || []).forEach(m => {
@@ -2760,6 +3094,9 @@ function renderAgentSelector(focusSel) {
                 placeholder="Model id, e.g. ${esc(CUSTOM_PLACEHOLDER[p.id] || 'model-name')}" />
               <div class="agent-custom-err" role="alert"></div></div>`
           : `<button type="button" class="agent-other" data-custom="${esc(p.id)}"><span class="agent-other-plus" aria-hidden="true">+</span>Other model…</button>`);
+      }
+      if (p.id === 'direct_api') {
+        html.push(`<button type="button" class="agent-other" id="agentPopConfigApiBtn"><span class="agent-other-plus" aria-hidden="true">⚙</span>API Key &amp; Provider Settings…</button>`);
       }
     }
   } else {
@@ -2807,6 +3144,12 @@ function renderAgentSelector(focusSel) {
       selectAgent(`${row.dataset.provider}:${v}`);
     };
   }
+  const cfgApiBtn = list.querySelector('#agentPopConfigApiBtn');
+  if (cfgApiBtn) cfgApiBtn.onclick = (e) => {
+    e.stopPropagation();
+    closeAllPopovers();
+    openApiSettingsModal();
+  };
   if (focusSel && pop.classList.contains('visible')) {
     const f = [].concat(focusSel).map(q => pop.querySelector(q)).find(Boolean);
     if (f) f.focus();
@@ -3342,7 +3685,207 @@ async function loadAgents() {
       const pop = document.getElementById('agentPopover');
       renderAgentSelector(pop.contains(document.activeElement) ? AGENT_POP_FOCUS : undefined);
     }
+    renderByokBanner();
   } catch (_) {}
+}
+
+// ---------------------------------------------------------------------------
+// Direct API (BYOK) Settings Modal & Inline Setup Banner
+// ---------------------------------------------------------------------------
+function _apiPresetsMap() {
+  return (state.providerSettings && state.providerSettings.presets) || FALLBACK_API_PRESETS;
+}
+
+function _hasDirectApiKey() {
+  if (state.providerSettings && typeof state.providerSettings.has_key === 'boolean') {
+    return state.providerSettings.has_key;
+  }
+  const dp = (state.providers || []).find(p => p.id === 'direct_api');
+  if (dp && typeof dp.has_key === 'boolean') return dp.has_key;
+  const da = (state.agents || []).find(a => a.id === 'direct_api');
+  return Boolean(da && da.available);
+}
+
+function renderByokBanner() {
+  const hasKey = _hasDirectApiKey();
+  const dot = document.getElementById('apiKeyStatusDot');
+  if (dot) dot.classList.toggle('configured', hasKey);
+  const banner = document.getElementById('byokBanner');
+  if (!banner) return;
+  const selId = String(state.selectedAgentId || '');
+  const isDirectSelected = selId === 'direct_api' || selId.startsWith('direct_api:');
+  banner.hidden = !(isDirectSelected && !hasKey);
+}
+
+function renderApiPresetChips(providerId, currentModel) {
+  const wrap = document.getElementById('apiPresetChips');
+  if (!wrap) return;
+  const presets = _apiPresetsMap();
+  const info = presets[providerId] || FALLBACK_API_PRESETS[providerId] || {};
+  const models = Array.isArray(info.models) ? info.models : [];
+  wrap.innerHTML = models.map(m => {
+    const active = m.id === currentModel ? ' active' : '';
+    return `<button type="button" class="api-preset-chip${active}" data-model="${esc(m.id)}" title="${esc(m.description || m.label || m.id)}">${esc(m.id)}</button>`;
+  }).join('');
+  wrap.querySelectorAll('.api-preset-chip').forEach(chip => {
+    chip.onclick = () => {
+      const mInp = document.getElementById('apiModelInput');
+      if (mInp) mInp.value = chip.dataset.model || '';
+      renderApiPresetChips(providerId, chip.dataset.model || '');
+    };
+  });
+}
+
+function syncApiProviderFields(providerId, resetDefaults = false) {
+  const presets = _apiPresetsMap();
+  const info = presets[providerId] || FALLBACK_API_PRESETS[providerId] || FALLBACK_API_PRESETS.anthropic;
+  const baseGroup = document.getElementById('apiBaseUrlGroup');
+  const baseInp = document.getElementById('apiBaseUrlInput');
+  const modelInp = document.getElementById('apiModelInput');
+  if (baseGroup) baseGroup.hidden = providerId !== 'openai_compatible';
+  if (resetDefaults) {
+    if (modelInp) modelInp.value = info.default_model || '';
+    if (baseInp) baseInp.value = info.default_base_url || '';
+  } else {
+    if (modelInp && !modelInp.value.trim()) modelInp.value = info.default_model || '';
+    if (baseInp && !baseInp.value.trim()) baseInp.value = info.default_base_url || '';
+  }
+  if (modelInp) modelInp.placeholder = info.default_model || 'model-id';
+  renderApiPresetChips(providerId, modelInp ? modelInp.value.trim() : '');
+}
+
+function populateApiSettingsForm(cfg) {
+  const c = cfg || state.providerSettings || {
+    provider: 'anthropic',
+    model: 'claude-sonnet-4-20250514',
+    base_url: 'https://api.anthropic.com/v1',
+    has_key: false,
+    key_source: 'none',
+    key_hint: '',
+  };
+  const provSel = document.getElementById('apiProviderSelect');
+  const keyInp = document.getElementById('apiKeyInput');
+  const modelInp = document.getElementById('apiModelInput');
+  const baseInp = document.getElementById('apiBaseUrlInput');
+  const clearBtn = document.getElementById('apiClearKeyBtn');
+  const badge = document.getElementById('apiKeySourceBadge');
+  const hint = document.getElementById('apiKeyHint');
+  const errEl = document.getElementById('apiSettingsErr');
+
+  if (provSel) provSel.value = c.provider || 'anthropic';
+  if (keyInp) {
+    keyInp.value = '';
+    keyInp.placeholder = c.has_key && c.key_hint
+      ? `Saved (${c.key_hint}) — leave blank to keep`
+      : 'Paste API key...';
+  }
+  if (modelInp) modelInp.value = c.model || '';
+  if (baseInp) baseInp.value = c.base_url || '';
+  if (clearBtn) clearBtn.disabled = c.key_source !== 'saved';
+  if (badge) {
+    badge.classList.toggle('ok', Boolean(c.has_key));
+    badge.textContent = c.key_source === 'saved'
+      ? `Saved (${c.key_hint || '***'})`
+      : (c.key_source === 'env' ? `Env (${c.key_hint || '***'})` : 'Not set');
+  }
+  if (hint) {
+    hint.textContent = c.key_source === 'env'
+      ? 'Using environment variable API key. Enter a key above to override locally (0600).'
+      : 'Stored locally with 0600 permissions. Never logged or exposed.';
+  }
+  if (errEl) errEl.textContent = '';
+  syncApiProviderFields(c.provider || 'anthropic', false);
+}
+
+async function loadProviderSettings() {
+  try {
+    const resp = await apiFetch('/settings/provider');
+    if (!resp || !resp.ok) return null;
+    const data = await resp.json();
+    if (data && data.ok) {
+      state.providerSettings = data;
+      renderByokBanner();
+      return data;
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function openApiSettingsModal() {
+  closeAllPopovers();
+  const modal = document.getElementById('apiSettingsModal');
+  if (!modal) return;
+  const fresh = await loadProviderSettings();
+  populateApiSettingsForm(fresh || state.providerSettings);
+  modal.classList.add('visible');
+  const keyInp = document.getElementById('apiKeyInput');
+  if (keyInp) keyInp.focus();
+}
+
+function closeApiSettingsModal() {
+  const modal = document.getElementById('apiSettingsModal');
+  if (modal) modal.classList.remove('visible');
+}
+
+async function saveApiSettings(clearKey = false) {
+  const provSel = document.getElementById('apiProviderSelect');
+  const keyInp = document.getElementById('apiKeyInput');
+  const modelInp = document.getElementById('apiModelInput');
+  const baseInp = document.getElementById('apiBaseUrlInput');
+  const errEl = document.getElementById('apiSettingsErr');
+  const saveBtn = document.getElementById('apiSaveBtn');
+  if (errEl) errEl.textContent = '';
+
+  const provider = provSel ? provSel.value : 'anthropic';
+  const model = modelInp ? modelInp.value.trim() : '';
+  const base_url = baseInp ? baseInp.value.trim() : '';
+  const api_key = keyInp ? keyInp.value.trim() : '';
+
+  const payload = { provider, model };
+  if (provider === 'openai_compatible') payload.base_url = base_url;
+  if (clearKey) {
+    payload.clear_key = true;
+  } else if (api_key) {
+    payload.api_key = api_key;
+  }
+
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const resp = await apiFetch('/settings/provider', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      if (errEl) errEl.textContent = (data && data.error) || 'Failed to save API settings.';
+      return;
+    }
+    state.providerSettings = data;
+    if (clearKey) {
+      populateApiSettingsForm(data);
+      await loadAgents();
+      renderByokBanner();
+      showHighlightToast('Saved API key cleared', false);
+      return;
+    }
+    await loadAgents();
+    const selId = String(state.selectedAgentId || '');
+    const anyCli = (state.providers || []).some(p => p.id !== 'direct_api' && p.available);
+    if (data.has_key && (selId === 'direct_api' || selId.startsWith('direct_api:') || !anyCli || api_key)) {
+      const targetId = data.model ? `direct_api:${data.model}` : 'direct_api';
+      state.selectedAgentId = targetId;
+      localStorage.setItem('kicad_agent_profile', targetId);
+      renderAgentSelector();
+    }
+    renderByokBanner();
+    closeApiSettingsModal();
+    showHighlightToast(`Direct API saved (${data.model || data.provider})`, false);
+  } catch (err) {
+    if (errEl) errEl.textContent = `Could not save settings: ${err}`;
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
 }
 
 async function refreshHistory(loadActive = false) {
@@ -3454,6 +3997,10 @@ function applyStreamEvent(ev) {
     state.liveActivity = ev.current || 'Working...';
     if (Array.isArray(ev.steps)) last.steps = ev.steps;
     renderMessages();
+  } else if (ev.type === 'step') {
+    if (ev.label) state.liveActivity = ev.label;
+    if (Array.isArray(ev.steps)) last.steps = ev.steps;
+    renderMessages();
   } else if (ev.type === 'reasoning') {
     state.liveActivity = ev.current || 'Reasoning...';
     last.reasoning = (last.reasoning || '') + (ev.text || '');
@@ -3467,6 +4014,11 @@ function applyStreamEvent(ev) {
     if (!state.changes.some(c => c.id === ev.change.id)) {
       state.changes.push(ev.change);
       renderMessages();
+    }
+  } else if (ev.type === 'changes_updated') {
+    if (!ev.local_id || ev.local_id === state.activeLocalId) {
+      state.changes = ev.changes || [];
+      renderReviewTray();
     }
   } else if (ev.type === 'error') {
     state.messages.push({ role: 'error', text: ev.text || 'Error' });
@@ -3732,10 +4284,35 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
+  const apiModal = document.getElementById('apiSettingsModal');
+  if (apiModal && apiModal.classList.contains('visible')) {
+    closeApiSettingsModal();
+    return;
+  }
   const agentOpen = document.getElementById('agentPopover').classList.contains('visible');
   closeAllPopovers();
   if (agentOpen) document.getElementById('agentTrigger').focus();
 });
+
+document.getElementById('apiSettingsBtn').onclick = (e) => {
+  e.stopPropagation();
+  openApiSettingsModal();
+};
+document.getElementById('byokBannerBtn').onclick = () => openApiSettingsModal();
+document.getElementById('apiModalCloseBtn').onclick = closeApiSettingsModal;
+document.getElementById('apiCancelBtn').onclick = closeApiSettingsModal;
+document.getElementById('apiSettingsModal').onclick = (e) => {
+  if (e.target && e.target.id === 'apiSettingsModal') closeApiSettingsModal();
+};
+document.getElementById('apiProviderSelect').onchange = (e) => {
+  syncApiProviderFields(e.target.value, true);
+};
+document.getElementById('apiModelInput').oninput = (e) => {
+  const prov = document.getElementById('apiProviderSelect').value;
+  renderApiPresetChips(prov, e.target.value.trim());
+};
+document.getElementById('apiSaveBtn').onclick = () => saveApiSettings(false);
+document.getElementById('apiClearKeyBtn').onclick = () => saveApiSettings(true);
 
 document.getElementById('sendBtn').onclick = () => {
   if (state.busy) cancelActiveTurn();
@@ -3929,6 +4506,7 @@ document.getElementById('messages').addEventListener('click', (e) => {
 });
 
 loadAgents();
+loadProviderSettings();
 loadMentions();
 loadBoardEntities();
 loadBoardPlan();

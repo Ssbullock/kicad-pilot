@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 import uvicorn
+import agent_runner
 from kipy.util.units import to_mm
 from tools.ipc_client import (
     KICAD_CLI,
@@ -680,6 +681,14 @@ def _providers_payload() -> list[dict[str, Any]]:
 def _parse_agent(agent: Any, effort: Any = None) -> tuple[str, str, str | None]:
     """Untrusted body fields -> (provider, model, effort). Never raises; bad input falls back to defaults."""
     agent = str(agent or "").strip()
+    eff = str(effort).strip().lower() if isinstance(effort, str) else None
+    valid_eff = eff if eff in EFFORTS else None
+    if agent == "direct_api":
+        return "direct_api", "", valid_eff
+    if agent.startswith("direct_api:"):
+        raw_m = agent.split(":", 1)[1].strip()
+        model = raw_m if _MODEL_RE.match(raw_m) else ""
+        return "direct_api", model, valid_eff
     if agent in ("fast", "smart", "deep"):
         agent = f"agy:{agent}"
     prof = PROFILE_BY_ID.get(agent)  # legacy ids and full agy ids (`agy:gemini-4-neon-medium`) pass through as-is
@@ -692,8 +701,7 @@ def _parse_agent(agent: Any, effort: Any = None) -> tuple[str, str, str | None]:
         else:
             model = model if _MODEL_RE.match(model) else _PROVIDER_DEFAULT_MODEL[provider]
             prof = {"provider": provider, "model": model}
-    eff = str(effort).strip().lower() if isinstance(effort, str) else None
-    return prof["provider"], prof["model"], eff if eff in EFFORTS else None
+    return prof["provider"], prof["model"], valid_eff
 
 
 def _codex_argv(bin_: str, prompt: str, model: str, effort: str | None, thread_id: str | None, unsafe: bool) -> list[str]:
@@ -1204,12 +1212,81 @@ async def health(_request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "ready": True})
 
 
+async def get_provider_settings(_request: Request) -> JSONResponse:
+    """Return safe public BYOK Direct API provider settings (never leaks raw API keys)."""
+    return JSONResponse({"ok": True, **agent_runner.get_public_provider_config(DATA_DIR)})
+
+
+async def update_provider_settings(request: Request) -> JSONResponse:
+    """Validate and save BYOK Direct API provider settings (0600 on POSIX, delegated to agent_runner)."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+    try:
+        pub = agent_runner.save_provider_config(body, data_dir=DATA_DIR)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    return JSONResponse({"ok": True, **pub})
+
+
 async def list_agents(_request: Request) -> JSONResponse:
     legacy = {}
     for p in AGENT_PROFILES:
         m = _AGY_SUFFIX_RE.match(p["model"]) if p["provider"] == "agy" else None
         legacy[p["id"]] = {"agent": f"agy:{m[1]}", "effort": m[2]} if m else {"agent": p["id"], "effort": None}
-    return JSONResponse({"default": DEFAULT_PROFILE_ID, "agents": AGENT_PROFILES, "providers": _providers_payload(), "legacy": legacy})
+
+    direct_cfg = agent_runner.get_public_provider_config(DATA_DIR)
+    has_key = bool(direct_cfg.get("has_key"))
+    any_cli = bool(CLAUDE_BIN or CODEX_BIN or AGY_BIN)
+    active_api_provider = str(direct_cfg.get("provider") or "anthropic")
+    active_model = str(direct_cfg.get("model") or "")
+    presets_map = direct_cfg.get("presets") or {}
+    active_preset = presets_map.get(active_api_provider) or {}
+    direct_models = [
+        _m(m["id"], m.get("label") or m["id"], m.get("description") or "", efforts=[])
+        for m in (active_preset.get("models") or [])
+        if isinstance(m, dict) and m.get("id")
+    ]
+    if active_model and not any(m["id"] == active_model for m in direct_models):
+        direct_models.insert(0, _m(active_model, active_model, "Configured model", efforts=[]))
+
+    default_direct_model = active_model or (direct_models[0]["id"] if direct_models else "")
+    direct_agent_entry = {
+        "id": "direct_api",
+        "provider": "direct_api",
+        "model": default_direct_model,
+        "label": "Direct API (BYOK)",
+        "available": has_key,
+        "selectable": has_key or (not any_cli),
+        "configurable": True,
+        "has_key": has_key,
+        "api_provider": active_api_provider,
+        "models": presets_map,
+    }
+    direct_provider_entry = {
+        "id": "direct_api",
+        "name": "Direct API",
+        "label": "Direct API (BYOK)",
+        "available": has_key or (not any_cli),
+        "has_key": has_key,
+        "configurable": True,
+        "api_provider": active_api_provider,
+        "default_model": default_direct_model,
+        "allow_custom_model": True,
+        "models": direct_models,
+    }
+
+    agents = list(AGENT_PROFILES) + [direct_agent_entry]
+    providers = list(_providers_payload()) + [direct_provider_entry]
+    default_id = (
+        DEFAULT_PROFILE_ID
+        if any_cli
+        else (f"direct_api:{default_direct_model}" if default_direct_model else "direct_api")
+    )
+    return JSONResponse({"default": default_id, "agents": agents, "providers": providers, "legacy": legacy})
 
 
 import re
@@ -2490,6 +2567,10 @@ async def _stream_codex(
         prompt_text if thread_id else f"{_build_system_preamble(work_cwd)}\n\nUser: {prompt_text}",
         model_id, effort, thread_id, ALLOW_UNSAFE_PERMISSIONS,
     )
+    try:
+        before_snap = await asyncio.to_thread(_capture_board_snapshot)
+    except Exception:
+        before_snap = None
     global _active_proc
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -2527,6 +2608,24 @@ async def _stream_codex(
     await proc.wait()
     if _active_proc is proc:
         _active_proc = None
+    # Review Changes parity for Codex CLI: capture post-turn board diff so Approve/Reject All works identically.
+    if before_snap is not None:
+        try:
+            after_snap = await asyncio.to_thread(_capture_board_snapshot)
+            if after_snap is not None:
+                rev = _compute_revert_payload(before_snap, after_snap)
+                if _has_revert_data(rev):
+                    new_changes = _collect_changes_for_tool("codex_edit", {}, rev)
+                    if new_changes:
+                        convo.setdefault("changes", [])
+                        for ch in new_changes:
+                            ch["msg_id"] = assistant_msg.get("id")
+                            convo["changes"].append(ch)
+                        _save_history()
+                        pub = [_public_change(ch) for ch in convo["changes"]]
+                        yield f"data: {json.dumps({'type': 'changes_updated', 'local_id': convo.get('local_id'), 'changes': pub})}\n\n"
+        except Exception:
+            pass
     if (proc.returncode != 0 or result_error) and not _cancel_requested:
         err = (await proc.stderr.read()).decode("utf-8", errors="replace").strip() if proc.stderr else ""
         if thread_id and not assistant_msg["text"] and _CODEX_SESSION_GONE_RE.search(f"{result_error}\n{err}"):
@@ -2880,6 +2979,30 @@ async def chat(request: Request) -> StreamingResponse:
                         yield chunk
                 elif provider == "codex":
                     async for chunk in _relay(_stream_codex(convo, assistant_msg, full_prompt, model, effort)):
+                        yield chunk
+                elif provider == "direct_api":
+                    def _on_direct_board_change(fn_name: str, fn_args: dict[str, Any], rev: dict[str, Any]) -> list[dict[str, Any]]:
+                        new_chs = _collect_changes_for_tool(fn_name, fn_args, rev)
+                        if new_chs:
+                            for ch in new_chs:
+                                ch["msg_id"] = assistant_msg_id
+                                convo["changes"].append(ch)
+                            _save_history()
+                        return [_public_change(ch) for ch in convo["changes"]]
+
+                    async for chunk in _relay(
+                        agent_runner.stream_direct_api(
+                            convo,
+                            assistant_msg,
+                            full_prompt,
+                            model or None,
+                            system_prompt=_build_system_preamble(work_cwd_turn),
+                            data_dir=DATA_DIR,
+                            is_cancelled=lambda: _cancel_requested,
+                            on_board_change=_on_direct_board_change,
+                            tool_verb_label=_tool_verb_label,
+                        )
+                    ):
                         yield chunk
                 else:
                     async for chunk in _relay(_stream_agy(convo, assistant_msg, full_prompt, model, effort)):
@@ -3247,6 +3370,8 @@ app = Starlette(
         Route("/dock-bridge/reload-schematic", dock_bridge_reload_schematic, methods=["POST"]),
         Route("/dock-bridge/sch-reload-status", dock_bridge_sch_reload_status, methods=["POST"]),
         Route("/agents", list_agents, methods=["GET"]),
+        Route("/settings/provider", get_provider_settings, methods=["GET"]),
+        Route("/settings/provider", update_provider_settings, methods=["POST"]),
         Route("/mentions", get_mentions, methods=["GET"]),
         Route("/conversations", list_conversations, methods=["GET"]),
         Route("/conversations/new", new_conversation, methods=["POST"]),

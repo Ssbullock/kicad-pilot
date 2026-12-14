@@ -25,6 +25,7 @@ PKG_IDENTIFIER = "com.github.ssbullock.kicad-pilot"
 BACKEND_FILES = [
     "server.py",
     "mcp_server.py",
+    "agent_runner.py",
     "ui.html",
     "requirements.txt",
     "router.lock",

@@ -43,6 +43,7 @@ def test_build_pcm_package_schema_and_hashes(tmp_path: Path) -> None:
             "plugins/kicad_ai_chat_plugin.py",
             "plugins/backend/server.py",
             "plugins/backend/mcp_server.py",
+            "plugins/backend/agent_runner.py",
             "plugins/backend/ui.html",
             "plugins/backend/requirements.txt",
             "plugins/backend/router.lock",

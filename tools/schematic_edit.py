@@ -187,7 +187,7 @@ def _run_erc_count(sch_path: Path) -> dict[str, int]:
             capture_output=True,
             timeout=30,
         )
-        if not out_j.exists():
+        if not out_j.exists() or out_j.stat().st_size == 0:
             return {"errors": -1, "warnings": -1}
         rep = json.loads(out_j.read_text(encoding="utf-8"))
         errs, warns = 0, 0
@@ -199,6 +199,8 @@ def _run_erc_count(sch_path: Path) -> dict[str, int]:
                 elif sev == "warning":
                     warns += 1
         return {"errors": errs, "warnings": warns}
+    except (FileNotFoundError, OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return {"errors": -1, "warnings": -1}
     finally:
         out_j.unlink(missing_ok=True)
 

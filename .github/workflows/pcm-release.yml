@@ -1,0 +1,93 @@
+name: Build & Publish KiCad PCM Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Build PCM ZIP & Repository Feed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Determine release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            V="${GITHUB_REF#refs/tags/v}"
+          else
+            V="$(cat VERSION | tr -d '[:space:]')"
+          fi
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "Building KiCad Pilot PCM v${V}"
+
+      - name: Build KiCad PCM ZIP & repository.json
+        run: |
+          python package_pcm.py \
+            --version "${{ steps.ver.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --out dist/pcm
+
+      - name: Upload PCM release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kicad-pilot-pcm
+          path: dist/pcm/*
+          if-no-files-found: error
+
+      - name: Prepare GitHub Pages bundle
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/pcm
+
+  release:
+    name: Attach PCM ZIP to GitHub Release
+    needs: package
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download PCM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: kicad-pilot-pcm
+          path: dist/pcm
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/pcm/kicad-pilot-*.zip
+            dist/pcm/metadata.json
+            dist/pcm/repository.json
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+
+  deploy-pages:
+    name: Publish Custom PCM Feed to GitHub Pages
+    needs: package
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy PCM repository feed to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

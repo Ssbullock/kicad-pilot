@@ -52,15 +52,32 @@ def _find_kicad_python() -> str:
     env_py = os.environ.get("KICAD_PYTHON", "").strip()
     if env_py and Path(env_py).exists():
         return env_py
-    candidates = [
-        "/Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3",
-        "/Applications/KiCad 10/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3",
-        "/usr/bin/python3",
-    ]
+    if sys.platform.startswith("win"):
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            r"C:\Program Files\KiCad\10.0\bin\python.exe",
+            r"C:\Program Files\KiCad\9.0\bin\python.exe",
+            *(
+                [
+                    os.path.join(local_app, r"Programs\KiCad\10.0\bin\python.exe"),
+                    os.path.join(local_app, r"Programs\KiCad\9.0\bin\python.exe"),
+                ]
+                if local_app
+                else []
+            ),
+        ]
+    elif sys.platform == "darwin":
+        candidates = [
+            "/Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3",
+            "/Applications/KiCad 10/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3",
+            "/Applications/KiCad 9/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3",
+        ]
+    else:
+        candidates = ["/usr/bin/python3"]
     for c in candidates:
         if Path(c).exists():
             return c
-    return shutil.which("python3") or sys.executable
+    return shutil.which("python3") or shutil.which("python") or sys.executable
 
 
 class HeadlessBoard:

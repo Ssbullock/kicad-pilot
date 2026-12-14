@@ -7,6 +7,7 @@ every mutating tool runs (zero async race conditions with streaming CLIs).
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,14 @@ from kipy.util.units import from_mm, to_mm
 from tools.ipc_client import connect, fp_by_ref, get_board_file_path, live_commit, resolve_net, update_footprint_pads
 from tools.sch_guard import SchematicGuardError, file_hash, restore_schematic_files
 
-JOURNAL_FILE = Path(__file__).resolve().parent.parent / ".change_journal.jsonl"
+_REPO_BASE = Path(__file__).resolve().parent.parent
+_DATA_ENV = os.environ.get("KICAD_PILOT_DATA_DIR", "").strip()
+_DATA_BASE = (
+    Path(_DATA_ENV).expanduser()
+    if _DATA_ENV
+    else ((Path.home() / ".kicad-pilot") if (_REPO_BASE.name == "backend" or "3rdparty" in _REPO_BASE.parts) else _REPO_BASE)
+)
+JOURNAL_FILE = _DATA_BASE / ".change_journal.jsonl"
 
 MUTATING_KICAD_TOOLS = {
     "move_footprints",

@@ -37,8 +37,14 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 INSTALL_DIR = Path(__file__).resolve().parent.parent
-STATE_DIR = INSTALL_DIR / ".editor_state"
-RELOAD_REQUEST_FILE = INSTALL_DIR / ".sch_reload_request.json"
+_DATA_DIR_ENV = os.environ.get("KICAD_PILOT_DATA_DIR", "").strip()
+DATA_DIR = (
+    Path(_DATA_DIR_ENV).expanduser()
+    if _DATA_DIR_ENV
+    else ((Path.home() / ".kicad-pilot") if (INSTALL_DIR.name == "backend" or "3rdparty" in INSTALL_DIR.parts) else INSTALL_DIR)
+)
+STATE_DIR = DATA_DIR / ".editor_state"
+RELOAD_REQUEST_FILE = DATA_DIR / ".sch_reload_request.json"
 # The plugin refreshes its state every ~0.8-2 s; older data is not trusted.
 STATE_MAX_AGE_S = 6.0
 # Beyond this, a silent instance is treated as gone even if its PID exists (crash + PID reuse).

@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -49,10 +52,16 @@ _MISSING_WEBVIEW_MSG = (
 
 
 def _resolve_install_dir() -> str:
-    """Locate the KiCad Pilot installation directory across macOS, Linux, and Windows."""
+    """Locate the KiCad Pilot installation directory across macOS, Linux, Windows, and KiCad PCM."""
     env_dir = os.environ.get("KICAD_PILOT_DIR", "").strip()
     if env_dir and os.path.isfile(os.path.join(os.path.expanduser(env_dir), "server.py")):
         return os.path.expanduser(env_dir)
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    # PCM package bundles server.py inside sibling `backend/` directory — prefer it when present!
+    pcm_backend = os.path.join(here, "backend")
+    if os.path.isfile(os.path.join(pcm_backend, "server.py")):
+        return pcm_backend
 
     cfg_path = os.path.join(os.path.expanduser("~"), ".kicad-pilot", "config.json")
     if os.path.isfile(cfg_path):
@@ -65,7 +74,6 @@ def _resolve_install_dir() -> str:
         except Exception:
             pass
 
-    here = os.path.dirname(os.path.abspath(__file__))
     for cand in (
         os.path.dirname(here),
         os.path.join(os.path.expanduser("~"), "kicad-pilot"),
@@ -76,7 +84,35 @@ def _resolve_install_dir() -> str:
     return os.path.dirname(here)
 
 
+def _is_pcm_install(install_dir: str) -> bool:
+    parts = os.path.normpath(install_dir).split(os.sep)
+    return os.path.basename(install_dir) == "backend" or "3rdparty" in parts
+
+
+def _resolve_data_dir(install_dir: str) -> str:
+    env_data = os.environ.get("KICAD_PILOT_DATA_DIR", "").strip()
+    if env_data:
+        return os.path.expanduser(env_data)
+    if _is_pcm_install(install_dir):
+        return os.path.join(os.path.expanduser("~"), ".kicad-pilot")
+    return install_dir
+
+
+def _pcm_venv_dir() -> str:
+    return os.path.join(os.path.expanduser("~"), ".kicad-pilot", ".venv")
+
+
+def _venv_python_in(venv_dir: str) -> str:
+    if sys.platform.startswith("win"):
+        return os.path.join(venv_dir, "Scripts", "python.exe")
+    return os.path.join(venv_dir, "bin", "python")
+
+
 def _resolve_venv_python(install_dir: str) -> str:
+    if _is_pcm_install(install_dir):
+        pcm_py = _venv_python_in(_pcm_venv_dir())
+        if os.path.isfile(pcm_py):
+            return pcm_py
     cfg_path = os.path.join(os.path.expanduser("~"), ".kicad-pilot", "config.json")
     if os.path.isfile(cfg_path):
         try:
@@ -86,14 +122,159 @@ def _resolve_venv_python(install_dir: str) -> str:
                 return py
         except Exception:
             pass
+    cand = _venv_python_in(os.path.join(install_dir, ".venv"))
+    if os.path.isfile(cand):
+        return cand
+    pcm_py = _venv_python_in(_pcm_venv_dir())
+    if os.path.isfile(pcm_py):
+        return pcm_py
+    return sys.executable
+
+
+def _find_host_python_for_venv() -> list[str]:
+    """Find a Python 3.9+ interpreter suitable for creating `~/.kicad-pilot/.venv`."""
     if sys.platform.startswith("win"):
-        cand = os.path.join(install_dir, ".venv", "Scripts", "python.exe")
+        for cand in (shutil.which("python"), shutil.which("python3")):
+            if cand and os.path.isfile(cand):
+                return [cand]
+        py_launcher = shutil.which("py")
+        if py_launcher:
+            return [py_launcher, "-3"]
+        return [sys.executable]
+    for cand in (
+        shutil.which("python3"),
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python3",
+        sys.executable,
+    ):
+        if cand and os.path.isfile(cand):
+            return [cand]
+    return [sys.executable]
+
+
+def _krt_abi3_wheel_url(install_dir: str) -> str | None:
+    """Resolve the matching prebuilt cp39-abi3 `kicad-grid-router` wheel URL from router.lock."""
+    lock_path = os.path.join(install_dir, "router.lock")
+    if not os.path.isfile(lock_path):
+        return None
+    lock: dict[str, str] = {}
+    try:
+        with open(lock_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                m = re.match(r"^\s*(KRT_[A-Z_]+)\s*=\s*(.+?)\s*$", line)
+                if m:
+                    lock[m.group(1)] = m.group(2)
+    except Exception:
+        return None
+    tag = lock.get("KRT_TAG", "").strip()
+    if not tag:
+        return None
+    ver = tag.lstrip("v")
+    repo_url = lock.get("KRT_REPO", "https://github.com/Ssbullock/KiCadRoutingTools.git").strip()
+    m_repo = re.search(r"github\.com[:/]([^/]+/[^/.]+)", repo_url)
+    gh_repo = m_repo.group(1) if m_repo else "Ssbullock/KiCadRoutingTools"
+
+    mach = platform.machine().lower()
+    if sys.platform.startswith("win"):
+        plat_tag = "win_amd64"
+    elif sys.platform == "darwin":
+        plat_tag = "macosx_11_0_arm64" if mach in ("arm64", "aarch64") else "macosx_10_12_x86_64"
     else:
-        cand = os.path.join(install_dir, ".venv", "bin", "python")
-    return cand if os.path.isfile(cand) else sys.executable
+        plat_tag = "manylinux_2_28_x86_64" if mach in ("x86_64", "amd64") else ""
+    if not plat_tag:
+        return None
+    wheel_name = f"kicad_grid_router-{ver}-cp39-abi3-{plat_tag}.whl"
+    return f"https://github.com/{gh_repo}/releases/download/{tag}/{wheel_name}"
+
+
+def _bootstrap_stamp_for(install_dir: str) -> str:
+    h = hashlib.sha256()
+    for fname in ("requirements.txt", "router.lock"):
+        fpath = os.path.join(install_dir, fname)
+        if os.path.isfile(fpath):
+            try:
+                with open(fpath, "rb") as fh:
+                    h.update(fh.read())
+            except Exception:
+                pass
+    return h.hexdigest()
+
+
+def _bootstrap_pcm_venv_if_needed(install_dir: str) -> str | None:
+    """First-launch / post-upgrade auto-setup for PCM installs (creates ~/.kicad-pilot/.venv)."""
+    if not _is_pcm_install(install_dir):
+        return None
+    venv_dir = _pcm_venv_dir()
+    venv_py = _venv_python_in(venv_dir)
+    stamp_path = os.path.join(os.path.expanduser("~"), ".kicad-pilot", ".bootstrap_stamp")
+    want_stamp = _bootstrap_stamp_for(install_dir)
+    if os.path.isfile(venv_py) and os.path.isfile(stamp_path):
+        try:
+            with open(stamp_path, "r", encoding="utf-8") as fh:
+                if fh.read().strip() == want_stamp:
+                    return venv_py
+        except Exception:
+            pass
+
+    kwargs: dict = {}
+    if sys.platform.startswith("win"):
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    env = _build_server_env()
+    os.makedirs(os.path.dirname(stamp_path), exist_ok=True)
+    log_fh = None
+    try:
+        log_fh = open(SERVER_LOG_PATH, "a", encoding="utf-8")
+        log_fh.write(f"\n--- KiCad Pilot PCM bootstrap ({time.strftime('%Y-%m-%d %H:%M:%S')}) ---\n")
+        log_fh.flush()
+        if not os.path.isfile(venv_py):
+            host_py = _find_host_python_for_venv()
+            subprocess.run(
+                [*host_py, "-m", "venv", venv_dir],
+                check=True,
+                env=env,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+                **kwargs,
+            )
+        req_file = os.path.join(install_dir, "requirements.txt")
+        if os.path.isfile(req_file):
+            subprocess.run(
+                [venv_py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", req_file],
+                check=True,
+                env=env,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                timeout=300,
+                **kwargs,
+            )
+        wheel_url = _krt_abi3_wheel_url(install_dir)
+        if wheel_url:
+            subprocess.run(
+                [venv_py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", wheel_url],
+                check=False,
+                env=env,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                timeout=180,
+                **kwargs,
+            )
+        with open(stamp_path, "w", encoding="utf-8") as fh:
+            fh.write(want_stamp)
+        return venv_py if os.path.isfile(venv_py) else None
+    except Exception:
+        return venv_py if os.path.isfile(venv_py) else None
+    finally:
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
 
 
 INSTALL_DIR = _resolve_install_dir()
+DATA_DIR = _resolve_data_dir(INSTALL_DIR)
 VENV_PYTHON = _resolve_venv_python(INSTALL_DIR)
 SERVER_SCRIPT = os.path.join(INSTALL_DIR, "server.py")
 
@@ -105,7 +286,7 @@ AUTO_RELOAD_SCH = os.environ.get("KICAD_PILOT_AUTO_RELOAD_SCH", "1").strip() not
 
 
 def _editor_state_path() -> str:
-    return os.path.join(INSTALL_DIR, EDITOR_STATE_DIRNAME, f"{os.getpid()}.json")
+    return os.path.join(DATA_DIR, EDITOR_STATE_DIRNAME, f"{os.getpid()}.json")
 
 
 def _remove_editor_state() -> None:
@@ -147,7 +328,7 @@ def _is_sch_title_dirty(title: str) -> bool:
 def _read_reload_request() -> tuple[str, list]:
     """(request id, paths) of the latest reload request written by tools/sch_guard.py."""
     try:
-        with open(os.path.join(INSTALL_DIR, SCH_RELOAD_REQUEST_NAME), "r", encoding="utf-8") as fh:
+        with open(os.path.join(DATA_DIR, SCH_RELOAD_REQUEST_NAME), "r", encoding="utf-8") as fh:
             data = json.load(fh)
         rid = str(data.get("id") or data.get("at") or "")
         return rid, [str(p) for p in (data.get("paths") or [])]
@@ -344,11 +525,13 @@ def _build_server_env(base_env: dict | None = None) -> dict:
 
 
 def _ensure_server_running() -> bool:
-    global _server_proc, INSTALL_DIR, VENV_PYTHON, SERVER_SCRIPT
+    global _server_proc, INSTALL_DIR, DATA_DIR, VENV_PYTHON, SERVER_SCRIPT
     if _is_server_up():
         return True
     INSTALL_DIR = _resolve_install_dir()
-    VENV_PYTHON = _resolve_venv_python(INSTALL_DIR)
+    DATA_DIR = _resolve_data_dir(INSTALL_DIR)
+    boot_py = _bootstrap_pcm_venv_if_needed(INSTALL_DIR)
+    VENV_PYTHON = boot_py or _resolve_venv_python(INSTALL_DIR)
     SERVER_SCRIPT = os.path.join(INSTALL_DIR, "server.py")
     if not os.path.isfile(SERVER_SCRIPT):
         return False
@@ -445,6 +628,19 @@ def _get_live_board_path() -> str | None:
         return None
 
 
+def _create_webview(parent: wx.Window):
+    """Create a wx.html2.WebView using Edge/WebView2 on Windows (avoiding legacy IE11)."""
+    if sys.platform.startswith("win"):
+        edge_backend = getattr(_wx_html2, "WebViewBackendEdge", None)
+        if edge_backend is not None:
+            try:
+                if _wx_html2.WebView.IsBackendAvailable(edge_backend):
+                    return _wx_html2.WebView.New(parent, backend=edge_backend)
+            except Exception:
+                pass
+    return _wx_html2.WebView.New(parent)
+
+
 class AIChatWebPanel(wx.Panel):
     """Native WebView panel synced to KiCad's theme, board mentions, lifecycle, and live selection."""
 
@@ -467,7 +663,7 @@ class AIChatWebPanel(wx.Panel):
             self._board_path = _get_live_board_path()
 
         sizer = wx.BoxSizer(wx.VERTICAL)
-        self._web = _wx_html2.WebView.New(self)
+        self._web = _create_webview(self)
         sizer.Add(self._web, 1, wx.EXPAND)
         self.SetSizer(sizer)
 
@@ -1037,6 +1233,9 @@ class AIChatDockPlugin(pcbnew.ActionPlugin):
         self.category = "AI Chat"
         self.description = "Dock the AI Chat panel inside KiCad PCB Editor (and auto-dock in Schematic Editor)"
         self.show_toolbar_button = True
+        icon_cand = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
+        if os.path.isfile(icon_cand):
+            self.icon_file_name = icon_cand
 
     def Run(self) -> None:
         if not _HAS_WEBVIEW:

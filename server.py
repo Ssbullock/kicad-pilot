@@ -77,11 +77,19 @@ ALLOW_UNSAFE_PERMISSIONS = (
     os.environ.get("KICAD_PILOT_ALLOW_UNSAFE_PERMISSIONS", "0").strip().lower() in ("1", "true", "yes")
 )
 BASE_DIR = Path(__file__).resolve().parent
+_IS_PCM_BACKEND = BASE_DIR.name == "backend" or "3rdparty" in BASE_DIR.parts
+_DATA_DIR_ENV = os.environ.get("KICAD_PILOT_DATA_DIR", "").strip()
+DATA_DIR = (
+    Path(_DATA_DIR_ENV).expanduser()
+    if _DATA_DIR_ENV
+    else ((Path.home() / ".kicad-pilot") if _IS_PCM_BACKEND else BASE_DIR)
+)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 UI_HTML_FILE = BASE_DIR / "ui.html"
-MCP_CONFIG_FILE = BASE_DIR / ".mcp_runtime_config.json"
-HISTORY_FILE = BASE_DIR / ".conversations.json"
-TURN_BASELINES_FILE = BASE_DIR / ".turn_baselines.json"
-ATTACHMENTS_DIR = BASE_DIR / ".attachments"
+MCP_CONFIG_FILE = DATA_DIR / ".mcp_runtime_config.json"
+HISTORY_FILE = DATA_DIR / ".conversations.json"
+TURN_BASELINES_FILE = DATA_DIR / ".turn_baselines.json"
+ATTACHMENTS_DIR = DATA_DIR / ".attachments"
 ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
 
 TOKEN_HEADER = "X-KiCad-Pilot-Token"
@@ -577,20 +585,49 @@ def _load_models_cache() -> dict[str, list[dict[str, Any]]]:
     return out
 
 
+def _kill_process_tree(p: subprocess.Popen[Any]) -> None:
+    """Terminate a spawned subprocess and its children on both POSIX and Windows."""
+    if sys.platform.startswith("win"):
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=3,
+            )
+        with contextlib.suppress(Exception):
+            p.kill()
+    else:
+        with contextlib.suppress(Exception):
+            os.killpg(p.pid, signal.SIGKILL)
+
+
 def _refresh_models_sync() -> None:
     """Query the CLIs (slow: runs in a background thread) and cache the result."""
     def run(bin_: str | None, *args: str) -> str | None:
         if not bin_:
             return None
-        # New session so a timeout can kill grandchildren that would keep the pipe open.
-        p = subprocess.Popen([bin_, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                             text=True, start_new_session=True)
+        # New session/group so a timeout can kill grandchildren that would keep the pipe open.
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+            "text": True,
+        }
+        if sys.platform.startswith("win"):
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        p = subprocess.Popen([bin_, *args], **popen_kwargs)
         try:
             out, _ = p.communicate(timeout=10)
             return out if p.returncode == 0 else None
         except Exception:
-            with contextlib.suppress(Exception):
-                os.killpg(p.pid, signal.SIGKILL)
+            _kill_process_tree(p)
             with contextlib.suppress(Exception):
                 p.communicate(timeout=2)
             return None
@@ -2336,8 +2373,10 @@ def _capture_editor_snapshot_sync(editor: str) -> dict[str, Any]:
             svgs = sorted(Path(td).glob("*.svg"))
             if not svgs:
                 return {"ok": False, "error": "kicad-cli schematic SVG export produced no output."}
-            rsvg = shutil.which("rsvg-convert") or "/opt/homebrew/bin/rsvg-convert"
-            if os.path.exists(rsvg):
+            rsvg = shutil.which("rsvg-convert") or (
+                "/opt/homebrew/bin/rsvg-convert" if sys.platform == "darwin" else ""
+            )
+            if rsvg and os.path.exists(rsvg):
                 subprocess.run(
                     [rsvg, "-w", "1600", "-b", "#ffffff", "-o", str(out_png), str(svgs[0])],
                     check=True,
@@ -2345,7 +2384,15 @@ def _capture_editor_snapshot_sync(editor: str) -> dict[str, Any]:
                     timeout=30,
                 )
             else:
-                return {"ok": False, "error": "rsvg-convert not found for schematic PNG conversion."}
+                try:
+                    import cairosvg  # type: ignore
+
+                    cairosvg.svg2png(url=str(svgs[0]), write_to=str(out_png), output_width=1600, background_color="#ffffff")
+                except Exception:
+                    return {
+                        "ok": False,
+                        "error": "Neither rsvg-convert nor cairosvg found for schematic PNG conversion.",
+                    }
         return {
             "ok": True,
             "attachment": {

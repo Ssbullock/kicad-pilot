@@ -1,0 +1,37 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest
+
+      - name: Run unit test suite
+        env:
+          KICAD_PILOT_SKIP_MODEL_DISCOVERY: "1"
+        run: |
+          python -m pytest tests -q --ignore=tests/test_krt_fork_integration.py
+
+      - name: Smoke-test PCM packager
+        run: |
+          python package_pcm.py --out dist/pcm
+          python -c "import json, zipfile; z=zipfile.ZipFile('dist/pcm/kicad-pilot-' + open('VERSION').read().strip() + '.zip'); names=set(z.namelist()); assert 'metadata.json' in names and 'plugins/__init__.py' in names and 'plugins/backend/server.py' in names and 'resources/icon.png' in names; print('PCM ZIP OK:', len(names), 'files')"

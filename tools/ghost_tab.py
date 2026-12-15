@@ -66,8 +66,12 @@ _OVERLAY_LAYER_MAP: dict[str, int] = {
 }
 
 _ANCHOR_REF_RE = re.compile(r"^(U|J|VR|PS|IC)(?:\d+|[_\-].*)?$", re.IGNORECASE)
-_PASSIVE_REF_RE = re.compile(r"^(C|R|D|L|FB)(?:\d+|[_\-].*)?$", re.IGNORECASE)
-_SYMMETRIC_2PIN_RE = re.compile(r"^(R|C|L|FB)\d+", re.IGNORECASE)
+_PASSIVE_REF_RE = re.compile(r"^(C|R|D|L|FB|F|Q|Y|SW|RN)(?:\d+|[_\-].*)?$", re.IGNORECASE)
+_PROTECTION_DIODE_VAL_RE = re.compile(
+    r"(tvs|esd|smbj|smaj|smcj|pesd|usblc|prtr|tpd|sp\d|zener|clamp|\d+(\.\d+)?\s*v\b)",
+    re.IGNORECASE,
+)
+_SYMMETRIC_2PIN_RE = re.compile(r"^(R|C|L|FB|F)\d+", re.IGNORECASE)
 _MECH_REF_RE = re.compile(r"^(H|MH|FID|TP|NT)\d*", re.IGNORECASE)
 _GLOBAL_POWER_RE = re.compile(
     r"^([+\-]?\d+(\.\d+)?v.*|vcc.*|vdd.*|vbat.*|vbus.*|vin.*|vout.*|"
@@ -1215,24 +1219,45 @@ def _manhattan_preview_segments(
     ]
 
 
+def _is_protection_diode(ref: str, pm: dict[str, Any]) -> bool:
+    if _ref_prefix(ref) != "D":
+        return False
+    return bool(_PROTECTION_DIODE_VAL_RE.search(str(pm.get("value") or "")))
+
+
 def _detect_passive_autocomplete(
     snap: dict[str, Any],
     selected_refs: list[str],
 ) -> dict[str, Any] | None:
-    """Detector B: Snap & orient connected support passives around a selected anchor IC/regulator/connector."""
+    """Detector B: Intelligent chain, protection, passive, and IC-cluster placement.
+
+    Works on ANY on-board component:
+    - ICs/regulators (`U*`, `VR*`, `PS*`, `IC*`): snaps local passives (inductors, catch diodes,
+      feedback dividers) + true decoupling caps (`C*` on rail+GND), anchoring buck output caps
+      near the series inductor's output pad when present.
+    - Connectors (`J*`): walks up to 3 local signal/protection hops (e.g. `J1 -> F1 -> D9 -> D1`
+      power protection chain, `J3 -> D5 + Q1 -> R7` pump driver, `J2 -> D4 -> R5/R6` USB ESD),
+      including off-board TVS/protection diodes on the chain's output power rail.
+    - Passives / diodes / fuses / FETs (`R*`, `C*`, `D*`, `F*`, `L*`, `FB*`, `Q*`): walks 1-2 local
+      hops to preview & place the next connected component(s) straight out of the exit pad.
+    """
     fp_meta = snap["fp_meta"]
     net_to_refs = snap["net_to_refs"]
     board_bbox = snap["board_bbox"]
     keepouts = snap["keepouts"]
     routed_pad_count = snap["routed_pad_count"]
 
-    # Pick primary anchor among selected footprints matching U*, J*, VR*, PS*, IC*
+    # ANY on-board non-mechanical footprint can serve as anchor (ICs, connectors, AND passives/diodes/fuses!)
     anchor_cands = [
-        r for r in selected_refs if r in fp_meta and _ANCHOR_REF_RE.match(r) and not fp_meta[r]["is_offboard"]
+        r
+        for r in selected_refs
+        if r in fp_meta and not fp_meta[r]["is_offboard"] and not fp_meta[r]["is_mech"]
     ]
     if not anchor_cands:
         return None
-    anchor_cands.sort(key=lambda r: (-len(fp_meta[r]["pads"]), _ref_sort_key(r)))
+    anchor_cands.sort(
+        key=lambda r: (0 if _ANCHOR_REF_RE.match(r) else 1, -len(fp_meta[r]["pads"]), _ref_sort_key(r))
+    )
     anchor_ref = anchor_cands[0]
     anchor_meta = fp_meta[anchor_ref]
     ax, ay = anchor_meta["x_mm"], anchor_meta["y_mm"]
@@ -1246,76 +1271,154 @@ def _detect_passive_autocomplete(
     if not anchor_pads_by_net:
         return None
 
-    # Pre-collect on-board anchor ICs per global rail so we don't steal another IC's placed decap
     all_onboard_anchors = [
-        r
-        for r, m in fp_meta.items()
-        if _ANCHOR_REF_RE.match(r) and not m["is_offboard"]
+        r for r, m in fp_meta.items() if _ANCHOR_REF_RE.match(r) and not m["is_offboard"]
     ]
-    anchor_is_connector = _ref_prefix(anchor_ref) == "J"
+    anchor_pfx = _ref_prefix(anchor_ref)
+    anchor_is_connector = anchor_pfx == "J"
+    anchor_is_ic = bool(_ANCHOR_REF_RE.match(anchor_ref)) and not anchor_is_connector
+    anchor_is_passive = not anchor_is_connector and not anchor_is_ic
 
-    # Iterate local signal nets FIRST so passives sharing both a local net and a power rail
-    # (e.g. flyback diode D5 on Net-(D5-A) & +12V) always bind to their local signal pin.
-    ordered_anchor_nets = sorted(
-        anchor_pads_by_net.items(),
-        key=lambda kv: (1 if (_is_global_power_net(kv[0]) or is_power_net(kv[0])) else 0, kv[0]),
-    )
+    # Candidate record: (sort_key, ref, shared_net, parent_ref, hop_depth, dist_hint, needs_snap)
+    candidates: list[tuple[tuple[int, int, float, int, tuple[str, int, str]], str, str, str, int, float, bool]] = []
+    seen_p: set[str] = {anchor_ref}
 
-    candidates: list[tuple[tuple[int, int, float, tuple[str, int, str]], str, str, dict[str, Any], float, bool]] = []
-    seen_p: set[str] = set()
-    for net, apads in ordered_anchor_nets:
-        refs_on_net = net_to_refs.get(net, set())
-        is_wide_rail = (_is_global_power_net(net) or is_power_net(net)) and len(refs_on_net) >= 4
-        for ref in refs_on_net:
-            if ref == anchor_ref or ref in seen_p or ref not in fp_meta:
-                continue
-            pm = fp_meta[ref]
-            if pm["locked"] or not _PASSIVE_REF_RE.match(ref):
-                continue
-            if not (2 <= len(pm["pads"]) <= 3):
-                continue
+    def _eligible_support_part(ref: str, *, allow_small_ic: bool = False) -> bool:
+        if ref in seen_p or ref not in fp_meta:
+            return False
+        pm = fp_meta[ref]
+        if pm["locked"] or pm["is_mech"]:
+            return False
+        if not pm["is_offboard"] and routed_pad_count.get(ref, 0) > 0:
+            return False
+        npads = len(pm["pads"])
+        if _PASSIVE_REF_RE.match(ref) and 2 <= npads <= 6:
+            return True
+        if allow_small_ic and 3 <= npads <= 6 and _ANCHOR_REF_RE.match(ref):
+            return True
+        return False
 
-            is_off = pm["is_offboard"]
-            # NEVER rip up or move an on-board passive that already has copper tracks routed to it!
-            if not is_off and routed_pad_count.get(ref, 0) > 0:
-                continue
+    # 1) Multi-hop BFS along local non-wide-power-rail nets (discovers chains like J1->F1->D9->D1, J3->D5/Q1->R7, F1->D9)
+    max_hops = 3 if anchor_is_connector else (2 if anchor_is_passive else 2)
+    bfs_queue: list[tuple[str, int]] = [(anchor_ref, 0)]
+    bfs_visited_nodes: set[str] = {anchor_ref}
+    chain_terminal_power_rails: list[tuple[str, str, int]] = []  # (rail_net, parent_ref, hop_depth)
 
-            # On a board-wide shared power rail (+12V, +5V, +3.3V, VCC, ...):
-            # - Connectors (J*) only claim passives via local signal nets, never across a global rail.
-            # - ICs/regulators (U*/VR*/PS*/IC*) only claim true decoupling caps (C* tied to rail + GND),
-            #   never unrelated diodes/resistors/inductors sharing the rail elsewhere on the board.
+    while bfs_queue:
+        cur_ref, depth = bfs_queue.pop(0)
+        if depth >= max_hops:
+            continue
+        cur_meta = fp_meta[cur_ref]
+        cur_nets = sorted(
+            (n for n in cur_meta["nets"] if not _is_unconnected_net(n) and not is_gnd_net(n)),
+            key=lambda n: (1 if (_is_global_power_net(n) or is_power_net(n)) else 0, n),
+        )
+        for net in cur_nets:
+            refs_on_net = net_to_refs.get(net, set())
+            is_wide_rail = (_is_global_power_net(net) or is_power_net(net)) and len(refs_on_net) >= 4
             if is_wide_rail:
-                if anchor_is_connector:
+                # If a power-input protection chain reached a power rail at hop >= 1 that the anchor
+                # itself isn't already on (e.g. J1 -> F1 -> D9 -> +12V, NOT J3(+12V) -> D5 -> +12V),
+                # attach any off-board TVS/protection diode on that rail right after D9!
+                if depth >= 1 and (anchor_is_connector or anchor_is_passive) and net not in anchor_meta["nets"]:
+                    chain_terminal_power_rails.append((net, cur_ref, depth + 1))
+                continue
+            if len(refs_on_net) > 8:
+                continue
+            for nb in sorted(refs_on_net, key=_ref_sort_key):
+                if nb == cur_ref or nb in bfs_visited_nodes or nb not in fp_meta:
                     continue
+                pm = fp_meta[nb]
+                # Don't hop across a major multi-pin IC (>=8 pads) when walking a local chain
+                if len(pm["pads"]) >= 8:
+                    continue
+                if not _eligible_support_part(nb, allow_small_ic=(depth == 0 and anchor_is_passive)):
+                    continue
+                is_off = pm["is_offboard"]
+                cur_xy = (cur_meta["x_mm"], cur_meta["y_mm"])
+                dist_est = math.hypot(pm["x_mm"] - cur_xy[0], pm["y_mm"] - cur_xy[1])
+                # For hop >= 2 or passive-to-passive chaining, only pull genuinely off-board or far (>8mm) parts
+                if depth >= 1 and not is_off and dist_est <= 8.0:
+                    continue
+                seen_p.add(nb)
+                bfs_visited_nodes.add(nb)
+                needs_snap = is_off or dist_est > 6.0
+                area = round(pm["bbox_w"] * pm["bbox_h"], 1)
+                sort_k = (depth, 0, -area, 0 if is_off else 1, _ref_sort_key(nb))
+                candidates.append((sort_k, nb, net, cur_ref, depth + 1, dist_est, needs_snap))
+                if len(pm["pads"]) <= 4:
+                    bfs_queue.append((nb, depth + 1))
+
+    # 1b) Power-input protection chain completion (e.g. J1 -> F1 -> D9 -> D1 TVS on +12V!)
+    for rail_net, parent_ref, hop_d in chain_terminal_power_rails:
+        for nb in sorted(net_to_refs.get(rail_net, set()), key=_ref_sort_key):
+            if not _eligible_support_part(nb):
+                continue
+            pm = fp_meta[nb]
+            if not pm["is_offboard"]:
+                continue
+            if not _is_protection_diode(nb, pm):
+                continue
+            other_nets = {pn for pn in pm["nets"] if pn != rail_net and not _is_unconnected_net(pn)}
+            if not other_nets or not all(is_gnd_net(pn) for pn in other_nets):
+                continue
+            seen_p.add(nb)
+            area = round(pm["bbox_w"] * pm["bbox_h"], 1)
+            sort_k = (hop_d, 0, -area, 0, _ref_sort_key(nb))
+            candidates.append((sort_k, nb, rail_net, parent_ref, hop_d, 99.0, True))
+
+    # 2) Wide-rail decoupling capacitors for IC / regulator anchors (U*, VR*, PS*, IC*)
+    if anchor_is_ic:
+        ordered_anchor_nets = sorted(
+            anchor_pads_by_net.items(),
+            key=lambda kv: (1 if (_is_global_power_net(kv[0]) or is_power_net(kv[0])) else 0, kv[0]),
+        )
+        # If a series power inductor (L*) is in this cluster (e.g. L1: SW -> +5V), remember its output rail
+        # so output decoupling caps anchor next to L1's output pad instead of crowding U1's GND tab!
+        inductor_by_rail: dict[str, str] = {}
+        for _, cref, cnet, _, _, _, _ in candidates:
+            if _ref_prefix(cref) == "L":
+                for ln in fp_meta[cref]["nets"]:
+                    if ln != cnet and not _is_unconnected_net(ln) and not is_gnd_net(ln):
+                        inductor_by_rail[ln] = cref
+
+        for net, apads in ordered_anchor_nets:
+            refs_on_net = net_to_refs.get(net, set())
+            is_wide_rail = (_is_global_power_net(net) or is_power_net(net)) and len(refs_on_net) >= 4
+            if not is_wide_rail:
+                continue
+            for ref in sorted(refs_on_net, key=_ref_sort_key):
+                if not _eligible_support_part(ref):
+                    continue
+                pm = fp_meta[ref]
                 if _ref_prefix(ref) != "C":
                     continue
                 other_nets = {pn for pn in pm["nets"] if pn != net and not _is_unconnected_net(pn)}
                 if not other_nets or not all(is_gnd_net(pn) for pn in other_nets):
                     continue
 
-            # Closest matching pad on anchor
-            target_pad = min(apads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
-            dist_pin = math.hypot(pm["x_mm"] - target_pad["x_mm"], pm["y_mm"] - target_pad["y_mm"])
+                is_off = pm["is_offboard"]
+                target_pad = min(apads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
+                dist_pin = math.hypot(pm["x_mm"] - target_pad["x_mm"], pm["y_mm"] - target_pad["y_mm"])
 
-            # On a wide board-wide power rail, don't steal a passive that's already snapped to a DIFFERENT anchor
-            if is_wide_rail and not is_off and dist_pin > 6.0:
-                my_d = math.hypot(pm["x_mm"] - ax, pm["y_mm"] - ay)
-                other_anchors = [
-                    r for r in all_onboard_anchors if r != anchor_ref and net in fp_meta[r]["nets"]
-                ]
-                if any(
-                    math.hypot(pm["x_mm"] - fp_meta[oa]["x_mm"], pm["y_mm"] - fp_meta[oa]["y_mm"]) + 0.5 < my_d
-                    for oa in other_anchors
-                ):
-                    continue
+                if not is_off and dist_pin > 6.0:
+                    my_d = math.hypot(pm["x_mm"] - ax, pm["y_mm"] - ay)
+                    other_anchors = [
+                        r for r in all_onboard_anchors if r != anchor_ref and net in fp_meta[r]["nets"]
+                    ]
+                    if any(
+                        math.hypot(pm["x_mm"] - fp_meta[oa]["x_mm"], pm["y_mm"] - fp_meta[oa]["y_mm"]) + 0.5 < my_d
+                        for oa in other_anchors
+                    ):
+                        continue
 
-            seen_p.add(ref)
-            needs_snap = is_off or dist_pin > 6.0
-            area = round(pm["bbox_w"] * pm["bbox_h"], 1)
-            # Prioritize local-net parts (inductors, catch diodes) first, then largest bulk passives
-            # before tiny 0603 caps so large parts claim clean pin-side slots without spilling across the IC.
-            sort_k = (0 if not is_power_net(net) else 1, -area, 0 if is_off else 1, _ref_sort_key(ref))
-            candidates.append((sort_k, ref, net, target_pad, dist_pin, needs_snap))
+                seen_p.add(ref)
+                needs_snap = is_off or dist_pin > 6.0
+                area = round(pm["bbox_w"] * pm["bbox_h"], 1)
+                parent_ref = inductor_by_rail.get(net, anchor_ref)
+                hop_d = 2 if parent_ref != anchor_ref else 1
+                sort_k = (hop_d, 1, -area, 0 if is_off else 1, _ref_sort_key(ref))
+                candidates.append((sort_k, ref, net, parent_ref, hop_d, dist_pin, needs_snap))
 
     if not candidates:
         return None
@@ -1323,7 +1426,47 @@ def _detect_passive_autocomplete(
     candidates.sort(key=lambda item: item[0])
     candidates = candidates[:8]  # Keep solve_cluster_layout strictly < 40 ms
     cand_refs = {c[1] for c in candidates}
-    any_needs_snap = any(c[5] for c in candidates)
+    any_offboard = any(fp_meta[c[1]]["is_offboard"] for c in candidates)
+    any_far = any(math.hypot(fp_meta[c[1]]["x_mm"] - ax, fp_meta[c[1]]["y_mm"] - ay) > 22.0 for c in candidates)
+    any_needs_snap = any(c[6] for c in candidates)
+
+    # Check if any nearby placed 2-pin passive is obviously backwards (matching pad faces AWAY from anchor pin)
+    any_backtracked = False
+    if not any_offboard and not any_far:
+        for _sk, cref, cnet, _pref, _hd, _dh, _ns in candidates:
+            pm = fp_meta[cref]
+            if len(pm["pads"]) != 2:
+                continue
+            apads = anchor_pads_by_net.get(cnet)
+            if not apads:
+                continue
+            tp = min(apads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
+            mp = [p for p in pm["pads"] if p["net"] == cnet]
+            op = [p for p in pm["pads"] if p["net"] != cnet]
+            if mp and op:
+                d_match = min(math.hypot(p["x_mm"] - tp["x_mm"], p["y_mm"] - tp["y_mm"]) for p in mp)
+                d_other = min(math.hypot(p["x_mm"] - tp["x_mm"], p["y_mm"] - tp["y_mm"]) for p in op)
+                if d_match > d_other + 0.3:
+                    any_backtracked = True
+                    break
+
+    # If every support part is ALREADY placed on-board nearby and properly oriented,
+    # skip micro-nudging placement so Detector C jumps straight to Routing when unrouted nets exist!
+    if not any_offboard and not any_far and not any_backtracked:
+        if any(
+            not _cluster_net_is_fully_routed(
+                [
+                    (p["x_mm"], p["y_mm"], p["radius_mm"])
+                    for cref in ({anchor_ref} | cand_refs)
+                    for p in fp_meta[cref]["pads"]
+                    if p["net"] == net
+                ],
+                snap["tracks_by_net"].get(net, []),
+            )
+            for net in anchor_pads_by_net
+            if sum(1 for cref in ({anchor_ref} | cand_refs) if net in fp_meta[cref]["nets"]) >= 2
+        ):
+            return None
 
     # Fixed obstacles: all placed on-board footprints outside {anchor_ref} U cand_refs
     fixed_obstacles: list[tuple[float, float, float, float, set[str]]] = []
@@ -1338,20 +1481,50 @@ def _detect_passive_autocomplete(
     ab = anchor_meta["bbox"]
     seed_obstacles.append((ab[0], ab[1], ab[2], ab[3], set(anchor_meta["sides"])))
 
-    # Build working poses (seeding off-board / far passives right next to anchor's target pin)
+    # Build working poses sequentially in hop order so chained parts (J1->F1->D9->D1, L1->C6/C13/C22)
+    # seed right off their already-seeded parent's exit pad!
     working: dict[str, dict[str, Any]] = {}
-    for _sk, ref, shared_net, target_pad, dist_pin, _needs_snap in candidates:
+    for _sk, ref, shared_net, parent_ref, _hop_d, dist_hint, _needs_snap in candidates:
         pm = fp_meta[ref]
+        # Resolve parent geometry (live anchor OR already-seeded parent in `working`)
+        if parent_ref in working:
+            parent_meta = working[parent_ref]
+        else:
+            parent_meta = fp_meta.get(parent_ref, anchor_meta)
+        parent_matching_pads = [p for p in parent_meta["pads"] if p["net"] == shared_net]
+        if not parent_matching_pads:
+            parent_matching_pads = [p for p in anchor_meta["pads"] if p["net"] == shared_net]
+        if not parent_matching_pads:
+            continue
+        target_pad = min(
+            parent_matching_pads,
+            key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]),
+        )
+        dist_pin = math.hypot(pm["x_mm"] - target_pad["x_mm"], pm["y_mm"] - target_pad["y_mm"])
+
         if pm["is_offboard"] or dist_pin > 4.0:
             seeded = _seed_passive_near_anchor_pin(
                 pm,
-                anchor_meta,
+                parent_meta,
                 target_pad,
                 shared_net,
                 board_bbox,
                 seed_obstacles,
                 keepouts,
             )
+            if seeded is None and parent_meta is not anchor_meta:
+                # Fallback to main anchor if parent's neighborhood is tightly packed
+                a_pads = [p for p in anchor_meta["pads"] if p["net"] == shared_net]
+                if a_pads:
+                    seeded = _seed_passive_near_anchor_pin(
+                        pm,
+                        anchor_meta,
+                        a_pads[0],
+                        shared_net,
+                        board_bbox,
+                        seed_obstacles,
+                        keepouts,
+                    )
             if seeded is None:
                 continue
             sx, sy, srot, sbb, spads = seeded
@@ -1367,6 +1540,7 @@ def _detect_passive_autocomplete(
                 "pads": spads,
                 "is_test_point": False,
                 "shared_net": shared_net,
+                "parent_ref": parent_ref,
                 "was_seeded": True,
             }
             seed_obstacles.append((sbb[0], sbb[1], sbb[2], sbb[3], set(pm["sides"])))
@@ -1383,6 +1557,7 @@ def _detect_passive_autocomplete(
                 "pads": list(pm["pads"]),
                 "is_test_point": False,
                 "shared_net": shared_net,
+                "parent_ref": parent_ref,
                 "was_seeded": False,
             }
             wb = pm["bbox"]
@@ -1501,23 +1676,189 @@ def _detect_passive_autocomplete(
         return None
 
     parts_list = [m["ref"] for m in moves]
-    p_word = "passive" if len(parts_list) == 1 else "passives"
+    # Collect ALL non-GND nets connecting >= 2 footprints within {anchor_ref} U parts_list
+    cluster_net_refs: dict[str, set[str]] = defaultdict(set)
+    for cref in [anchor_ref, *parts_list]:
+        for pn in fp_meta[cref]["nets"]:
+            if not _is_unconnected_net(pn) and not is_gnd_net(pn):
+                cluster_net_refs[pn].add(cref)
+    cluster_local_nets = sorted(n for n, rset in cluster_net_refs.items() if len(rset) >= 2)
+    if not cluster_local_nets:
+        cluster_local_nets = sorted({r["net"] for r in routes if not is_gnd_net(r["net"])})
+
+    p_word = "part" if len(parts_list) == 1 else "parts"
     refs_preview = ", ".join(parts_list[:5])
     if len(parts_list) > 5:
         refs_preview += f", +{len(parts_list) - 5}"
-    summary = f"Snap & wire {len(parts_list)} {p_word} around {anchor_ref} ({refs_preview})"
+    summary = f"Place {len(parts_list)} {p_word} for {anchor_ref} ({refs_preview})"
 
     return {
         "kind": "passive_autocomplete",
-        "title": "Passive Autocomplete",
+        "title": "Cluster Placement",
+        "stage": "ready",
         "summary": summary,
         "anchor_ref": anchor_ref,
         "anchor_xy": (ax, ay),
         "parts": parts_list,
         "moves": moves,
         "routes": routes,
-        "local_nets": sorted({r["net"] for r in routes if not is_gnd_net(r["net"])}),
+        "local_nets": cluster_local_nets,
         "dismissal_key": _make_dismissal_key("passive_autocomplete", parts_list, (ax, ay)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Detector C — Jump Straight to Routing when Cluster Parts Are Already Placed
+# ---------------------------------------------------------------------------
+
+
+def _cluster_net_is_fully_routed(
+    pads_xyr: list[tuple[float, float, float]],
+    tracks: list[dict[str, Any]],
+) -> bool:
+    """Fast Union-Find connectivity check: True iff all `pads_xyr` are joined by `tracks`."""
+    n_pads = len(pads_xyr)
+    if n_pads <= 1:
+        return True
+    if not tracks:
+        return False
+
+    n_tr = len(tracks)
+    total = n_pads + n_tr
+    parent = list(range(total))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    # Connect pads to touching tracks
+    for pi, (px, py, pr) in enumerate(pads_xyr):
+        tol = pr + 0.45
+        for ti, tr in enumerate(tracks):
+            if _pt_seg_dist(px, py, tr["sx"], tr["sy"], tr["ex"], tr["ey"]) <= tol:
+                _union(pi, n_pads + ti)
+
+    # Connect tracks that share endpoints or intersect (within 0.35 mm)
+    for i in range(n_tr):
+        ti = tracks[i]
+        for j in range(i + 1, n_tr):
+            tj = tracks[j]
+            if (
+                math.hypot(ti["sx"] - tj["sx"], ti["sy"] - tj["sy"]) <= 0.35
+                or math.hypot(ti["sx"] - tj["ex"], ti["sy"] - tj["ey"]) <= 0.35
+                or math.hypot(ti["ex"] - tj["sx"], ti["ey"] - tj["sy"]) <= 0.35
+                or math.hypot(ti["ex"] - tj["ex"], ti["ey"] - tj["ey"]) <= 0.35
+                or _pt_seg_dist(ti["sx"], ti["sy"], tj["sx"], tj["sy"], tj["ex"], tj["ey"]) <= 0.3
+                or _pt_seg_dist(ti["ex"], ti["ey"], tj["sx"], tj["sy"], tj["ex"], tj["ey"]) <= 0.3
+            ):
+                _union(n_pads + i, n_pads + j)
+
+    root0 = _find(0)
+    return all(_find(pi) == root0 for pi in range(1, n_pads))
+
+
+def _detect_cluster_route_ready(
+    snap: dict[str, Any],
+    selected_refs: list[str],
+) -> dict[str, Any] | None:
+    """Detector C: When parts around the selected IC/connector/passive are ALREADY placed on-board
+    but still have unrouted local cluster nets, jump directly to `stage='placed'` (Tab -> Route!)."""
+    fp_meta = snap["fp_meta"]
+    net_to_refs = snap["net_to_refs"]
+    tracks_by_net = snap["tracks_by_net"]
+
+    sel_onboard = [
+        r for r in selected_refs if r in fp_meta and not fp_meta[r]["is_offboard"] and not fp_meta[r]["is_mech"]
+    ]
+    if not sel_onboard:
+        return None
+    sel_onboard.sort(
+        key=lambda r: (0 if _ANCHOR_REF_RE.match(r) else 1, -len(fp_meta[r]["pads"]), _ref_sort_key(r))
+    )
+    anchor_ref = sel_onboard[0]
+    anchor_meta = fp_meta[anchor_ref]
+    ax, ay = anchor_meta["x_mm"], anchor_meta["y_mm"]
+
+    # Gather nearby on-board cluster neighbors sharing non-GND nets with `sel_onboard`
+    cluster_refs: set[str] = set(sel_onboard)
+    for ref in sel_onboard:
+        m = fp_meta[ref]
+        for net in m["nets"]:
+            if _is_unconnected_net(net) or is_gnd_net(net):
+                continue
+            refs_on_net = net_to_refs.get(net, set())
+            is_wide = (_is_global_power_net(net) or is_power_net(net)) and len(refs_on_net) >= 4
+            for nb in refs_on_net:
+                if nb in cluster_refs or nb not in fp_meta:
+                    continue
+                nm = fp_meta[nb]
+                if nm["is_offboard"] or nm["is_mech"]:
+                    continue
+                dist = math.hypot(nm["x_mm"] - ax, nm["y_mm"] - ay)
+                if is_wide:
+                    # Only include nearby support passives/decaps on wide power rails (within 22 mm)
+                    if dist <= 22.0 and _PASSIVE_REF_RE.match(nb):
+                        cluster_refs.add(nb)
+                else:
+                    if dist <= 32.0:
+                        cluster_refs.add(nb)
+
+    if len(cluster_refs) < 2:
+        return None
+
+    # Identify every non-GND net shared by >= 2 cluster parts that is NOT yet fully routed
+    unrouted_nets: list[str] = []
+    participating_parts: set[str] = set()
+    net_pads_map: dict[str, list[tuple[str, float, float, float]]] = defaultdict(list)
+    for cref in sorted(cluster_refs, key=_ref_sort_key):
+        for p in fp_meta[cref]["pads"]:
+            pn = p["net"]
+            if _is_unconnected_net(pn) or is_gnd_net(pn):
+                continue
+            net_pads_map[pn].append((cref, p["x_mm"], p["y_mm"], p["radius_mm"]))
+
+    for net in sorted(net_pads_map.keys()):
+        entries = net_pads_map[net]
+        refs_here = {e[0] for e in entries}
+        if len(refs_here) < 2:
+            continue
+        # Only consider nets touching at least one selected footprint (or chained local net)
+        if not (refs_here & set(sel_onboard)) and (_is_global_power_net(net) or is_power_net(net)):
+            continue
+        pads_xyr = [(e[1], e[2], e[3]) for e in entries]
+        if not _cluster_net_is_fully_routed(pads_xyr, tracks_by_net.get(net, [])):
+            unrouted_nets.append(net)
+            participating_parts.update(refs_here)
+
+    if not unrouted_nets:
+        return None
+
+    neighbor_parts = sorted(participating_parts - {anchor_ref}, key=_ref_sort_key)
+    net_preview = ", ".join(unrouted_nets[:4])
+    if len(unrouted_nets) > 4:
+        net_preview += f", +{len(unrouted_nets) - 4}"
+    n_word = "net" if len(unrouted_nets) == 1 else "nets"
+    summary = f"Route {len(unrouted_nets)} {n_word} around {anchor_ref} ({net_preview})"
+
+    return {
+        "kind": "cluster_route_ready",
+        "title": "Route Cluster",
+        "stage": "placed",
+        "summary": summary,
+        "anchor_ref": anchor_ref,
+        "anchor_xy": (ax, ay),
+        "parts": neighbor_parts,
+        "moves": [],
+        "routes": [],
+        "local_nets": unrouted_nets,
+        "dismissal_key": _make_dismissal_key("cluster_route_ready", [anchor_ref, *unrouted_nets], (ax, ay)),
     }
 
 
@@ -1825,14 +2166,18 @@ def predict_ghost_suggestion(
 
     snap = _extract_board_snapshot(board)
 
-    # Evaluate Detector A (Channel Replication) then Detector B (Passive Autocomplete)
+    # Evaluate Detector A (Channel Replication), Detector B (Chain / Passive Placement),
+    # then Detector C (Jump Straight to Routing when cluster parts are already placed!)
     chosen: dict[str, Any] | None = None
-    for detector in (_detect_channel_replication, _detect_passive_autocomplete):
+    for detector in (_detect_channel_replication, _detect_passive_autocomplete, _detect_cluster_route_ready):
         cand = detector(snap, resolved_refs)
-        if cand is None or not cand.get("moves"):
+        if cand is None:
+            continue
+        if not cand.get("moves") and cand.get("stage") != "placed":
             continue
         if cand.get("dismissal_key") in _DISMISSED_KEYS:
-            continue
+            # User explicitly dismissed this exact suggestion at this anchor pose -> don't fall through!
+            break
         chosen = cand
         break
 
@@ -1847,10 +2192,10 @@ def predict_ghost_suggestion(
     sid = uuid.uuid4().hex[:10]
     chosen["suggestion_id"] = sid
     chosen["selection_key"] = sel_key
-    chosen["stage"] = "ready"
+    chosen.setdefault("stage", "ready")
     _store_active_ghost(sid, chosen)
 
-    if draw_overlay:
+    if draw_overlay and chosen.get("moves"):
         render_ghost_overlay(chosen, board=board)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)

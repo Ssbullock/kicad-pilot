@@ -939,3 +939,133 @@ def test_three_stage_tab_preview_cancel_and_place_lifecycle() -> None:
     done_canc = ghost_tab.dismiss_ghost_suggestion(pred2["suggestion_id"], board=board)
     assert done_canc["ok"] is True and done_canc["reverted_preview"] == 0
     assert abs(to_mm(by_ref["C5"].position.x) - placed_c5_x) < 1e-2
+
+
+def test_power_input_protection_chain_and_passive_chaining() -> None:
+    """Power input J1 chains fuse F1 -> reverse diode D9 -> TVS D1; clicking F1 previews D9."""
+    board = _MockBoard(width_mm=100.0, height_mm=80.0)
+    j1, j1_bb = _make_fp(
+        "J1",
+        "PJ-002A",
+        85.0,
+        40.0,
+        [("1", -4.0, 0.0, "Net-(F1-Pad2)"), ("2", 0.0, 0.0, "GND")],
+        w_mm=12.0,
+        h_mm=8.0,
+        locked=True,
+    )
+    board.add_fp(j1, j1_bb)
+    f1, f1_bb = _make_fp(
+        "F1",
+        "3.0A 16V",
+        115.0,
+        20.0,
+        [("1", -1.8, 0.0, "Net-(D9-A)"), ("2", 1.8, 0.0, "Net-(F1-Pad2)")],
+        w_mm=5.0,
+        h_mm=3.0,
+    )
+    board.add_fp(f1, f1_bb)
+    d9, d9_bb = _make_fp(
+        "D9",
+        "SS34",
+        115.0,
+        30.0,
+        [("1", -2.0, 0.0, "+12V"), ("2", 2.0, 0.0, "Net-(D9-A)")],
+        w_mm=6.0,
+        h_mm=3.2,
+    )
+    board.add_fp(d9, d9_bb)
+    d1, d1_bb = _make_fp(
+        "D1",
+        "24.4V",
+        115.0,
+        40.0,
+        [("1", -2.0, 0.0, "+12V"), ("2", 2.0, 0.0, "GND")],
+        w_mm=6.0,
+        h_mm=3.5,
+    )
+    board.add_fp(d1, d1_bb)
+    # Extra +12V parts to make +12V a wide global rail
+    for idx in range(3):
+        ux, ux_bb = _make_fp(f"U{idx + 10}", "LOAD", 20.0 + idx * 10.0, 20.0, [("1", 0.0, 0.0, "+12V")], locked=True)
+        board.add_fp(ux, ux_bb)
+
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["J1"], board=board, draw_overlay=False)
+    assert res["has_suggestion"] is True and res["stage"] == "ready"
+    assert set(res["parts"]) == {"F1", "D9", "D1"}, res
+
+    # Move F1 on-board -> clicking passive F1 directly previews next-hop D9 (+ D1 TVS)!
+    ghost_tab.reset_ghost_state()
+    f1.position = Vector2.from_xy_mm(72.0, 40.0)
+    board._bboxes[f1.id.value] = Box2.from_xywh(from_mm(69.5), from_mm(38.5), from_mm(5.0), from_mm(3.0))
+    res_f1 = ghost_tab.predict_ghost_suggestion(selected_refs=["F1"], board=board, draw_overlay=False)
+    assert res_f1["has_suggestion"] is True
+    assert "D9" in res_f1["parts"], res_f1
+
+
+def test_already_placed_ic_jumps_directly_to_routing() -> None:
+    """When an IC's support passives are already placed nearby on-board, Tab jumps straight to Route."""
+    board = _MockBoard(width_mm=80.0, height_mm=60.0)
+    u2, u2_bb = _make_fp(
+        "U2",
+        "AMS1117-3.3",
+        30.0,
+        30.0,
+        [("1", -2.2, -1.5, "GND"), ("2", 2.2, 0.0, "+3.3V"), ("3", -2.2, 1.5, "VIN_5V")],
+        w_mm=5.6,
+        h_mm=4.4,
+        locked=True,
+    )
+    board.add_fp(u2, u2_bb)
+    c5, c5_bb = _make_fp(
+        "C5",
+        "10uF",
+        24.0,
+        31.5,
+        [("1", 0.8, 0.0, "VIN_5V"), ("2", -0.8, 0.0, "GND")],
+        w_mm=2.2,
+        h_mm=1.4,
+    )
+    board.add_fp(c5, c5_bb)
+    c7, c7_bb = _make_fp(
+        "C7",
+        "10uF",
+        36.0,
+        30.0,
+        [("1", -0.8, 0.0, "+3.3V"), ("2", 0.8, 0.0, "GND")],
+        w_mm=2.2,
+        h_mm=1.4,
+    )
+    board.add_fp(c7, c7_bb)
+
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    assert res["has_suggestion"] is True
+    assert res["stage"] == "placed", res
+    assert res["kind"] == "cluster_route_ready"
+    assert set(res["local_nets"]) == {"VIN_5V", "+3.3V"}
+
+
+def test_smart_tab_validates_llm_moves_and_enters_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Smart Tab validates fast-LLM poses against obstacles and stages highlighted footprint preview."""
+    from tools import smart_tab
+
+    board = _build_ldo_board()
+    # Mock LLM returning one valid pose (C5) and one colliding pose (C7 colliding with U9) -> C7 falls back cleanly!
+    fake_llm = {
+        "moves": [
+            {"ref": "C5", "x_mm": 19.5, "y_mm": 26.5, "rotation_deg": 180.0},
+            {"ref": "C7", "x_mm": 25.0, "y_mm": 17.0, "rotation_deg": 0.0},  # overlaps U9!
+        ]
+    }
+    monkeypatch.setattr(smart_tab, "_call_fast_llm_json", lambda prompt, data_dir=None: (fake_llm, "mock:flash"))
+
+    res = smart_tab.smart_preview_tab_suggestion(selected_refs=["U2"], board=board)
+    assert res["ok"] is True
+    assert res["stage"] == "previewed"
+    assert res["mode"] == "smart_llm"
+    assert res["moved"] == 2
+    by_ref = {fp.reference_field.text.value: fp for fp in board.get_footprints()}
+    # C5 accepted the valid LLM pose
+    assert abs(to_mm(by_ref["C5"].position.x) - 19.5) < 0.1
+    # C7 rejected the U9-overlapping LLM pose and stayed clear of U9 (25, 17)
+    assert math.hypot(to_mm(by_ref["C7"].position.x) - 25.0, to_mm(by_ref["C7"].position.y) - 17.0) > 2.5

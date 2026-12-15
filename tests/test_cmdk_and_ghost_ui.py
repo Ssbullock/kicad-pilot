@@ -514,7 +514,8 @@ def test_plugin_ast_cmdk_dialog_and_ghost_tab_wiring() -> None:
     for expected in (
         "/cmdk",
         "/ghost/predict",
-        "/tab/preview",
+        "/tab/step",
+        "/tab/smart",
         "/tab/place",
         "/tab/route",
         "/tab/cancel",

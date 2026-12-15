@@ -1385,17 +1385,29 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(_open_cmdk_dialog, self._owner_frame, None)
                 return
 
-            # Ghost Tab Accept (Tab) / Dismiss (Esc) when a ghost suggestion is active on canvas
+            # Tab Assist: ALWAYS catch Tab on PCB canvas when a footprint is selected (even before
+            # background polling finishes!) so Tab NEVER silently does nothing.
             if (
                 self._editor == "pcb"
-                and self._active_ghost
+                and self._ghost_enabled
                 and not self._is_focus_in_text_or_webview()
                 and not _ui_is_busy()
             ):
-                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.AltDown() and not evt.ShiftDown():
-                    self._accept_active_ghost()
-                    return
-                if code == wx.WXK_ESCAPE and not evt.CmdDown() and not evt.AltDown() and not evt.ShiftDown():
+                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.ShiftDown():
+                    live_refs = _get_live_selected_refs()
+                    if self._active_ghost or live_refs:
+                        if evt.AltDown():
+                            self._run_smart_tab(live_refs)
+                        else:
+                            self._accept_active_ghost(live_refs)
+                        return
+                if (
+                    code == wx.WXK_ESCAPE
+                    and self._active_ghost
+                    and not evt.CmdDown()
+                    and not evt.AltDown()
+                    and not evt.ShiftDown()
+                ):
                     self._dismiss_active_ghost()
                     return
         except Exception:
@@ -1447,18 +1459,19 @@ class AIChatWebPanel(wx.Panel):
         except Exception:
             pass
 
-    def _accept_active_ghost(self) -> None:
-        """Advance 3-stage Tab Assist: Tab 1 -> Preview (highlighted footprints), Tab 2 -> Place, Tab 3 -> Route."""
+    def _accept_active_ghost(self, selected_refs: list[str] | None = None) -> None:
+        """Advance 3-stage Tab Assist via unified /tab/step (Preview -> Place -> Route, zero dead Tabs)."""
         if self._tab_busy:
             return
-        ghost = self._active_ghost
-        if not isinstance(ghost, dict):
+        ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
+        sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
+        stage = str(ghost.get("stage") or "auto") if ghost else "auto"
+        refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
+        if not sid and not refs:
             return
-        sid = ghost.get("suggestion_id") or ghost.get("id")
-        stage = str(ghost.get("stage") or "ready")
-        anchor = str(ghost.get("anchor_ref") or "")
-        parts_n = len(ghost.get("parts") or [])
-        nets_n = len(ghost.get("local_nets") or [])
+        anchor = str((ghost or {}).get("anchor_ref") or (refs[0] if refs else ""))
+        parts_n = len((ghost or {}).get("parts") or [])
+        nets_n = len((ghost or {}).get("local_nets") or [])
 
         if stage == "previewed":
             endpoint = "/tab/place"
@@ -1469,9 +1482,9 @@ class AIChatWebPanel(wx.Panel):
             busy_msg = f"Routing {nets_n or ''} nets{(' around ' + anchor) if anchor else ''}…"
             timeout_s = 15.0
         else:
-            endpoint = "/tab/preview"
-            busy_msg = f"Previewing {parts_n or ''} parts{(' around ' + anchor) if anchor else ''}…"
-            timeout_s = 4.0
+            endpoint = "/tab/step"
+            busy_msg = f"Previewing{(' around ' + anchor) if anchor else ''}…"
+            timeout_s = 15.0
 
         self._tab_busy = True
         wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
@@ -1479,7 +1492,11 @@ class AIChatWebPanel(wx.Panel):
 
         def _worker():
             try:
-                data = _post_json_response(endpoint, {"suggestion_id": sid}, timeout=timeout_s)
+                data = _post_json_response(
+                    endpoint,
+                    {"suggestion_id": sid, "selected_refs": refs or None},
+                    timeout=timeout_s,
+                )
             finally:
                 self._tab_busy = False
             if self._destroyed or _app_exiting:
@@ -1490,25 +1507,36 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Tab action failed")
                 return
 
-            if endpoint == "/tab/preview":
+            st = str(data.get("stage") or "")
+            if st == "noop":
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {data.get('message') or 'Already placed & routed'}")
+                return
+
+            if st == "previewed":
                 nxt = {
-                    **ghost,
+                    **(ghost or {}),
                     "has_suggestion": True,
                     "suggestion_id": data.get("suggestion_id") or sid,
-                    "stage": data.get("stage") or "previewed",
-                    "parts": data.get("parts") or ghost.get("parts") or [],
-                    "local_nets": data.get("local_nets") or ghost.get("local_nets") or [],
+                    "stage": "previewed",
+                    "anchor_ref": data.get("anchor_ref") or anchor,
+                    "summary": data.get("summary") or (ghost or {}).get("summary") or "",
+                    "parts": data.get("parts") or (ghost or {}).get("parts") or [],
+                    "local_nets": data.get("local_nets") or (ghost or {}).get("local_nets") or [],
                 }
                 self._active_ghost = nxt
                 wx.CallAfter(self._push_ghost_to_webview, nxt)
                 wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Previewing highlighted footprints — Tab to place, Esc to cancel")
-            elif endpoint == "/tab/place" and data.get("stage") == "placed":
+            elif st == "placed":
                 nxt = {
-                    **ghost,
+                    **(ghost or {}),
                     "has_suggestion": True,
                     "suggestion_id": data.get("suggestion_id") or sid,
                     "stage": "placed",
-                    "parts": data.get("parts") or ghost.get("parts") or [],
+                    "anchor_ref": data.get("anchor_ref") or anchor,
+                    "summary": data.get("summary") or (ghost or {}).get("summary") or "",
+                    "parts": data.get("parts") or (ghost or {}).get("parts") or [],
                     "local_nets": data.get("local_nets") or [],
                 }
                 self._active_ghost = nxt
@@ -1517,9 +1545,56 @@ class AIChatWebPanel(wx.Panel):
             else:
                 self._active_ghost = None
                 wx.CallAfter(self._push_ghost_to_webview, None)
-                rn = len(data.get("routed_nets") or []) if endpoint == "/tab/route" else 0
-                status = f"KiCad Pilot: Routed {rn} nets" if endpoint == "/tab/route" else "KiCad Pilot: Placement complete"
+                rn = len(data.get("routed_nets") or [])
+                status = f"KiCad Pilot: Routed {rn} nets" if (endpoint == "/tab/route" or data.get("action") == "route") else "KiCad Pilot: Placement complete"
                 wx.CallAfter(self._set_kicad_status, status)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_smart_tab(self, selected_refs: list[str] | None = None) -> None:
+        """Trigger Smart Tab (Alt+Tab) single-shot fast LLM layout into Stage-1 Preview."""
+        if self._tab_busy:
+            return
+        ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
+        sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
+        refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
+        if not sid and not refs:
+            return
+        anchor = str((ghost or {}).get("anchor_ref") or (refs[0] if refs else ""))
+        busy_msg = f"⚡ Smart placing{(' around ' + anchor) if anchor else ''}…"
+        self._tab_busy = True
+        wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
+        wx.CallAfter(self._push_ghost_to_webview, {"processing": True, "message": busy_msg})
+
+        def _worker():
+            try:
+                data = _post_json_response(
+                    "/tab/smart",
+                    {"suggestion_id": sid, "selected_refs": refs or None},
+                    timeout=12.0,
+                )
+            finally:
+                self._tab_busy = False
+            if self._destroyed or _app_exiting:
+                return
+            if not isinstance(data, dict) or not data.get("ok"):
+                wx.CallAfter(self._push_ghost_to_webview, ghost)
+                wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Smart Tab unavailable")
+                return
+            nxt = {
+                **(ghost or {}),
+                "has_suggestion": True,
+                "suggestion_id": data.get("suggestion_id") or sid,
+                "stage": data.get("stage") or "previewed",
+                "anchor_ref": data.get("anchor_ref") or anchor,
+                "summary": data.get("summary") or "",
+                "parts": data.get("parts") or [],
+                "local_nets": data.get("local_nets") or [],
+                "mode": data.get("mode") or "smart_llm",
+            }
+            self._active_ghost = nxt
+            wx.CallAfter(self._push_ghost_to_webview, nxt)
+            wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Smart preview ready — Tab to place, Esc to cancel")
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1651,9 +1726,14 @@ class AIChatWebPanel(wx.Panel):
                     f"window.setSelectedItems && window.setSelectedItems({json.dumps(payload)});"
                 )
             _post_json("/selection", payload, timeout=0.5, blocking=False)
-            if self._editor == "pcb" and self._ghost_enabled:
-                self._ghost_pending_refs = list(refs)
-                self._ghost_pending_at = time.time()
+            # Clear local cached suggestion when selection leaves the active cluster (ui.html runs the single 180ms poll)
+            if self._active_ghost:
+                cluster = {str(self._active_ghost.get("anchor_ref") or "")} | {
+                    str(r) for r in (self._active_ghost.get("parts") or [])
+                }
+                if not refs_set or not refs_set.issubset(cluster):
+                    if self._active_ghost.get("stage") != "previewed":
+                        self._active_ghost = None
         except Exception:
             pass
 

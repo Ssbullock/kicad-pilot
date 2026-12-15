@@ -161,6 +161,7 @@ _CODE_WATCH_FILES = (
     "ui.html",
     "agent_runner.py",
     os.path.join("tools", "ghost_tab.py"),
+    os.path.join("tools", "smart_tab.py"),
 )
 
 
@@ -4325,9 +4326,17 @@ async def tab_step_endpoint(request: Request) -> JSONResponse:
         action, sid, meta = await asyncio.to_thread(_decide_and_predict)
 
         if action == "noop":
-            label = ", ".join(refs[:3]) if refs else "Selection"
-            msg = f"{label}: already placed & routed"
+            live_label = ", ".join(refs[:3]) if refs else ""
+            if not live_label:
+                try:
+                    _, _b = connect()
+                    _sel = ghost_tab._resolve_selected_refs(_b, None)
+                    live_label = ", ".join(_sel[:3]) if _sel else ""
+                except Exception:
+                    live_label = ""
+            msg = f"{live_label}: already placed & routed" if live_label else "Select a footprint to use Tab"
             _broadcast_event({"type": "tab_status", "busy": False, "action": "noop", "suggestion": None})
+            _broadcast_event({"type": "tab_toast", "message": msg, "is_error": False})
             return JSONResponse({"ok": True, "stage": "noop", "message": msg})
 
         if action == "preview":
@@ -4454,6 +4463,7 @@ async def tab_smart_endpoint(request: Request) -> JSONResponse:
         [str(r).strip() for r in raw_refs if str(r or "").strip()] if isinstance(raw_refs, list) else None
     )
     suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    preferred_provider = str(body.get("preferred_provider") or "").strip() or None
 
     _broadcast_event({"type": "tab_status", "busy": True, "action": "smart", "message": "⚡ Smart placing cluster…"})
     async with _turn_lock:
@@ -4469,12 +4479,15 @@ async def tab_smart_endpoint(request: Request) -> JSONResponse:
                 selected_refs=refs,
                 suggestion_id=suggestion_id,
                 data_dir=DATA_DIR,
+                preferred_provider=preferred_provider,
             )
             return res, before_snap
 
         res, before_snap = await asyncio.to_thread(_run_smart)
         if not res.get("ok"):
-            _broadcast_event({"type": "tab_status", "busy": False, "action": "smart", "error": res.get("error")})
+            err_msg = str(res.get("error") or "Smart Tab unavailable")
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "smart", "error": err_msg})
+            _broadcast_event({"type": "tab_toast", "message": err_msg, "is_error": True})
             return JSONResponse(res, status_code=400)
 
         sid = str(res.get("suggestion_id") or suggestion_id or "")

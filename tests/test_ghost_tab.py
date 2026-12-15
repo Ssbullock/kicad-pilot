@@ -60,7 +60,6 @@ def _make_fp(
     pb.position.y_nm = from_mm(y_mm)
     pb.orientation.value_degrees = float(rot_deg)
     pb.layer = int(layer)
-    pb.locked = 1 if locked else 0
 
     for pnum, ldx, ldy, net in pads_local:
         rx, ry = rotate_offset_kicad(ldx, ldy, rot_deg)
@@ -79,6 +78,7 @@ def _make_fp(
         any_item.Pack(pad_pb)
 
     fp = FootprintInstance(pb)
+    fp.locked = bool(locked)
     fp.reference_field.text.value = ref
     fp.value_field.text.value = val
 
@@ -1069,3 +1069,40 @@ def test_smart_tab_validates_llm_moves_and_enters_preview(monkeypatch: pytest.Mo
     assert abs(to_mm(by_ref["C5"].position.x) - 19.5) < 0.1
     # C7 rejected the U9-overlapping LLM pose and stayed clear of U9 (25, 17)
     assert math.hypot(to_mm(by_ref["C7"].position.x) - 25.0, to_mm(by_ref["C7"].position.y) - 17.0) > 2.5
+
+
+def test_onboard_wide_rail_caps_are_never_moved_by_tab() -> None:
+    """Tab Assist must NEVER steal/move capacitors already placed on-board across a wide power rail."""
+    board = _MockBoard(width_mm=100.0, height_mm=80.0)
+    u2, u2_bb = _make_fp(
+        "U2",
+        "AMS1117-3.3",
+        30.0,
+        30.0,
+        [("1", -2.0, 0.0, "GND"), ("2", 2.0, 0.0, "+3.3V"), ("3", 0.0, 2.0, "+5V")],
+        w_mm=5.6,
+        h_mm=4.4,
+        locked=True,
+    )
+    board.add_fp(u2, u2_bb)
+    # Off-board cap C5 -> SHOULD be pulled
+    c5, c5_bb = _make_fp("C5", "10uF", 115.0, 20.0, [("1", -0.8, 0.0, "+3.3V"), ("2", 0.8, 0.0, "GND")])
+    board.add_fp(c5, c5_bb)
+    # Already-placed ON-BOARD unrouted caps C7, C8, C19 elsewhere on the board -> must NEVER be moved!
+    for idx, (ref, x, y) in enumerate((("C7", 70.0, 20.0), ("C8", 75.0, 20.0), ("C19", 60.0, 65.0))):
+        cfp, cbb = _make_fp(ref, "100nF", x, y, [("1", -0.8, 0.0, "+3.3V"), ("2", 0.8, 0.0, "GND")])
+        board.add_fp(cfp, cbb)
+
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    assert res["has_suggestion"] is True
+    assert res["parts"] == ["C5"], f"Moved already-placed on-board caps: {res['parts']}"
+
+
+def test_kipy_locked_setter_uses_bool_not_ls_unlocked() -> None:
+    """Regression test: passing bool(False) to FootprintInstance.locked unlocks cleanly (LS_UNLOCKED=1 is truthy!)."""
+    fp, _ = _make_fp("R1", "10k", 20.0, 20.0, [("1", -0.5, 0.0, "A"), ("2", 0.5, 0.0, "B")], locked=True)
+    assert fp.locked is True
+    fp.locked = False
+    assert fp.locked is False
+    fp.locked = True
+    assert fp.locked is True

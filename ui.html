@@ -2166,7 +2166,7 @@
       </div>
       <div id="ghostBannerActions" class="ghost-banner-actions">
         <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Next Tab step (Preview → Place → Route)"><span class="ghost-kbd">Tab</span><span id="ghostAcceptLabel">Preview</span></button>
-        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart fast-LLM layout (Alt+Tab)">⚡ Smart</button>
+        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart fast-LLM placement (Ctrl+Tab or Ctrl+Space)"><span class="ghost-kbd">⌃Tab</span><span>⚡ Smart</span></button>
         <button id="ghostDismissBtn" type="button" class="ghost-act-btn" title="Cancel / dismiss (Esc)"><span class="ghost-kbd">Esc</span><span id="ghostDismissLabel">Dismiss</span></button>
       </div>
     </div>
@@ -4426,6 +4426,10 @@ function connectLiveBus() {
         }
         return;
       }
+      if (ev.type === 'tab_toast' && ev.message) {
+        showHighlightToast(ev.message, Boolean(ev.is_error));
+        return;
+      }
       if (ev.type === 'ghost_cleared') {
         stopTabProcessing();
         state.ghostSuggestion = null;
@@ -4586,18 +4590,22 @@ promptEl.addEventListener('keydown', (e) => {
     return;
   }
   if (
-    e.key === 'Tab' &&
+    state.ghostTabEnabled &&
+    !promptEl.value.trim() &&
     !e.shiftKey &&
     !e.metaKey &&
-    !e.ctrlKey &&
-    !promptEl.value.trim() &&
-    state.ghostTabEnabled &&
-    ((state.ghostSuggestion && state.ghostSuggestion.has_suggestion) || activeSelectedRefs().length > 0)
+    !e.altKey
   ) {
-    e.preventDefault();
-    if (e.altKey) runSmartTab();
-    else acceptGhostSuggestion();
-    return;
+    if (e.key === 'Tab' && !e.ctrlKey) {
+      e.preventDefault();
+      acceptGhostSuggestion();
+      return;
+    }
+    if (e.ctrlKey && (e.key === 'Tab' || e.code === 'Space' || e.key === ' ')) {
+      e.preventDefault();
+      runSmartTab();
+      return;
+    }
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
@@ -4657,7 +4665,7 @@ document.addEventListener('keydown', (e) => {
     else openCmdkOverlay();
     return;
   }
-  if (e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+  if (!e.shiftKey && !e.metaKey && !e.altKey && (e.key === 'Tab' || (e.ctrlKey && (e.code === 'Space' || e.key === ' ')))) {
     const apiModalOpen = document.getElementById('apiSettingsModal')?.classList.contains('visible');
     const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
     const inOtherInput = (tag === 'input' || tag === 'textarea' || tag === 'select') && document.activeElement !== promptEl;
@@ -4667,11 +4675,10 @@ document.addEventListener('keydown', (e) => {
       !inOtherInput &&
       !promptEl.value.trim() &&
       !state.mentionMatches.length &&
-      state.ghostTabEnabled &&
-      ((state.ghostSuggestion && state.ghostSuggestion.has_suggestion) || activeSelectedRefs().length > 0)
+      state.ghostTabEnabled
     ) {
       e.preventDefault();
-      if (e.altKey) runSmartTab();
+      if (e.ctrlKey) runSmartTab();
       else acceptGhostSuggestion();
       return;
     }
@@ -5270,9 +5277,15 @@ async function predictGhostSuggestion(refs) {
 
 async function acceptGhostSuggestion() {
   if (state.tabProcessing) return;
+  if (state.ghostTimer) {
+    clearTimeout(state.ghostTimer);
+    state.ghostTimer = null;
+  }
+  if (state.ghostAbortCtrl) {
+    try { state.ghostAbortCtrl.abort(); } catch (_) {}
+  }
   const g = state.ghostSuggestion;
   const refs = activeSelectedRefs();
-  if ((!g || !g.has_suggestion) && !refs.length) return;
 
   const sid = (g && g.has_suggestion) ? (g.suggestion_id || g.id || null) : null;
   const stage = (g && g.has_suggestion) ? (g.stage || 'ready') : 'auto';
@@ -5383,11 +5396,13 @@ async function acceptGhostSuggestion() {
 
 async function runSmartTab() {
   if (state.tabProcessing) return;
+  if (state.ghostAbortCtrl) {
+    try { state.ghostAbortCtrl.abort(); } catch (_) {}
+  }
   const g = state.ghostSuggestion;
   const refs = activeSelectedRefs();
   const sid = (g && g.has_suggestion) ? (g.suggestion_id || g.id || null) : null;
   const anchor = (g && g.anchor_ref) || refs[0] || '';
-  if (!sid && !refs.length) return;
 
   startTabProcessing(`⚡ Smart placing${anchor ? ' around ' + anchor : ''}…`);
   try {
@@ -5397,6 +5412,7 @@ async function runSmartTab() {
       body: JSON.stringify({
         suggestion_id: sid,
         selected_refs: refs.length ? refs : null,
+        preferred_provider: state.selectedAgentId || null,
       }),
     });
     const data = await resp.json();

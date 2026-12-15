@@ -1335,11 +1335,25 @@ def _detect_passive_autocomplete(
                 if not _eligible_support_part(nb, allow_small_ic=(depth == 0 and anchor_is_passive)):
                     continue
                 is_off = pm["is_offboard"]
+                # NEVER move a component that is ALREADY placed on-board (except a genuinely far >25 mm
+                # unrouted orphan on a local 1-hop net, or a nearby 180-deg backwards passive).
                 cur_xy = (cur_meta["x_mm"], cur_meta["y_mm"])
                 dist_est = math.hypot(pm["x_mm"] - cur_xy[0], pm["y_mm"] - cur_xy[1])
-                # For hop >= 2 or passive-to-passive chaining, only pull genuinely off-board or far (>8mm) parts
-                if depth >= 1 and not is_off and dist_est <= 8.0:
-                    continue
+                if not is_off:
+                    if depth >= 1:
+                        continue
+                    is_backwards_close = False
+                    if dist_est <= 6.5 and len(pm["pads"]) == 2:
+                        apads = [p for p in cur_meta["pads"] if p["net"] == net]
+                        mp = [p for p in pm["pads"] if p["net"] == net]
+                        op = [p for p in pm["pads"] if p["net"] != net]
+                        if apads and mp and op:
+                            tp = min(apads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
+                            d_m = min(math.hypot(p["x_mm"] - tp["x_mm"], p["y_mm"] - tp["y_mm"]) for p in mp)
+                            d_o = min(math.hypot(p["x_mm"] - tp["x_mm"], p["y_mm"] - tp["y_mm"]) for p in op)
+                            is_backwards_close = d_m > d_o + 0.3
+                    if not is_backwards_close and dist_est <= 25.0:
+                        continue
                 seen_p.add(nb)
                 bfs_visited_nodes.add(nb)
                 needs_snap = is_off or dist_est > 6.0
@@ -1398,19 +1412,12 @@ def _detect_passive_autocomplete(
                     continue
 
                 is_off = pm["is_offboard"]
+                # On a board-wide power rail (+3.3V, +5V, +12V, VCC), NEVER steal/move a capacitor that
+                # is ALREADY placed on-board — only pull off-board (ratsnest) decoupling caps!
+                if not is_off:
+                    continue
                 target_pad = min(apads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
                 dist_pin = math.hypot(pm["x_mm"] - target_pad["x_mm"], pm["y_mm"] - target_pad["y_mm"])
-
-                if not is_off and dist_pin > 6.0:
-                    my_d = math.hypot(pm["x_mm"] - ax, pm["y_mm"] - ay)
-                    other_anchors = [
-                        r for r in all_onboard_anchors if r != anchor_ref and net in fp_meta[r]["nets"]
-                    ]
-                    if any(
-                        math.hypot(pm["x_mm"] - fp_meta[oa]["x_mm"], pm["y_mm"] - fp_meta[oa]["y_mm"]) + 0.5 < my_d
-                        for oa in other_anchors
-                    ):
-                        continue
 
                 seen_p.add(ref)
                 needs_snap = is_off or dist_pin > 6.0

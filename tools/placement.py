@@ -625,7 +625,7 @@ def lock_footprints(references: list[str], locked: bool = True) -> str:
     if not targets:
         return json.dumps({"status": "no_op", "missing": missing})
     for fp in targets:
-        fp.locked = LockedState.LS_LOCKED if locked else LockedState.LS_UNLOCKED
+        fp.locked = bool(locked)
     with live_commit(board, f"KiCad Pilot: {'lock' if locked else 'unlock'} {len(targets)} footprints"):
         board.update_items(targets)
     return json.dumps(

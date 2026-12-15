@@ -790,7 +790,7 @@ def apply_revert_on_board(change: dict[str, Any], refill_zones: bool = True) -> 
                 continue
             fp.position = Vector2.from_xy_mm(float(pose[0]), float(pose[1]))
             fp.orientation = Angle.from_degrees(float(pose[2]))
-            fp.locked = LockedState.LS_LOCKED if pose[3] else LockedState.LS_UNLOCKED
+            fp.locked = bool(pose[3])
             to_update.append(fp)
 
     created_ids = set(rev.get("created_ids") or [])

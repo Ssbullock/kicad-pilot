@@ -293,7 +293,7 @@ class HeadlessBoard:
             pb.position.y_nm = int(fd["y"])
             pb.orientation.value_degrees = float(fd["deg"])
             pb.layer = _NAME_TO_BL.get(fd["layer"], BoardLayer.BL_F_Cu)
-            pb.locked = 1 if fd["locked"] else 0
+            pb.locked = 2 if fd["locked"] else 1
             for pd in fd["pads"]:
                 pad_pb = board_types_pb2.Pad()
                 pad_pb.id.value = str(pd["id"])
@@ -345,7 +345,7 @@ class HeadlessBoard:
             pb.layer = _NAME_TO_BL.get(td["layer"], BoardLayer.BL_F_Cu)
             pb.net.name = str(td["net"])
             pb.net.code.value = int(td["net_code"])
-            pb.locked = 1 if td["locked"] else 0
+            pb.locked = 2 if td["locked"] else 1
             out.append(Track(pb))
         return out
 
@@ -364,7 +364,7 @@ class HeadlessBoard:
             cl.size.y_nm = int(vd["diameter"])
             pb.net.name = str(vd["net"])
             pb.net.code.value = int(vd["net_code"])
-            pb.locked = 1 if vd["locked"] else 0
+            pb.locked = 2 if vd["locked"] else 1
             out.append(Via(pb))
         return out
 

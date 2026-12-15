@@ -1100,6 +1100,8 @@ class AIChatWebPanel(wx.Panel):
         self._ghost_enabled: bool = GHOST_TAB_ENABLED
         self._active_ghost: dict | None = None
         self._tab_busy: bool = False
+        self._last_char_hook_key: tuple[int, float] = (0, 0.0)
+        self._app_char_hook_bound: bool = False
         self._ghost_pending_refs: list[str] | None = None
         self._ghost_pending_at: float = 0.0
         self._ghost_req_seq: int = 0
@@ -1134,6 +1136,13 @@ class AIChatWebPanel(wx.Panel):
             if self._editor == "pcb":
                 try:
                     owner.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+                except Exception:
+                    pass
+                try:
+                    app_inst = wx.GetApp()
+                    if app_inst is not None:
+                        app_inst.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+                        self._app_char_hook_bound = True
                 except Exception:
                     pass
 
@@ -1173,6 +1182,14 @@ class AIChatWebPanel(wx.Panel):
                     self._owner_frame.Unbind(wx.EVT_CHAR_HOOK, handler=self._on_char_hook)
                 except Exception:
                     pass
+        if self._app_char_hook_bound:
+            self._app_char_hook_bound = False
+            try:
+                app_inst = wx.GetApp()
+                if app_inst is not None:
+                    app_inst.Unbind(wx.EVT_CHAR_HOOK, handler=self._on_char_hook)
+            except Exception:
+                pass
         if not self._destroyed:
             self._destroyed = True
             self._loaded = False
@@ -1385,22 +1402,33 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(_open_cmdk_dialog, self._owner_frame, None)
                 return
 
-            # Tab Assist: ALWAYS catch Tab on PCB canvas when a footprint is selected (even before
-            # background polling finishes!) so Tab NEVER silently does nothing.
+            # Tab Assist: ALWAYS catch Tab / Ctrl+Tab / Ctrl+Space on PCB canvas so Tab NEVER silently does nothing.
             if (
                 self._editor == "pcb"
                 and self._ghost_enabled
                 and not self._is_focus_in_text_or_webview()
                 and not _ui_is_busy()
             ):
-                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.ShiftDown():
+                is_ctrl = bool(
+                    evt.RawControlDown() if hasattr(evt, "RawControlDown") else evt.ControlDown()
+                )
+                now_ts = time.monotonic()
+                # Deduplicate when both owner frame and wx.GetApp() see the same keypress
+                if code == self._last_char_hook_key[0] and (now_ts - self._last_char_hook_key[1]) < 0.06:
+                    return
+                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown():
+                    self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
-                    if self._active_ghost or live_refs:
-                        if evt.AltDown():
-                            self._run_smart_tab(live_refs)
-                        else:
-                            self._accept_active_ghost(live_refs)
-                        return
+                    if is_ctrl:
+                        self._run_smart_tab(live_refs)
+                    else:
+                        self._accept_active_ghost(live_refs)
+                    return
+                if code == wx.WXK_SPACE and is_ctrl and not evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown():
+                    self._last_char_hook_key = (code, now_ts)
+                    live_refs = _get_live_selected_refs()
+                    self._run_smart_tab(live_refs)
+                    return
                 if (
                     code == wx.WXK_ESCAPE
                     and self._active_ghost
@@ -1408,6 +1436,7 @@ class AIChatWebPanel(wx.Panel):
                     and not evt.AltDown()
                     and not evt.ShiftDown()
                 ):
+                    self._last_char_hook_key = (code, now_ts)
                     self._dismiss_active_ghost()
                     return
         except Exception:
@@ -1467,8 +1496,6 @@ class AIChatWebPanel(wx.Panel):
         sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
         stage = str(ghost.get("stage") or "auto") if ghost else "auto"
         refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
-        if not sid and not refs:
-            return
         anchor = str((ghost or {}).get("anchor_ref") or (refs[0] if refs else ""))
         parts_n = len((ghost or {}).get("parts") or [])
         nets_n = len((ghost or {}).get("local_nets") or [])
@@ -1558,8 +1585,6 @@ class AIChatWebPanel(wx.Panel):
         ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
         sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
         refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
-        if not sid and not refs:
-            return
         anchor = str((ghost or {}).get("anchor_ref") or (refs[0] if refs else ""))
         busy_msg = f"⚡ Smart placing{(' around ' + anchor) if anchor else ''}…"
         self._tab_busy = True
@@ -1571,7 +1596,7 @@ class AIChatWebPanel(wx.Panel):
                 data = _post_json_response(
                     "/tab/smart",
                     {"suggestion_id": sid, "selected_refs": refs or None},
-                    timeout=12.0,
+                    timeout=18.0,
                 )
             finally:
                 self._tab_busy = False

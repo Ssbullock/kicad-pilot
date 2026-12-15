@@ -17,6 +17,8 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -185,6 +187,142 @@ def _call_fast_llm_json(prompt: str, data_dir: Path | None = None, timeout: floa
         return None, f"llm_error:{exc}"
 
 
+def _pick_fast_agy_model(data_dir: Path | None = None) -> str:
+    """Pick the fastest available Antigravity model (low-effort Flash / Carbon / Hydrogen) from cache."""
+    candidates_files = []
+    if data_dir is not None:
+        candidates_files.append(Path(data_dir) / ".models_cache.json")
+    candidates_files.append(Path(__file__).resolve().parent.parent / ".models_cache.json")
+    for cf in candidates_files:
+        if not cf.is_file():
+            continue
+        try:
+            cache = json.loads(cf.read_text(encoding="utf-8"))
+            agy_models = cache.get("agy") if isinstance(cache, dict) else None
+            if not isinstance(agy_models, list):
+                continue
+            # Prefer fast flash/carbon/hydrogen/mini models with 'low' effort
+            for kw in ("flash", "carbon", "hydrogen", "mini", "haiku"):
+                for m in agy_models:
+                    mid = str(m.get("id") or "")
+                    lbl = str(m.get("label") or "")
+                    effs = m.get("efforts") or []
+                    if kw in mid.lower() or kw in lbl.lower():
+                        if "low" in effs:
+                            return f"{mid}-low"
+                        return mid
+            if agy_models:
+                m0 = agy_models[0]
+                mid0 = str(m0.get("id") or "")
+                effs0 = m0.get("efforts") or []
+                if mid0:
+                    return f"{mid0}-low" if "low" in effs0 else mid0
+        except Exception:
+            continue
+    return "Gemini 4 Carbon (Low)"
+
+
+def _call_fast_cli_json(
+    prompt: str,
+    preferred_provider: str | None = None,
+    data_dir: Path | None = None,
+    timeout: float = 14.0,
+) -> tuple[dict[str, Any] | None, str]:
+    """Single-shot fast no-tool CLI fallback across Claude Code (Haiku), Antigravity (Gemini), and Codex (Mini)."""
+    pref = (preferred_provider or "").strip().lower()
+    if pref.startswith("claude"):
+        order = ("claude", "agy", "codex")
+    elif pref.startswith("codex"):
+        order = ("codex", "claude", "agy")
+    else:
+        order = ("agy", "claude", "codex")
+
+    combined = f"{_SMART_SYSTEM_PROMPT}\n\n{prompt}"
+    env = os.environ.copy()
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    last_reason = "no_cli"
+    for prov in order:
+        if prov == "claude":
+            bin_path = shutil.which("claude")
+            if not bin_path:
+                continue
+            cmd = [
+                bin_path,
+                "-p",
+                "--output-format",
+                "text",
+                "--model",
+                "haiku",
+                "--tools",
+                "",
+                "--no-session-persistence",
+                "--strict-mcp-config",
+                "--mcp-config",
+                '{"mcpServers":{}}',
+                "--append-system-prompt",
+                _SMART_SYSTEM_PROMPT,
+                "--",
+                prompt,
+            ]
+            label = "cli:claude-haiku"
+        elif prov == "codex":
+            bin_path = shutil.which("codex")
+            if not bin_path:
+                continue
+            cmd = [
+                bin_path,
+                "exec",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "-m",
+                "gpt-5.1-codex-mini",
+                "-c",
+                "mcp_servers={}",
+                combined,
+            ]
+            label = "cli:codex-mini"
+        else:
+            bin_path = shutil.which("agy")
+            if not bin_path:
+                continue
+            agy_model = _pick_fast_agy_model(data_dir)
+            cmd = [
+                bin_path,
+                "--model",
+                agy_model,
+                "--output-format",
+                "text",
+                "--disable-slash-commands",
+                "-p",
+                combined,
+            ]
+            label = f"cli:agy:{agy_model}"
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                **kwargs,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parsed = _extract_json_object(proc.stdout)
+                if parsed and isinstance(parsed.get("moves"), list):
+                    return parsed, label
+            last_reason = f"{label}:rc={proc.returncode}"
+        except Exception as exc:
+            last_reason = f"{label}:{exc}"
+            continue
+
+    return None, last_reason
+
+
 def _build_compact_cluster_prompt(
     snap: dict[str, Any],
     anchor_ref: str,
@@ -348,8 +486,9 @@ def smart_preview_tab_suggestion(
     suggestion_id: str | None = None,
     board: Any = None,
     data_dir: Path | None = None,
+    preferred_provider: str | None = None,
 ) -> dict[str, Any]:
-    """Run Smart Tab (single-shot fast LLM + collision verification) and enter Stage-1 Preview."""
+    """Run Smart Tab (single-shot fast LLM via BYOK API or fast CLI + collision verification) into Stage-1 Preview."""
     t0 = time.perf_counter()
     if board is None:
         _, board = connect()
@@ -397,6 +536,17 @@ def smart_preview_tab_suggestion(
 
     prompt = _build_compact_cluster_prompt(snap, anchor_ref, part_refs, seed_moves)
     llm_obj, llm_source = _call_fast_llm_json(prompt, data_dir=data_dir)
+    if not (llm_obj and isinstance(llm_obj.get("moves"), list) and llm_obj["moves"]):
+        cli_obj, cli_source = _call_fast_cli_json(
+            prompt,
+            preferred_provider=preferred_provider,
+            data_dir=data_dir,
+        )
+        if cli_obj and isinstance(cli_obj.get("moves"), list) and cli_obj["moves"]:
+            llm_obj = cli_obj
+            llm_source = cli_source
+        elif llm_source in ("no_api_key", "no_config"):
+            llm_source = cli_source
     used_llm = False
     if llm_obj and isinstance(llm_obj.get("moves"), list) and llm_obj["moves"]:
         validated = _validate_and_fix_llm_moves(snap, anchor_ref, seed_moves, llm_obj["moves"])

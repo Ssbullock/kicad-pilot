@@ -2970,30 +2970,31 @@ def autoroute_nets(
                     str(n): float(w)
                     for n, w in zip(eff_power_nets or [], eff_power_widths or [])
                 }
-                s_res = route_nets_via_session(
-                    in_pcb,
-                    resolved_cli_nets,
-                    layers=eff_layers,
-                    track_width_mm=eff_width,
-                    clearance_mm=route_clearance,
-                    via_size_mm=eff_via_size,
-                    via_drill_mm=eff_via_drill,
-                    grid_step_mm=grid_step_mm,
-                    via_cost=via_cost,
-                    rip_existing=rip_existing,
-                    net_widths=pw_map,
-                    soft_penalty_zones=soft_zones,
-                    per_net_soft_penalty_zones=eff_per_net_zones or None,
-                    bundle_buses=bool(bundle_buses or bus),
-                    no_via_in_smd_pad=not bool(allow_via_in_pad),
-                    neckdown_radius_mm=0.8,
-                    cleanup=True,
-                    layer_costs=eff_layer_costs,
-                    pad_subsets=pad_subsets,
-                    negotiate=negotiate,
-                    stage2_soft_penalty_zones=stage2_soft_zones,
-                    stage2_retry_failed=True,
-                )
+                with contextlib.redirect_stdout(io.StringIO()):
+                    s_res = route_nets_via_session(
+                        in_pcb,
+                        resolved_cli_nets,
+                        layers=eff_layers,
+                        track_width_mm=eff_width,
+                        clearance_mm=route_clearance,
+                        via_size_mm=eff_via_size,
+                        via_drill_mm=eff_via_drill,
+                        grid_step_mm=grid_step_mm,
+                        via_cost=via_cost,
+                        rip_existing=rip_existing,
+                        net_widths=pw_map,
+                        soft_penalty_zones=soft_zones,
+                        per_net_soft_penalty_zones=eff_per_net_zones or None,
+                        bundle_buses=bool(bundle_buses or bus),
+                        no_via_in_smd_pad=not bool(allow_via_in_pad),
+                        neckdown_radius_mm=0.8,
+                        cleanup=True,
+                        layer_costs=eff_layer_costs,
+                        pad_subsets=pad_subsets,
+                        negotiate=negotiate,
+                        stage2_soft_penalty_zones=stage2_soft_zones,
+                        stage2_retry_failed=True,
+                    )
                 session_routed_nets = list(s_res.get("routed") or [])
                 session_failed = list(s_res.get("failed") or [])
                 session_frontier_diags = dict(s_res.get("diagnostics") or {})
@@ -3036,17 +3037,21 @@ def autoroute_nets(
                         )
                     )
 
-                if not session_failed:
+                if (not session_failed) or (fast and not allow_blocker_shove and not allow_escalation):
                     used_session_only = True
                     route_engine = "router_session"
-                    route_summary = {"failed": 0, "failed_nets": [], "failed_single": []}
+                    route_summary = {
+                        "failed": len(session_failed),
+                        "failed_nets": list(session_failed),
+                        "failed_single": list(session_failed),
+                    }
                     proc = subprocess.CompletedProcess(
                         ["RouterSession"],
                         returncode=0,
                         stdout=(
                             f"RouterSession v0.25 routed {len(session_routed_nets)}/{len(resolved_cli_nets)} nets "
                             f"in {s_res.get('elapsed_ms', 0)}ms (cache_hit={s_res.get('session_cache_hit')}, "
-                            f"soft_zones={session_soft_zones_count})"
+                            f"soft_zones={session_soft_zones_count}, failed={len(session_failed)})"
                         ),
                         stderr="",
                     )
@@ -4155,32 +4160,79 @@ def autoroute_diff_pairs(
                 dp_pair_input = sorted(matched_diff_nets) if matched_diff_nets else list(net_patterns)
                 dp_min_pitch = _min_target_pad_pitch_mm(board, matched_diff_nets) if matched_diff_nets else None
                 dp_grid_step = 0.05 if (dp_min_pitch is not None and dp_min_pitch <= 0.85) else 0.1
-                dp_res = route_diff_pairs_via_session(
-                    in_pcb,
-                    dp_pair_input,
-                    layers=eff_layers,
-                    track_width_mm=eff_width,
-                    diff_pair_gap_mm=eff_gap,
-                    clearance_mm=route_clearance,
-                    via_size_mm=eff_via_size,
-                    via_drill_mm=eff_via_drill,
-                    grid_step_mm=dp_grid_step,
-                    via_cost=via_cost,
-                    turn_cost=turn_cost,
-                    same_net_pad_clearance_mm=same_net_pad_clearance_mm,
-                    rip_existing=rip_existing,
-                    soft_penalty_zones=dp_soft_zones,
-                    per_net_soft_penalty_zones=per_net_emi_zones or None,
-                    no_via_in_smd_pad=True,
-                )
+                with contextlib.redirect_stdout(io.StringIO()):
+                    dp_res = route_diff_pairs_via_session(
+                        in_pcb,
+                        dp_pair_input,
+                        layers=eff_layers,
+                        track_width_mm=eff_width,
+                        diff_pair_gap_mm=eff_gap,
+                        clearance_mm=route_clearance,
+                        via_size_mm=eff_via_size,
+                        via_drill_mm=eff_via_drill,
+                        grid_step_mm=dp_grid_step,
+                        via_cost=via_cost,
+                        turn_cost=turn_cost,
+                        same_net_pad_clearance_mm=same_net_pad_clearance_mm,
+                        rip_existing=rip_existing,
+                        soft_penalty_zones=dp_soft_zones,
+                        per_net_soft_penalty_zones=per_net_emi_zones or None,
+                        no_via_in_smd_pad=True,
+                    )
                 dp_routed_pairs = list(dp_res.get("routed") or [])
                 dp_routed_nets = list(dp_res.get("routed_nets") or [])
                 dp_failed_pairs = list(dp_res.get("failed") or [])
-                dp_session_failed_pairs = list(dp_failed_pairs)
-                dp_session_diags = dict(dp_res.get("diagnostics") or {})
+                dp_segs_all = list(dp_res.get("segments") or [])
+                dp_vias_all = list(dp_res.get("vias") or [])
                 dp_skew_mm = dict(dp_res.get("skew_mm") or {})
+                dp_session_diags = dict(dp_res.get("diagnostics") or {})
 
-                if dp_routed_pairs and not dp_failed_pairs:
+                # Fast Stage-2 in-process retry with magnetic-only soft zones when full body keepouts blocked a pair
+                if dp_failed_pairs and dp_soft_zones and body_infos:
+                    mag_soft = build_soft_penalty_zones_from_body_infos(body_infos, eff_layers, tiers=("magnetic",))
+                    if len(mag_soft) < len(dp_soft_zones):
+                        retry_in = in_pcb
+                        if dp_segs_all or dp_vias_all:
+                            st_p = in_pcb.parent / f"dp_s1_{in_pcb.name}"
+                            if _write_session_copper_to_pcb(in_pcb, st_p, dp_segs_all, dp_vias_all, eff_layers):
+                                retry_in = st_p
+                        retry_nets = [
+                            n for n in dp_pair_input
+                            if any(n.lower().startswith(fp.lower()) for fp in dp_failed_pairs)
+                        ] or [f"{fp}*" for fp in dp_failed_pairs]
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            dp_res2 = route_diff_pairs_via_session(
+                                retry_in,
+                                retry_nets,
+                                layers=eff_layers,
+                                track_width_mm=eff_width,
+                                diff_pair_gap_mm=eff_gap,
+                                clearance_mm=route_clearance,
+                                via_size_mm=eff_via_size,
+                                via_drill_mm=eff_via_drill,
+                                grid_step_mm=dp_grid_step,
+                                via_cost=via_cost,
+                                turn_cost=turn_cost,
+                                same_net_pad_clearance_mm=same_net_pad_clearance_mm,
+                                rip_existing=rip_existing,
+                                soft_penalty_zones=mag_soft,
+                                per_net_soft_penalty_zones=per_net_emi_zones or None,
+                                no_via_in_smd_pad=True,
+                            )
+                        r2_pairs = list(dp_res2.get("routed") or [])
+                        if r2_pairs:
+                            keepouts_relaxed = True
+                            dp_routed_pairs.extend(p for p in r2_pairs if p not in dp_routed_pairs)
+                            dp_routed_nets.extend(n for n in (dp_res2.get("routed_nets") or []) if n not in dp_routed_nets)
+                            dp_segs_all.extend(dp_res2.get("segments") or [])
+                            dp_vias_all.extend(dp_res2.get("vias") or [])
+                            dp_skew_mm.update(dp_res2.get("skew_mm") or {})
+                        dp_failed_pairs = list(dp_res2.get("failed") or [])
+                        dp_session_diags.update(dp_res2.get("diagnostics") or {})
+
+                dp_session_failed_pairs = list(dp_failed_pairs)
+
+                if (dp_routed_pairs and not dp_failed_pairs) or (fast and not allow_escalation):
                     routed_low = {n.lower() for n in dp_routed_nets}
                     session_dp_after_segs = [
                         s for s in before_segs
@@ -4190,7 +4242,7 @@ def autoroute_diff_pairs(
                         v for v in before_vias
                         if not (rip_existing and v[0].lower() in routed_low)
                     ]
-                    for seg in dp_res.get("segments") or []:
+                    for seg in dp_segs_all:
                         session_dp_after_segs.append(
                             _canonical_seg_tuple(
                                 str(seg["net"]),
@@ -4202,7 +4254,7 @@ def autoroute_diff_pairs(
                                 float(seg["end_mm"][1]),
                             )
                         )
-                    for via in dp_res.get("vias") or []:
+                    for via in dp_vias_all:
                         session_dp_after_vias.append(
                             _canonical_via_tuple(
                                 str(via["net"]),
@@ -4212,9 +4264,10 @@ def autoroute_diff_pairs(
                                 float(via["drill_mm"]),
                             )
                         )
-                    if _write_session_copper_to_pcb(
-                        in_pcb, out_pcb, dp_res.get("segments") or [], dp_res.get("vias") or [], eff_layers
-                    ):
+                    wrote_ok = (not dp_segs_all and not dp_vias_all) or _write_session_copper_to_pcb(
+                        in_pcb, out_pcb, dp_segs_all, dp_vias_all, eff_layers
+                    )
+                    if wrote_ok:
                         used_dp_session_only = True
                         dp_engine = "router_session_diff"
                         proc = subprocess.CompletedProcess(
@@ -4222,17 +4275,17 @@ def autoroute_diff_pairs(
                             returncode=0,
                             stdout=(
                                 f"RouterSession routed {len(dp_routed_pairs)} diff pair(s) in "
-                                f"{dp_res.get('elapsed_ms', 0)}ms (skew_mm={dp_skew_mm})"
+                                f"{dp_res.get('elapsed_ms', 0)}ms (skew_mm={dp_skew_mm}, failed={len(dp_failed_pairs)})"
                             ),
                             stderr="",
                         )
                         _tick("route", t0)
                 elif dp_routed_pairs and dp_failed_pairs:
-                    # Partial success: stage routed pair copper and let route_diff.py retry only failed pairs
+                    # Partial success (non-fast mode): stage routed pair copper and let route_diff.py retry only failed pairs
                     dp_engine = "router_session_diff+route_diff_py_fallback"
                     staged_path = in_pcb.parent / f"dp_session_staged_{in_pcb.name}"
                     if _write_session_copper_to_pcb(
-                        in_pcb, staged_path, dp_res.get("segments") or [], dp_res.get("vias") or [], eff_layers
+                        in_pcb, staged_path, dp_segs_all, dp_vias_all, eff_layers
                     ):
                         staged_in_pcb = staged_path
                         fallback_patterns = [f"{p}*" for p in dp_failed_pairs]
@@ -4447,7 +4500,7 @@ def autoroute_diff_pairs(
     failed_pairs = list(diff_summary.get("failed_diff_pairs", []) or [])
     partial_pairs = list(diff_summary.get("partial_diff_pairs", []) or [])
     incomplete_pairs = list(diff_summary.get("member_incomplete_pairs", []) or [])
-    if not failed_pairs and dp_session_failed_pairs and not used_dp_session_only and segs_added == 0:
+    if not failed_pairs and dp_session_failed_pairs and (used_dp_session_only or segs_added == 0):
         failed_pairs = list(dp_session_failed_pairs)
 
     any_dp_failed = bool(
@@ -4508,6 +4561,7 @@ def autoroute_diff_pairs(
         "vias_added": vias_added,
         "skew_mm": dp_skew_mm,
         "failed_pairs": failed_pairs,
+        "failed_count": len(failed_pairs),
         "body_keepouts": dp_body_ko,
         "elapsed_s": _elapsed(),
         "undoable": True,

@@ -2254,8 +2254,8 @@
       </div>
       <div id="ghostBannerActions" class="ghost-banner-actions">
         <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Next Tab step (Preview → Place → Route)"><span id="ghostAcceptLabel">Preview</span><span class="ghost-kbd">Tab</span></button>
-        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart layout (Space + Tab or Cmd/Ctrl+.)"><span>Smart</span><span class="ghost-kbd">Space+Tab</span></button>
-        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" title="Duplicate repeated channel (Tab + D)"><span>Duplicate</span><span class="ghost-kbd">Tab+D</span></button>
+        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart layout (Shift + Tab or Cmd/Ctrl+.)"><span>Smart</span><span class="ghost-kbd">Shift+Tab</span></button>
+        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" title="Duplicate repeated channel (Space + Tab)"><span>Duplicate</span><span class="ghost-kbd">Space+Tab</span></button>
       </div>
     </div>
     <div id="composerBox" class="composer">
@@ -2265,7 +2265,7 @@
       <input id="fileInput" type="file" accept="image/*" multiple style="display:none;" />
       <div class="composer-bar">
         <div class="composer-left">
-          <button id="modeToggleBtn" class="mode-toggle" title="Toggle Plan Mode (Shift+Tab) — read-only board planning">
+          <button id="modeToggleBtn" class="mode-toggle" title="Toggle Plan Mode (Alt+P) — read-only board planning">
             <span class="mode-dot"></span><span id="modeToggleLabel">Agent</span>
           </button>
           <button id="agentTrigger" class="agent-trigger" title="Switch model or effort" aria-haspopup="dialog" aria-expanded="false">
@@ -4673,7 +4673,7 @@ promptEl.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); insertMention(state.mentionMatches[state.mentionIndex]); return; }
     if (e.key === 'Escape') { e.preventDefault(); closeMentionMenu(); return; }
   }
-  if (e.key === 'Tab' && e.shiftKey) {
+  if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && String(e.key || '').toLowerCase() === 'p') {
     e.preventDefault();
     setChatMode(state.mode === 'plan' ? 'agent' : 'plan', true);
     return;
@@ -4682,24 +4682,13 @@ promptEl.addEventListener('keydown', (e) => {
     if (e.code === 'Space' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       state.spaceDown = true;
     }
-    if (String(e.key || '').toLowerCase() === 'd' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      state.dDown = true;
-      if (state.tabDown) {
-        e.preventDefault();
-        state.dDown = false;
-        runDuplicateTab();
-        return;
-      }
-    }
-    if (e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      state.tabDown = true;
-      if (state.dDown) {
-        state.dDown = false;
-        runDuplicateTab();
+      if (e.shiftKey) {
+        runSmartTab();
       } else if (state.spaceDown) {
         state.spaceDown = false;
-        runSmartTab();
+        runDuplicateTab();
       } else {
         acceptGhostSuggestion();
       }
@@ -4765,10 +4754,8 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('keyup', (e) => {
   if (e.code === 'Space') state.spaceDown = false;
-  if (String(e.key || '').toLowerCase() === 'd') state.dDown = false;
-  if (e.key === 'Tab') state.tabDown = false;
 });
-window.addEventListener('blur', () => { state.spaceDown = false; state.dDown = false; state.tabDown = false; });
+window.addEventListener('blur', () => { state.spaceDown = false; });
 
 document.addEventListener('keydown', (e) => {
   const activeTag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
@@ -4776,16 +4763,10 @@ document.addEventListener('keydown', (e) => {
   if (e.code === 'Space' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
     if (!inTextNow && !state.cmdkOpen) state.spaceDown = true;
   }
-  if (String(e.key || '').toLowerCase() === 'd' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
-    if (!inTextNow && !state.cmdkOpen) {
-      state.dDown = true;
-      if (state.tabDown && state.ghostTabEnabled) {
-        e.preventDefault();
-        state.dDown = false;
-        runDuplicateTab();
-        return;
-      }
-    }
+  if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && String(e.key || '').toLowerCase() === 'p') {
+    e.preventDefault();
+    setChatMode(state.mode === 'plan' ? 'agent' : 'plan', true);
+    return;
   }
   if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && String(e.key || '').toLowerCase() === 'k') {
     e.preventDefault();
@@ -4793,9 +4774,9 @@ document.addEventListener('keydown', (e) => {
     else openCmdkOverlay();
     return;
   }
-  const isPlainTab = e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
+  const isTabKey = e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey;
   const isSmartCmdDot = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === '.';
-  if (isPlainTab || isSmartCmdDot) {
+  if (isTabKey || isSmartCmdDot) {
     const apiModalOpen = document.getElementById('apiSettingsModal')?.classList.contains('visible');
     const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
     const inOtherInput = (tag === 'input' || tag === 'textarea' || tag === 'select') && document.activeElement !== promptEl;
@@ -4808,13 +4789,11 @@ document.addEventListener('keydown', (e) => {
       state.ghostTabEnabled
     ) {
       e.preventDefault();
-      if (isPlainTab) state.tabDown = true;
-      if (isPlainTab && state.dDown) {
-        state.dDown = false;
-        runDuplicateTab();
-      } else if (isSmartCmdDot || state.spaceDown) {
-        state.spaceDown = false;
+      if (isSmartCmdDot || (isTabKey && e.shiftKey)) {
         runSmartTab();
+      } else if (isTabKey && state.spaceDown) {
+        state.spaceDown = false;
+        runDuplicateTab();
       } else {
         acceptGhostSuggestion();
       }

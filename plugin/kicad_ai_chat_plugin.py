@@ -1403,8 +1403,11 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(_open_cmdk_dialog, self._owner_frame, None)
                 return
 
-            # Tab Assist: plain Tab (Preview->Place->Route) and Smart Tab (hold Space + Tab, or Cmd/Ctrl+.)
-            # Leaves KiCad's Ctrl+Tab layer switcher completely untouched!
+            # Tab Assist:
+            # - Plain Tab: Preview -> Place -> Route
+            # - Shift+Tab: Smart Tab (fast LLM layout + zero-overlap polish)
+            # - Space+Tab: Duplicate repeated channel
+            # Leaves KiCad's Ctrl+Tab layer switcher and plain D (Drag) completely untouched!
             if (
                 self._editor == "pcb"
                 and self._ghost_enabled
@@ -1418,41 +1421,22 @@ class AIChatWebPanel(wx.Panel):
                 # Deduplicate when both owner frame and wx.GetApp() see the same keypress
                 if code == self._last_char_hook_key[0] and (now_ts - self._last_char_hook_key[1]) < 0.06:
                     return
-                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown() and not is_ctrl:
+                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.AltDown() and not is_ctrl:
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
-                    d_held = False
-                    space_held = False
-                    try:
-                        d_held = bool(wx.GetKeyState(ord("D")))
-                        space_held = bool(wx.GetKeyState(wx.WXK_SPACE))
-                    except Exception:
-                        d_held = False
-                        space_held = False
-                    if d_held:
-                        self._run_duplicate_tab(live_refs)
-                    elif space_held:
+                    if evt.ShiftDown():
                         self._run_smart_tab(live_refs)
                     else:
-                        self._accept_active_ghost(live_refs)
+                        space_held = False
+                        try:
+                            space_held = bool(wx.GetKeyState(wx.WXK_SPACE))
+                        except Exception:
+                            space_held = False
+                        if space_held:
+                            self._run_duplicate_tab(live_refs)
+                        else:
+                            self._accept_active_ghost(live_refs)
                     return
-                if (
-                    code in (ord("D"), ord("d"))
-                    and not evt.CmdDown()
-                    and not evt.ShiftDown()
-                    and not evt.AltDown()
-                    and not is_ctrl
-                ):
-                    tab_held = False
-                    try:
-                        tab_held = bool(wx.GetKeyState(wx.WXK_TAB))
-                    except Exception:
-                        tab_held = False
-                    if tab_held:
-                        self._last_char_hook_key = (code, now_ts)
-                        live_refs = _get_live_selected_refs()
-                        self._run_duplicate_tab(live_refs)
-                        return
                 is_cmd_dot = code == ord(".") and evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown()
                 if is_cmd_dot:
                     self._last_char_hook_key = (code, now_ts)

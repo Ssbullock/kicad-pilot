@@ -2227,6 +2227,14 @@ KICAD_SYSTEM_PREAMBLE = (
     "the user is looking directly at live KiCad."
 )
 
+KICAD_FOLLOWUP_REMINDER = (
+    "[KiCad Pilot Rules] Fast path: use MCP tools directly — NO `update_steps`/checklists and NO "
+    "`run_command`/python scripts for subcircuit edits; batch nets with `autoroute(..., fast=True)`. "
+    "Final reply: 3–5 crisp bullets naming clickable component refs (`R6`, `D4`) and nets (`USBD+`) only. "
+    "STRICTLY FORBIDDEN in your reply: raw `(x, y)` coordinates, `mm` placement positions, rotation angles "
+    "(unless explicitly asked), or `.renders/*.png` filenames."
+)
+
 _MAX_CUSTOM_RULES_CHARS = 4096
 
 
@@ -2328,7 +2336,8 @@ async def _stream_agy(
         cmd.extend(["--sandbox", "--settings", agy_settings])
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     if agy_cid:
-        cmd.extend(["--conversation", agy_cid, "-p", prompt_text])
+        rem = system_preamble if system_preamble is not None else KICAD_FOLLOWUP_REMINDER
+        cmd.extend(["--conversation", agy_cid, "-p", f"{rem}\n\nUser: {prompt_text}"])
     else:
         pre = system_preamble if system_preamble is not None else _build_system_preamble(work_cwd)
         cmd.extend(["-p", f"{pre}\n\nUser: {prompt_text}"])
@@ -2531,7 +2540,8 @@ async def _stream_claude(
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     sess_id = convo.get("claude_session_id")
     if sess_id:
-        cmd.extend(["--resume", sess_id, "--", prompt_text])
+        rem = system_preamble if system_preamble is not None else KICAD_FOLLOWUP_REMINDER
+        cmd.extend(["--resume", sess_id, "--", f"{rem}\n\nUser: {prompt_text}"])
     else:
         pre = system_preamble if system_preamble is not None else _build_system_preamble(work_cwd)
         cmd.extend(["--append-system-prompt", pre, "--", prompt_text])
@@ -2652,9 +2662,10 @@ async def _stream_codex(
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     thread_id = convo.get("codex_thread_id")
     pre = system_preamble if system_preamble is not None else _build_system_preamble(work_cwd)
+    rem = system_preamble if system_preamble is not None else KICAD_FOLLOWUP_REMINDER
     cmd = _codex_argv(
         CODEX_BIN,
-        prompt_text if thread_id else f"{pre}\n\nUser: {prompt_text}",
+        f"{rem}\n\nUser: {prompt_text}" if thread_id else f"{pre}\n\nUser: {prompt_text}",
         model_id, effort, thread_id, ALLOW_UNSAFE_PERMISSIONS,
     )
     try:

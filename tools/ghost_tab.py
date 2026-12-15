@@ -1107,11 +1107,97 @@ _DIFF_PAIR_SUFFIXES: tuple[tuple[str, str], ...] = (
 )
 
 
-def _split_diff_pairs(net_names: Iterable[str]) -> tuple[list[tuple[str, str, str]], list[str]]:
-    """Split `net_names` into `(diff_pairs, single_ended)`.
+_DIFF_PAIR_BLOCKLIST_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(DOSING|PUMP|MOTOR|MOT|SOLENOID|VALVE|LED|BAT|BATT|PWR|VCC|VDD|"
+    r"PH|EC|TEMP|RELAY|HEATER|FAN|SPK|BUZZ|SENSE|PROBE|SHUNT)(?:[^A-Z0-9]|$)",
+    re.IGNORECASE,
+)
+_DIFF_PAIR_ALLOW_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(USB\w*|USBD\w*|CAN\w*|RS485\w*|RS422\w*|LVDS\w*|ETH\w*|MDI\w*|"
+    r"HDMI\w*|MIPI\w*|PCIE\w*|SATA\w*|DSI\w*|CSI\w*|SERDES\w*|DIFF\w*|PAIR\w*|"
+    r"TMDS\w*|SGMII\w*|LAN\w*|PHY\w*|AUX\w*|TX\d*|RX\d*|CLK\d*|D)(?:[^A-Z0-9]|$)",
+    re.IGNORECASE,
+)
 
-    Each diff pair entry is `(glob_pattern, pos_net, neg_net)` e.g. `('/USB*', '/USB+', '/USB-')`,
-    `('USBD*', 'USBD+', 'USBD-')`, `('CAN_*', 'CAN_H', 'CAN_L')`.
+
+def _pair_endpoints_are_coupled(
+    pos_net: str,
+    neg_net: str,
+    fp_meta: dict[str, dict[str, Any]] | None,
+) -> bool:
+    """Physical topology guard: a real differential pair shares at least one common component with
+    adjacent pads (<= 6.5 mm) and any non-shared endpoints must be symmetric 2-pin mates (<= 6.5 mm),
+    NEVER unrelated channels 30 mm apart like Q3/R9 vs Q4/R10."""
+    if not fp_meta:
+        return True
+    pos_pads_by_ref: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    neg_pads_by_ref: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for ref, m in fp_meta.items():
+        if m.get("is_mech"):
+            continue
+        for p in m.get("pads") or ():
+            pn = p.get("net")
+            if pn == pos_net:
+                pos_pads_by_ref[ref].append((float(p["x_mm"]), float(p["y_mm"])))
+            elif pn == neg_net:
+                neg_pads_by_ref[ref].append((float(p["x_mm"]), float(p["y_mm"])))
+
+    pos_refs = set(pos_pads_by_ref.keys())
+    neg_refs = set(neg_pads_by_ref.keys())
+    common = pos_refs & neg_refs
+    if not common:
+        return False
+
+    # At least one common IC/connector must have pos/neg pads within 6.5 mm of each other
+    has_adjacent_common = False
+    for cref in common:
+        dmin = min(
+            math.hypot(px - nx, py - ny)
+            for px, py in pos_pads_by_ref[cref]
+            for nx, ny in neg_pads_by_ref[cref]
+        )
+        if dmin <= 6.5:
+            has_adjacent_common = True
+            break
+    if not has_adjacent_common:
+        return False
+
+    # Any non-common endpoints must be symmetric paired passives (e.g. R5 & R6) within 6.5 mm of each other
+    pos_only = pos_refs - common
+    neg_only = neg_refs - common
+    if not pos_only and not neg_only:
+        return True
+    if len(pos_only) != len(neg_only):
+        return False
+    for pr in pos_only:
+        pm = fp_meta[pr]
+        if len(pm.get("pads") or ()) > 3:
+            return False
+        pfx = _ref_prefix(pr)
+        # Must find a same-prefix mate in neg_only within 6.5 mm (or both still off-board)
+        mates = [
+            nr
+            for nr in neg_only
+            if _ref_prefix(nr) == pfx
+            and (
+                (pm.get("is_offboard") and fp_meta[nr].get("is_offboard"))
+                or math.hypot(pm["x_mm"] - fp_meta[nr]["x_mm"], pm["y_mm"] - fp_meta[nr]["y_mm"]) <= 6.5
+            )
+        ]
+        if not mates:
+            return False
+    return True
+
+
+def _split_diff_pairs(
+    net_names: Iterable[str],
+    *,
+    fp_meta: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Split `net_names` into `(diff_pairs, single_ended)` with strict signal + topology filtering.
+
+    Prevents unrelated `+`/`-` control/sensor/pump nets (e.g. `Dosing_PH+`/`Dosing_PH-`, `EC+`/`EC-`)
+    from ever being misrouted as coupled high-speed differential pairs!
     """
     nets = [str(n).strip() for n in net_names if str(n).strip()]
     by_upper = {n.upper(): n for n in nets}
@@ -1126,12 +1212,19 @@ def _split_diff_pairs(net_names: Iterable[str]) -> tuple[list[tuple[str, str, st
             if len(nu) <= len(pos_suf) or not nu.endswith(pos_suf):
                 continue
             base_u = nu[: -len(pos_suf)]
-            # Skip power rails like +5V / +3.3V / +12V (base must contain a letter)
-            if not any(ch.isalpha() for ch in base_u) or is_power_net(n):
+            base_clean = base_u.strip("/_ -")
+            # Skip power rails (+5V/+12V) and non-differential actuators/sensors (Dosing_PH+, EC+, Motor+, etc.)
+            if not any(ch.isalpha() for ch in base_clean) or is_power_net(n):
+                continue
+            if _DIFF_PAIR_BLOCKLIST_RE.search(base_clean):
+                continue
+            if not _DIFF_PAIR_ALLOW_RE.search(base_clean):
                 continue
             mate_u = base_u + neg_suf
             mate = by_upper.get(mate_u)
             if mate and mate != n and mate not in used:
+                if not _pair_endpoints_are_coupled(n, mate, fp_meta):
+                    continue
                 base_orig = n[: len(n) - len(pos_suf)]
                 pairs.append((f"{base_orig}*", n, mate))
                 used.add(n)
@@ -1774,7 +1867,7 @@ def _detect_passive_autocomplete(
     # Diff-pair matched series passive alignment (e.g. R5 & R6 on USBD- / USBD+ coming out of D4):
     # align identical 2-pin pair resistors side-by-side at matching rotation facing their parent pins!
     all_working_nets = [n for ref in working for n in fp_meta[ref]["nets"] if not is_gnd_net(n)]
-    dp_list, _ = _split_diff_pairs(all_working_nets)
+    dp_list, _ = _split_diff_pairs(all_working_nets, fp_meta=fp_meta)
     for _pat, p_net, n_net in dp_list:
         p_refs = [r for r in working if p_net in fp_meta[r]["nets"] and len(fp_meta[r]["pads"]) == 2]
         n_refs = [r for r in working if n_net in fp_meta[r]["nets"] and len(fp_meta[r]["pads"]) == 2]
@@ -2049,8 +2142,13 @@ def _cluster_net_is_fully_routed(
     return all(_find(pi) == root0 for pi in range(1, n_pads))
 
 
-def _format_route_summary(scope_label: str, nets: list[str]) -> str:
-    dps, singles = _split_diff_pairs(nets)
+def _format_route_summary(
+    scope_label: str,
+    nets: list[str],
+    *,
+    fp_meta: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    dps, singles = _split_diff_pairs(nets, fp_meta=fp_meta)
     parts: list[str] = []
     if dps:
         dp_w = "diff pair" if len(dps) == 1 else "diff pairs"
@@ -2113,7 +2211,7 @@ def _detect_multiselect_route_ready(
     sel_preview = ", ".join(sel_onboard[:4])
     if len(sel_onboard) > 4:
         sel_preview += f", +{len(sel_onboard) - 4}"
-    summary = _format_route_summary(f"between {sel_preview}", unrouted_nets)
+    summary = _format_route_summary(f"between {sel_preview}", unrouted_nets, fp_meta=fp_meta)
 
     return {
         "kind": "multiselect_route",
@@ -2215,7 +2313,7 @@ def _detect_cluster_route_ready(
         return None
 
     neighbor_parts = sorted(participating_parts - {anchor_ref}, key=_ref_sort_key)
-    summary = _format_route_summary(f"around {anchor_ref}", unrouted_nets)
+    summary = _format_route_summary(f"around {anchor_ref}", unrouted_nets, fp_meta=fp_meta)
 
     return {
         "kind": "cluster_route_ready",
@@ -2727,7 +2825,8 @@ def _route_local_nets_detailed(
     errors: list[str] = []
     engines: list[str] = []
 
-    diff_pairs, single_nets = _split_diff_pairs(local_nets)
+    snap_for_dp = _extract_board_snapshot(board)
+    diff_pairs, single_nets = _split_diff_pairs(local_nets, fp_meta=snap_for_dp.get("fp_meta"))
 
     # 1) Route differential pairs FIRST as coupled Dubins pairs (only when all pads of the pair are on-board)
     for dp_pat, p_net, n_net in diff_pairs:

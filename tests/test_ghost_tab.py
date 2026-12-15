@@ -1142,9 +1142,11 @@ def test_multiselect_routes_selected_components_and_diff_pairs_first(monkeypatch
     """Multi-selecting >= 2 on-board parts routes strictly their shared nets, using autoroute_diff_pairs for diff pairs."""
     import tools.autoroute as autoroute_mod
 
-    pairs, singles = ghost_tab._split_diff_pairs(["/USB+", "/USB-", "USBD+", "USBD-", "CAN_H", "CAN_L", "+5V", "CC1"])
+    pairs, singles = ghost_tab._split_diff_pairs(
+        ["/USB+", "/USB-", "USBD+", "USBD-", "CAN_H", "CAN_L", "+5V", "CC1", "Dosing_PH+", "Dosing_PH-", "EC+", "EC-", "G_EC+", "G_EC-"]
+    )
     assert len(pairs) == 3
-    assert set(singles) == {"+5V", "CC1"}
+    assert set(singles) == {"+5V", "CC1", "Dosing_PH+", "Dosing_PH-", "EC+", "EC-", "G_EC+", "G_EC-"}
 
     board = _MockBoard(width_mm=80.0, height_mm=60.0)
     j2, j2_bb = _make_fp(

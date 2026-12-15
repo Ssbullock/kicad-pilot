@@ -3006,54 +3006,78 @@ def _route_local_nets_detailed(
         except Exception:
             single_nets.extend([p_net, n_net])
 
-    # 2) Route remaining single-ended nets via in-process Rust A* with cluster pad_subsets
+    # 2) Route remaining single-ended nets via in-process Rust A* with cluster pad_subsets.
+    #    Split into two fast waves when mixed: tight local signal nets FIRST, wider/power nets SECOND,
+    #    so wide power traces never build a copper wall trapping short adjacent IC/passive signal ties!
     if single_nets:
-        se_subsets = {n: pad_subsets[n] for n in single_nets if n in pad_subsets}
+        signal_wave: list[str] = []
+        wide_wave: list[str] = []
+        try:
+            from tools.design_rules import load_project_rules_dict, resolve_net_rule
+
+            proj_rules = load_project_rules_dict(board)
+        except Exception:
+            proj_rules = None
+        for sn in single_nets:
+            w_mm = 0.2
+            if proj_rules is not None:
+                try:
+                    w_mm = float(resolve_net_rule(proj_rules, sn).get("track_width_mm") or 0.2)
+                except Exception:
+                    w_mm = 0.2
+            if w_mm > 0.35 or is_power_net(sn):
+                wide_wave.append(sn)
+            else:
+                signal_wave.append(sn)
+
+        waves = [w for w in (signal_wave, wide_wave) if w]
         try:
             from tools.autoroute import autoroute_nets
 
-            raw = autoroute_nets(
-                single_nets,
-                fast=True,
-                in_process=True,
-                pad_subsets=se_subsets or None,
-                allow_blocker_shove=False,
-                refill_zones=False,
-                verify_drc=False,
-            )
-            parsed = json.loads(raw)
-            if parsed.get("status") == "ok":
-                se_failed = [str(n) for n in (parsed.get("failed_nets") or parsed.get("failed") or []) if n]
-                failed_set = set(se_failed)
-                failed_list.extend(se_failed)
-                routed_list = parsed.get("routed_nets") or parsed.get("routed")
-                if isinstance(routed_list, list):
-                    se_routed = [str(n) for n in routed_list if n]
-                elif isinstance(routed_list, int):
-                    se_routed = [n for n in single_nets if n not in failed_set][:routed_list]
-                else:
-                    all_nets = [str(n) for n in (parsed.get("nets") or single_nets) if n]
-                    routed_count = int(parsed.get("routed_count") or 0)
-                    se_routed = [n for n in all_nets if n not in failed_set]
-                    if routed_count > 0 and len(se_routed) > routed_count:
-                        se_routed = se_routed[:routed_count]
-                    elif routed_count == 0 and not se_failed:
-                        se_routed = []
-                routed_names.extend(se_routed)
-                tracks_created += int(
-                    parsed.get("segments_added")
-                    or parsed.get("tracks_created")
-                    or parsed.get("segments_created")
-                    or 0
+            for wave_nets in waves:
+                se_subsets = {n: pad_subsets[n] for n in wave_nets if n in pad_subsets}
+                raw = autoroute_nets(
+                    wave_nets,
+                    fast=True,
+                    in_process=True,
+                    pad_subsets=se_subsets or None,
+                    allow_blocker_shove=False,
+                    refill_zones=False,
+                    verify_drc=False,
                 )
-                vias_created += int(parsed.get("vias_added") or parsed.get("vias_created") or 0)
-                if parsed.get("engine"):
-                    engines.append(str(parsed["engine"]))
-            else:
-                failed_list.extend(single_nets)
-                errors.append(str(parsed.get("error") or parsed.get("message") or "Autoroute failed"))
+                parsed = json.loads(raw)
+                if parsed.get("status") == "ok":
+                    se_failed = [str(n) for n in (parsed.get("failed_nets") or parsed.get("failed") or []) if n]
+                    failed_set = set(se_failed)
+                    failed_list.extend(se_failed)
+                    routed_list = parsed.get("routed_nets") or parsed.get("routed")
+                    if isinstance(routed_list, list):
+                        se_routed = [str(n) for n in routed_list if n]
+                    elif isinstance(routed_list, int):
+                        se_routed = [n for n in wave_nets if n not in failed_set][:routed_list]
+                    else:
+                        all_nets = [str(n) for n in (parsed.get("nets") or wave_nets) if n]
+                        routed_count = int(parsed.get("routed_count") or 0)
+                        se_routed = [n for n in all_nets if n not in failed_set]
+                        if routed_count > 0 and len(se_routed) > routed_count:
+                            se_routed = se_routed[:routed_count]
+                        elif routed_count == 0 and not se_failed:
+                            se_routed = []
+                    routed_names.extend(se_routed)
+                    tracks_created += int(
+                        parsed.get("segments_added")
+                        or parsed.get("tracks_created")
+                        or parsed.get("segments_created")
+                        or 0
+                    )
+                    vias_created += int(parsed.get("vias_added") or parsed.get("vias_created") or 0)
+                    if parsed.get("engine"):
+                        engines.append(str(parsed["engine"]))
+                else:
+                    failed_list.extend(wave_nets)
+                    errors.append(str(parsed.get("error") or parsed.get("message") or "Autoroute failed"))
         except Exception as exc:
-            failed_list.extend(single_nets)
+            failed_list.extend(n for n in single_nets if n not in routed_names and n not in failed_list)
             errors.append(str(exc))
 
     res: dict[str, Any] = {

@@ -2244,8 +2244,8 @@
       </div>
       <div id="ghostBannerActions" class="ghost-banner-actions">
         <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Next Tab step (Preview → Place → Route)"><span id="ghostAcceptLabel">Preview</span><span class="ghost-kbd">Tab</span></button>
-        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart layout (Shift + Tab or Cmd/Ctrl+.)"><span>Smart</span><span class="ghost-kbd">Shift+Tab</span></button>
-        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" title="Duplicate repeated channel (Space + Tab)"><span>Duplicate</span><span class="ghost-kbd">Space+Tab</span></button>
+        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart Place / Smart Route (Space + Tab or Cmd/Ctrl+.)"><span id="tabSmartLabel">Smart</span><span class="ghost-kbd">Space+Tab</span></button>
+        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" title="Duplicate repeated channel (Shift + Tab)"><span>Duplicate</span><span class="ghost-kbd">Shift+Tab</span></button>
       </div>
     </div>
     <div id="composerBox" class="composer">
@@ -4675,10 +4675,10 @@ promptEl.addEventListener('keydown', (e) => {
     if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       if (e.shiftKey) {
-        runSmartTab();
+        runDuplicateTab();
       } else if (state.spaceDown) {
         state.spaceDown = false;
-        runDuplicateTab();
+        runSmartTab();
       } else {
         acceptGhostSuggestion();
       }
@@ -4779,10 +4779,10 @@ document.addEventListener('keydown', (e) => {
       state.ghostTabEnabled
     ) {
       e.preventDefault();
-      if (isSmartCmdDot || (isTabKey && e.shiftKey)) {
-        runSmartTab();
-      } else if (isTabKey && state.spaceDown) {
+      if (isSmartCmdDot || (isTabKey && state.spaceDown)) {
         state.spaceDown = false;
+        runSmartTab();
+      } else if (isTabKey && e.shiftKey) {
         runDuplicateTab();
       } else {
         acceptGhostSuggestion();
@@ -5287,6 +5287,7 @@ function renderGhostBanner() {
   const accBtn = document.getElementById('ghostAcceptBtn');
   const accLbl = document.getElementById('ghostAcceptLabel');
   const smartBtn = document.getElementById('tabSmartBtn');
+  const smartLbl = document.getElementById('tabSmartLabel');
   const dupBtn = document.getElementById('tabDupBtn');
   const disBtn = document.getElementById('ghostDismissBtn');
   if (!el || !sumEl) return;
@@ -5321,7 +5322,8 @@ function renderGhostBanner() {
   if (accBtn) accBtn.disabled = false;
   if (smartBtn) {
     smartBtn.disabled = false;
-    smartBtn.style.display = (stage === 'placed') ? 'none' : 'inline-flex';
+    smartBtn.style.display = 'inline-flex';
+    if (smartLbl) smartLbl.textContent = (stage === 'placed') ? 'Smart Route' : 'Smart';
   }
   if (dupBtn) {
     dupBtn.disabled = false;
@@ -5594,12 +5596,17 @@ async function runSmartTab() {
   if (state.ghostAbortCtrl) {
     try { state.ghostAbortCtrl.abort(); } catch (_) {}
   }
-  const g = state.ghostSuggestion;
+  let g = state.ghostSuggestion;
   const refs = activeSelectedRefs();
+  if (g && g.has_suggestion && refs.length) {
+    const clSet = new Set([g.anchor_ref, ...(Array.isArray(g.parts) ? g.parts : [])].filter(Boolean));
+    if (!refs.every(r => clSet.has(r))) g = null;
+  }
   const sid = (g && g.has_suggestion) ? (g.suggestion_id || g.id || null) : null;
   const anchor = (g && g.anchor_ref) || refs[0] || '';
+  const isRoute = Boolean(g && g.stage === 'placed');
 
-  startTabProcessing(`Smart placing${anchor ? ' around ' + anchor : ''}…`);
+  startTabProcessing(`Smart ${isRoute ? 'routing' : 'placing'}${anchor ? ' around ' + anchor : ''}…`);
   try {
     const resp = await fetch('/tab/smart', {
       method: 'POST',
@@ -5607,14 +5614,35 @@ async function runSmartTab() {
       body: JSON.stringify({
         suggestion_id: sid,
         selected_refs: refs.length ? refs : null,
+        conversation_id: state.activeLocalId,
         preferred_provider: state.selectedAgentId || null,
       }),
     });
     const data = await resp.json();
     stopTabProcessing();
     if (!resp.ok || !data || !data.ok) {
-      showHighlightToast((data && data.error) || 'Smart Tab could not place cluster', true);
+      showHighlightToast((data && data.error) || 'Smart Tab unavailable', true);
       renderGhostBanner();
+      return;
+    }
+    if (Array.isArray(data.changes)) {
+      state.changes = data.changes;
+      renderReviewTray();
+    }
+    if (data.action === 'smart_route' || data.stage === 'done') {
+      state.ghostSuggestion = null;
+      renderGhostBanner();
+      const rn = Array.isArray(data.routed_nets) ? data.routed_nets.length : (data.routed || 0);
+      const fn = Array.isArray(data.failed_nets) ? data.failed_nets.length : 0;
+      const tr = data.tracks_created || 0;
+      if (rn > 0 && fn === 0) {
+        showHighlightToast(`Smart routed ${rn} ${rn === 1 ? 'net' : 'nets'} (${tr} segments)`, false);
+      } else if (rn > 0) {
+        showHighlightToast(`Smart routed ${rn} nets (${fn} unrouted — no shorts)`, false);
+      } else {
+        showHighlightToast(data.route_error || 'No cluster nets could be routed cleanly', true);
+      }
+      loadBoardEntities();
       return;
     }
     state.ghostSuggestion = {

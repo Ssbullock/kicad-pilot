@@ -1405,8 +1405,8 @@ class AIChatWebPanel(wx.Panel):
 
             # Tab Assist:
             # - Plain Tab: Preview -> Place -> Route
-            # - Shift+Tab: Smart Tab (fast LLM layout + zero-overlap polish)
-            # - Space+Tab: Duplicate repeated channel
+            # - Space+Tab: Smart Tab (Smart Place before placement, Smart Route when placed!)
+            # - Shift+Tab: Duplicate repeated channel
             # Leaves KiCad's Ctrl+Tab layer switcher and plain D (Drag) completely untouched!
             if (
                 self._editor == "pcb"
@@ -1425,7 +1425,7 @@ class AIChatWebPanel(wx.Panel):
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
                     if evt.ShiftDown():
-                        self._run_smart_tab(live_refs)
+                        self._run_duplicate_tab(live_refs)
                     else:
                         space_held = False
                         try:
@@ -1433,7 +1433,7 @@ class AIChatWebPanel(wx.Panel):
                         except Exception:
                             space_held = False
                         if space_held:
-                            self._run_duplicate_tab(live_refs)
+                            self._run_smart_tab(live_refs)
                         else:
                             self._accept_active_ghost(live_refs)
                     return
@@ -1651,14 +1651,20 @@ class AIChatWebPanel(wx.Panel):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _run_smart_tab(self, selected_refs: list[str] | None = None) -> None:
-        """Trigger Smart Tab (Alt+Tab) single-shot fast LLM layout into Stage-1 Preview."""
+        """Trigger Smart Tab (Space+Tab): Smart Place (before placement) OR Smart Route (when placed)."""
         if self._tab_busy:
             return
         ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
-        sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
         refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
+        if ghost and refs:
+            cl = {str(ghost.get("anchor_ref") or "")} | {str(r) for r in (ghost.get("parts") or [])}
+            cl.discard("")
+            if not set(refs).issubset(cl):
+                ghost = None
+        sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
         anchor = str((ghost or {}).get("anchor_ref") or (refs[0] if refs else ""))
-        busy_msg = f"Smart placing{(' around ' + anchor) if anchor else ''}…"
+        is_route = bool(ghost and ghost.get("stage") == "placed")
+        busy_msg = f"Smart {'routing' if is_route else 'placing'}{(' around ' + anchor) if anchor else ''}…"
         self._tab_busy = True
         wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
         wx.CallAfter(self._push_ghost_to_webview, {"processing": True, "message": busy_msg})
@@ -1668,7 +1674,7 @@ class AIChatWebPanel(wx.Panel):
                 data = _post_json_response(
                     "/tab/smart",
                     {"suggestion_id": sid, "selected_refs": refs or None},
-                    timeout=18.0,
+                    timeout=22.0,
                 )
             finally:
                 self._tab_busy = False
@@ -1677,6 +1683,12 @@ class AIChatWebPanel(wx.Panel):
             if not isinstance(data, dict) or not data.get("ok"):
                 wx.CallAfter(self._push_ghost_to_webview, ghost)
                 wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Smart Tab unavailable")
+                return
+            if data.get("action") == "smart_route" or data.get("stage") == "done":
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+                rn = len(data.get("routed_nets") or [])
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: Smart routed {rn} nets")
                 return
             nxt = {
                 **(ghost or {}),

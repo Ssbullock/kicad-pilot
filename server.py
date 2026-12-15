@@ -4580,7 +4580,7 @@ async def tab_duplicate_endpoint(request: Request) -> JSONResponse:
 
 
 async def tab_smart_endpoint(request: Request) -> JSONResponse:
-    """Smart Tab (Shift+Tab): single-shot fast LLM cluster layout + collision check -> Stage-1 Preview."""
+    """Smart Tab (Space+Tab): single-shot fast LLM Smart Place (before placement) OR Smart Route (when placed)."""
     try:
         body = await request.json()
     except Exception:
@@ -4593,27 +4593,64 @@ async def tab_smart_endpoint(request: Request) -> JSONResponse:
         [str(r).strip() for r in raw_refs if str(r or "").strip()] if isinstance(raw_refs, list) else None
     )
     suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    conversation_id = str(body.get("conversation_id") or "").strip() or None
     preferred_provider = str(body.get("preferred_provider") or "").strip() or None
 
-    _broadcast_event({"type": "tab_status", "busy": True, "action": "smart", "message": "Smart placing cluster…"})
+    # Detect whether active staged suggestion is already placed -> Smart Route instead of Smart Place
+    import tools.ghost_tab as _gt_check
+
+    staged_sugg = _gt_check._ACTIVE_GHOST.get(suggestion_id) if suggestion_id else None
+    if staged_sugg is None:
+        st_pair = _gt_check._find_staged_suggestion()
+        if st_pair is not None:
+            st_cl = {str(st_pair[1].get("anchor_ref") or "")} | {str(r) for r in (st_pair[1].get("parts") or [])}
+            st_cl.discard("")
+            if not refs or set(refs).issubset(st_cl):
+                staged_sugg = st_pair[1]
+    is_route_stage = bool(staged_sugg and staged_sugg.get("stage") == "placed")
+    busy_msg = "Smart routing cluster…" if is_route_stage else "Smart placing cluster…"
+    _broadcast_event({"type": "tab_status", "busy": True, "action": "smart", "message": busy_msg})
+
     async with _turn_lock:
-        def _run_smart() -> tuple[dict[str, Any], Any]:
-            from tools.smart_tab import smart_preview_tab_suggestion
+        def _run_smart() -> tuple[dict[str, Any], Any, dict[str, Any]]:
+            from tools.smart_tab import smart_preview_tab_suggestion, smart_route_tab_suggestion
 
             before_snap = None
             try:
                 before_snap = _capture_board_snapshot()
             except Exception:
                 before_snap = None
-            res = smart_preview_tab_suggestion(
-                selected_refs=refs,
-                suggestion_id=suggestion_id,
-                data_dir=DATA_DIR,
-                preferred_provider=preferred_provider,
-            )
-            return res, before_snap
+            if is_route_stage:
+                res = smart_route_tab_suggestion(
+                    selected_refs=refs,
+                    suggestion_id=suggestion_id,
+                    data_dir=DATA_DIR,
+                    preferred_provider=preferred_provider,
+                )
+            else:
+                res = smart_preview_tab_suggestion(
+                    selected_refs=refs,
+                    suggestion_id=suggestion_id,
+                    data_dir=DATA_DIR,
+                    preferred_provider=preferred_provider,
+                )
+            rev: dict[str, Any] = {}
+            if res.get("ok") and (res.get("action") == "smart_route" or res.get("stage") == "done") and before_snap is not None:
+                try:
+                    after_snap = _capture_board_snapshot()
+                    rev = _compute_revert_payload(before_snap, after_snap)
+                except Exception:
+                    rev = {}
+            return res, before_snap, rev
 
-        res, before_snap = await asyncio.to_thread(_run_smart)
+        try:
+            res, before_snap, rev = await asyncio.to_thread(_run_smart)
+        except Exception as exc:
+            err_msg = f"KiCad not connected: {exc}" if "IPC" in str(exc) else str(exc)
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "smart", "error": err_msg})
+            _broadcast_event({"type": "tab_toast", "message": "KiCad IPC not connected", "is_error": True})
+            return JSONResponse({"ok": False, "stage": "error", "error": err_msg}, status_code=503)
+
         if not res.get("ok"):
             err_msg = str(res.get("error") or "Smart Tab unavailable")
             _broadcast_event({"type": "tab_status", "busy": False, "action": "smart", "error": err_msg})
@@ -4621,6 +4658,31 @@ async def tab_smart_endpoint(request: Request) -> JSONResponse:
             return JSONResponse(res, status_code=400)
 
         sid = str(res.get("suggestion_id") or suggestion_id or "")
+        if res.get("action") == "smart_route" or res.get("stage") == "done":
+            convo = (
+                _conversations[conversation_id]
+                if (conversation_id and conversation_id in _conversations)
+                else _ensure_active_convo()
+            )
+            added_changes, pub = _record_tab_changes(
+                convo,
+                action_key="autoroute_nets",
+                badge="Route",
+                label_prefix="Smart Route",
+                suggestion_id=sid,
+                res=res,
+                rev=rev,
+            )
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "smart_route", "suggestion": None})
+            return JSONResponse(
+                {
+                    **res,
+                    "ok": True,
+                    "change_ids": [c["id"] for c in added_changes],
+                    "changes": pub,
+                }
+            )
+
         if sid and before_snap is not None and res.get("stage") == "previewed":
             _tab_preview_before_snaps[sid] = before_snap
             while len(_tab_preview_before_snaps) > 16:

@@ -52,6 +52,23 @@ _SMART_SYSTEM_PROMPT = (
 )
 
 
+_SMART_ROUTE_SYSTEM_PROMPT = (
+    "You are an expert PCB routing engineer. Given board bounds (Edge.Cuts), unrouted cluster nets with exact "
+    "pad coordinates/layers/widths, and nearby other-net obstacle pads/tracks, output a clean, DRC-safe routing plan.\n"
+    "Rules:\n"
+    "1. Use `manual_traces` for short, planar 45-deg/orthogonal ties and clean fine-pitch pad breakouts where direct "
+    "routing avoids unnecessary vias or awkward detours (staying strictly inside Edge.Cuts with >=0.35 mm margin).\n"
+    "2. Route tight local signal ties and coupled differential pairs FIRST, and wider power/supply nets LAST so wide "
+    "copper never builds a wall blocking adjacent signal pins.\n"
+    "3. Keep every manual trace segment strictly clear of ALL other-net pads, NPTH/mounting holes, and other-net tracks "
+    "on the same layer (>= width/2 + obstacle_r + clearance). Never loop outside Edge.Cuts.\n"
+    "4. Put any remaining longer or obstacle-dense nets in `autoroute_order` (ordered highest priority first) for Rust A*.\n"
+    "5. Output ONLY valid JSON: "
+    "{\"manual_traces\":[{\"net\":\"...\",\"layer\":\"F.Cu\",\"width_mm\":0.25,\"waypoints\":[[x1,y1],[x2,y2]]}],"
+    "\"autoroute_order\":[\"net1\",\"net2\"]}."
+)
+
+
 def _extract_json_object(text: str) -> dict[str, Any] | None:
     s = (text or "").strip()
     if not s:
@@ -72,7 +89,12 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
         return None
 
 
-def _call_fast_llm_json(prompt: str, data_dir: Path | None = None, timeout: float = 8.0) -> tuple[dict[str, Any] | None, str]:
+def _call_fast_llm_json(
+    prompt: str,
+    data_dir: Path | None = None,
+    timeout: float = 8.0,
+    system_prompt: str = _SMART_SYSTEM_PROMPT,
+) -> tuple[dict[str, Any] | None, str]:
     """Single-shot fast LLM call using the user's configured BYOK provider (zero tool loop)."""
     try:
         import agent_runner
@@ -112,7 +134,7 @@ def _call_fast_llm_json(prompt: str, data_dir: Path | None = None, timeout: floa
                 f"{model}:generateContent?key={api_key}"
             )
             payload = {
-                "systemInstruction": {"parts": [{"text": _SMART_SYSTEM_PROMPT}]},
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                 "generationConfig": {
                     "temperature": 0.1,
@@ -138,7 +160,7 @@ def _call_fast_llm_json(prompt: str, data_dir: Path | None = None, timeout: floa
                 "model": model,
                 "max_tokens": 1024,
                 "temperature": 0.1,
-                "system": _SMART_SYSTEM_PROMPT,
+                "system": system_prompt,
                 "messages": [{"role": "user", "content": prompt}],
             }
             req = urllib.request.Request(
@@ -166,7 +188,7 @@ def _call_fast_llm_json(prompt: str, data_dir: Path | None = None, timeout: floa
             "temperature": 0.1,
             "max_tokens": 1024,
             "messages": [
-                {"role": "system", "content": _SMART_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
         }
@@ -227,6 +249,8 @@ def _call_fast_cli_json(
     preferred_provider: str | None = None,
     data_dir: Path | None = None,
     timeout: float = 14.0,
+    system_prompt: str = _SMART_SYSTEM_PROMPT,
+    required_keys: tuple[str, ...] = ("moves",),
 ) -> tuple[dict[str, Any] | None, str]:
     """Single-shot fast no-tool CLI fallback across Claude Code (Haiku), Antigravity (Gemini), and Codex (Mini)."""
     pref = (preferred_provider or "").strip().lower()
@@ -237,7 +261,7 @@ def _call_fast_cli_json(
     else:
         order = ("agy", "claude", "codex")
 
-    combined = f"{_SMART_SYSTEM_PROMPT}\n\n{prompt}"
+    combined = f"{system_prompt}\n\n{prompt}"
     env = os.environ.copy()
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
@@ -263,7 +287,7 @@ def _call_fast_cli_json(
                 "--mcp-config",
                 '{"mcpServers":{}}',
                 "--append-system-prompt",
-                _SMART_SYSTEM_PROMPT,
+                system_prompt,
                 "--",
                 prompt,
             ]
@@ -313,7 +337,7 @@ def _call_fast_cli_json(
             )
             if proc.returncode == 0 and proc.stdout:
                 parsed = _extract_json_object(proc.stdout)
-                if parsed and isinstance(parsed.get("moves"), list):
+                if parsed and any(isinstance(parsed.get(rk), list) for rk in required_keys):
                     return parsed, label
             last_reason = f"{label}:rc={proc.returncode}"
         except Exception as exc:
@@ -748,14 +772,14 @@ def smart_preview_tab_suggestion(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
     if pred.get("stage") == "placed" or not pred.get("moves"):
-        # Parts are already placed — jump straight to route-ready!
-        return {
-            "ok": True,
-            "stage": "placed",
-            "mode": "route_ready",
-            **pred,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+        # Parts are already placed -> run Smart Tab Routing immediately!
+        return smart_route_tab_suggestion(
+            selected_refs=selected_refs,
+            suggestion_id=pred.get("suggestion_id"),
+            board=board,
+            data_dir=data_dir,
+            preferred_provider=preferred_provider,
+        )
 
     sid = pred["suggestion_id"]
     sugg = ghost_tab._ACTIVE_GHOST.get(sid)
@@ -792,3 +816,528 @@ def smart_preview_tab_suggestion(
     prev["llm_source"] = llm_source
     prev["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     return prev
+
+
+# ---------------------------------------------------------------------------
+# Smart Tab Routing — Single-Shot Fast LLM Routing Planner + DRC-Safe Validator
+# ---------------------------------------------------------------------------
+
+
+def _build_compact_route_prompt(
+    snap: dict[str, Any],
+    cluster_refs: set[str],
+    local_nets: list[str],
+    net_rules: dict[str, tuple[float, float]],
+    diff_pair_nets: set[str],
+) -> str:
+    """Build a compact (~500-token) JSON routing context with exact pad coords, widths, and obstacles."""
+    fp_meta = snap["fp_meta"]
+    board_bbox = snap["board_bbox"]
+    target_set = set(local_nets)
+
+    # Cluster bounding box (padded by 5 mm) to scope nearby obstacle pads & tracks
+    xs: list[float] = []
+    ys: list[float] = []
+    for ref in cluster_refs:
+        m = fp_meta.get(ref)
+        if not m:
+            continue
+        b = m["bbox"]
+        xs.extend([b[0], b[2]])
+        ys.extend([b[1], b[3]])
+    if xs and ys:
+        roi = (min(xs) - 5.0, min(ys) - 5.0, max(xs) + 5.0, max(ys) + 5.0)
+    else:
+        roi = board_bbox or (0.0, 0.0, 200.0, 200.0)
+
+    nets_desc: list[dict[str, Any]] = []
+    for net in local_nets:
+        w_mm, clr_mm = net_rules.get(net, (0.2, 0.2))
+        pads_list: list[dict[str, Any]] = []
+        for ref in sorted(cluster_refs, key=ghost_tab._ref_sort_key):
+            m = fp_meta.get(ref)
+            if not m:
+                continue
+            for p in m["pads"]:
+                if p["net"] == net:
+                    pads_list.append(
+                        {
+                            "ref": ref,
+                            "pad": p["num"],
+                            "x": round(p["x_mm"], 2),
+                            "y": round(p["y_mm"], 2),
+                            "r": round(p["radius_mm"], 2),
+                            "layer": "PTH" if p.get("is_pth") else m["layer"],
+                        }
+                    )
+        nets_desc.append(
+            {
+                "net": net,
+                "w": round(w_mm, 3),
+                "clr": round(clr_mm, 3),
+                "diff": net in diff_pair_nets,
+                "pads": pads_list,
+            }
+        )
+
+    # Other-net pads inside ROI (including GND, NC, mounting holes) so LLM sees every pin to clear
+    obs_pads: list[dict[str, Any]] = []
+    for ref, m in fp_meta.items():
+        if m["is_offboard"]:
+            continue
+        b = m["bbox"]
+        if b[2] < roi[0] or b[0] > roi[2] or b[3] < roi[1] or b[1] > roi[3]:
+            continue
+        for p in m["pads"]:
+            if p["net"] in target_set:
+                continue
+            px, py = p["x_mm"], p["y_mm"]
+            if roi[0] <= px <= roi[2] and roi[1] <= py <= roi[3]:
+                obs_pads.append(
+                    {
+                        "ref": ref,
+                        "pad": p["num"],
+                        "x": round(px, 2),
+                        "y": round(py, 2),
+                        "r": round(p["radius_mm"], 2),
+                        "layer": "PTH" if p.get("is_pth") else m["layer"],
+                    }
+                )
+
+    ctx = {
+        "board_bbox_mm": [round(v, 1) for v in board_bbox] if board_bbox else None,
+        "nets_to_route": nets_desc,
+        "obstacle_pads": obs_pads[:40],
+    }
+    return "Plan clean DRC-safe routing for `nets_to_route`:\n" + json.dumps(ctx, separators=(",", ":"))
+
+
+def _seg_seg_dist(
+    x1: float, y1: float, x2: float, y2: float,
+    x3: float, y3: float, x4: float, y4: float,
+) -> float:
+    """Minimum Euclidean distance between two 2D closed line segments."""
+    if ghost_tab._segments_cross((x1, y1), (x2, y2), (x3, y3), (x4, y4)):
+        return 0.0
+    return min(
+        ghost_tab._pt_seg_dist(x1, y1, x3, y3, x4, y4),
+        ghost_tab._pt_seg_dist(x2, y2, x3, y3, x4, y4),
+        ghost_tab._pt_seg_dist(x3, y3, x1, y1, x2, y2),
+        ghost_tab._pt_seg_dist(x4, y4, x1, y1, x2, y2),
+    )
+
+
+def _validate_manual_traces(
+    snap: dict[str, Any],
+    allowed_nets: set[str],
+    net_rules: dict[str, tuple[float, float]],
+    raw_traces: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deterministically verify every LLM-proposed manual trace against Edge.Cuts, ALL other-net
+    pads (including NPTH/GND), existing tracks/vias, and previously accepted manual traces.
+
+    Snaps trace endpoints within <= 0.35 mm of a same-net pad center for solid KiCad connectivity.
+    Guarantees zero shorts / zero out-of-board copper!
+    """
+    board_bbox = snap["board_bbox"]
+    fp_meta = snap["fp_meta"]
+    tracks_by_net = snap.get("tracks_by_net") or {}
+    vias_by_net = snap.get("vias_by_net") or {}
+
+    # Index all on-board pads by net (and as a flat obstacle list)
+    same_net_pads: dict[str, list[tuple[float, float, str, bool]]] = {}
+    all_pads: list[tuple[str, float, float, float, str, bool]] = []
+    for m in fp_meta.values():
+        if m["is_offboard"]:
+            continue
+        flayer = m["layer"]
+        for p in m["pads"]:
+            pnet = p["net"] or ""
+            px, py, pr = float(p["x_mm"]), float(p["y_mm"]), float(p["radius_mm"])
+            is_pth = bool(p.get("is_pth", False))
+            all_pads.append((pnet, px, py, pr, flayer, is_pth))
+            if pnet in allowed_nets:
+                same_net_pads.setdefault(pnet, []).append((px, py, flayer, is_pth))
+
+    accepted_traces: list[dict[str, Any]] = []
+    # (net, layer, width, x1, y1, x2, y2) for previously accepted manual segments
+    accepted_segs: list[tuple[str, str, float, float, float, float, float]] = []
+
+    for item in raw_traces or []:
+        if not isinstance(item, dict):
+            continue
+        net = str(item.get("net") or "").strip()
+        if net not in allowed_nets:
+            continue
+        layer = str(item.get("layer") or "F.Cu").strip()
+        if layer not in ("F.Cu", "B.Cu"):
+            layer = "F.Cu"
+        rule_w, rule_clr = net_rules.get(net, (0.2, 0.2))
+        try:
+            w_req = float(item.get("width_mm") or rule_w)
+            w_mm = round(max(rule_w, min(w_req, max(rule_w * 1.25, 1.5))), 3)
+        except (TypeError, ValueError):
+            w_mm = rule_w
+        raw_wps = item.get("waypoints")
+        if not isinstance(raw_wps, list) or len(raw_wps) < 2:
+            continue
+        pts: list[tuple[float, float]] = []
+        valid_pts = True
+        for wp in raw_wps:
+            if not isinstance(wp, (list, tuple)) or len(wp) < 2:
+                valid_pts = False
+                break
+            try:
+                wx, wy = float(wp[0]), float(wp[1])
+            except (TypeError, ValueError):
+                valid_pts = False
+                break
+            if not (math.isfinite(wx) and math.isfinite(wy)):
+                valid_pts = False
+                break
+            pts.append((round(wx, 3), round(wy, 3)))
+        if not valid_pts or len(pts) < 2:
+            continue
+
+        # Snap start/end waypoints cleanly onto matching same-net pad centers when within 0.35 mm
+        sn_pads = same_net_pads.get(net) or []
+        for end_idx in (0, -1):
+            ex, ey = pts[end_idx]
+            best_p: tuple[float, float, float] | None = None
+            for px, py, pl, is_pth in sn_pads:
+                if not is_pth and pl != layer:
+                    continue
+                d = math.hypot(ex - px, ey - py)
+                if d <= 0.35 and (best_p is None or d < best_p[0]):
+                    best_p = (d, px, py)
+            if best_p is not None:
+                pts[end_idx] = (round(best_p[1], 3), round(best_p[2], 3))
+
+        # Validate every segment in this polyline
+        trace_ok = True
+        cand_segs: list[tuple[float, float, float, float]] = []
+        half_w = 0.5 * w_mm
+        for i in range(len(pts) - 1):
+            x1, y1 = pts[i]
+            x2, y2 = pts[i + 1]
+            if math.hypot(x2 - x1, y2 - y1) < 0.03:
+                continue
+            # 1) Edge.Cuts containment
+            if board_bbox is not None:
+                bx0, by0, bx1, by1 = board_bbox
+                mrg = 0.3 + half_w
+                if (
+                    min(x1, x2) < bx0 + mrg
+                    or max(x1, x2) > bx1 - mrg
+                    or min(y1, y2) < by0 + mrg
+                    or max(y1, y2) > by1 - mrg
+                ):
+                    trace_ok = False
+                    break
+            # 2) Clearance vs ALL other-net pads (incl. GND & NPTH)
+            for pnet, px, py, pr, pl, is_pth in all_pads:
+                if pnet == net:
+                    continue
+                if not is_pth and pl != layer:
+                    continue
+                if ghost_tab._pt_seg_dist(px, py, x1, y1, x2, y2) < half_w + pr + rule_clr:
+                    trace_ok = False
+                    break
+            if not trace_ok:
+                break
+            # 3) Clearance vs existing other-net tracks on same layer
+            for tnet, trs in tracks_by_net.items():
+                if tnet == net:
+                    continue
+                for tr in trs:
+                    if str(tr.get("layer") or "F.Cu") != layer:
+                        continue
+                    tw = float(tr.get("width_mm") or 0.2)
+                    if _seg_seg_dist(x1, y1, x2, y2, tr["sx"], tr["sy"], tr["ex"], tr["ey"]) < half_w + 0.5 * tw + rule_clr:
+                        trace_ok = False
+                        break
+                if not trace_ok:
+                    break
+            if not trace_ok:
+                break
+            # 4) Clearance vs existing other-net vias
+            for vnet, vs in vias_by_net.items():
+                if vnet == net:
+                    continue
+                for vx, vy, vr in vs:
+                    if ghost_tab._pt_seg_dist(vx, vy, x1, y1, x2, y2) < half_w + vr + rule_clr:
+                        trace_ok = False
+                        break
+                if not trace_ok:
+                    break
+            if not trace_ok:
+                break
+            # 5) Clearance vs previously accepted manual traces of other nets
+            for anet, alayer, aw, ax1, ay1, ax2, ay2 in accepted_segs:
+                if anet == net or alayer != layer:
+                    continue
+                if _seg_seg_dist(x1, y1, x2, y2, ax1, ay1, ax2, ay2) < half_w + 0.5 * aw + rule_clr:
+                    trace_ok = False
+                    break
+            if not trace_ok:
+                break
+            cand_segs.append((x1, y1, x2, y2))
+
+        if trace_ok and cand_segs:
+            accepted_traces.append(
+                {
+                    "net": net,
+                    "layer": layer,
+                    "width_mm": w_mm,
+                    "segments": cand_segs,
+                    "waypoints": [[p[0], p[1]] for p in pts],
+                }
+            )
+            for sx, sy, ex, ey in cand_segs:
+                accepted_segs.append((net, layer, w_mm, sx, sy, ex, ey))
+
+    return accepted_traces
+
+
+def _inject_validated_manual_traces(board: Any, traces: list[dict[str, Any]]) -> int:
+    """Inject validated manual traces into live KiCad in a single undoable commit."""
+    if not traces:
+        return 0
+    from kipy.board_types import Track
+    from kipy.geometry import Vector2
+    from kipy.proto.board.board_types_pb2 import BoardLayer
+    from kipy.util.units import from_mm
+    from tools.ipc_client import live_commit
+
+    nets_by_name = {n.name: n for n in board.get_nets() if n and n.name}
+    new_tracks: list[Any] = []
+    for tr in traces:
+        net_obj = nets_by_name.get(tr["net"])
+        if net_obj is None:
+            continue
+        lid = BoardLayer.BL_B_Cu if tr["layer"] == "B.Cu" else BoardLayer.BL_F_Cu
+        w_nm = from_mm(float(tr["width_mm"]))
+        for sx, sy, ex, ey in tr["segments"]:
+            seg = Track()
+            seg.net = net_obj
+            seg.layer = lid
+            seg.width = w_nm
+            seg.start = Vector2.from_xy_mm(sx, sy)
+            seg.end = Vector2.from_xy_mm(ex, ey)
+            new_tracks.append(seg)
+    if new_tracks:
+        with live_commit(board, f"KiCad Pilot Smart Route: {len(new_tracks)} planar segment(s)"):
+            board.create_items(new_tracks)
+        if hasattr(board, "_invalidate"):
+            board._invalidate()
+    return len(new_tracks)
+
+
+def smart_route_tab_suggestion(
+    selected_refs: list[str] | None = None,
+    suggestion_id: str | None = None,
+    board: Any = None,
+    data_dir: Path | None = None,
+    preferred_provider: str | None = None,
+) -> dict[str, Any]:
+    """Smart Tab Routing (`Space+Tab` when parts are already placed):
+    1) Single-shot fast LLM routing planner proposes clean planar `manual_traces` + priority `autoroute_order`.
+    2) Every manual trace is strictly validated against Edge.Cuts, other-net pads/NPTH, and existing copper.
+    3) Validated planar traces are injected directly; any remaining unrouted nets run via Rust A* in the
+       LLM's priority order (never injecting shorts!)."""
+    t0 = time.perf_counter()
+    board_was_explicit = board is not None
+    if board is None:
+        _, board = connect()
+
+    # Resolve staged placed suggestion or predict fresh for selected_refs
+    sid = str(suggestion_id) if suggestion_id else None
+    sugg = ghost_tab._ACTIVE_GHOST.get(sid) if sid else None
+    if sugg is None:
+        staged = ghost_tab._find_staged_suggestion()
+        if staged is not None:
+            st_sid, st_sugg = staged
+            cl_refs = {str(st_sugg.get("anchor_ref") or "")} | {str(r) for r in (st_sugg.get("parts") or [])}
+            cl_refs.discard("")
+            if not selected_refs or set(selected_refs).issubset(cl_refs):
+                sid, sugg = st_sid, st_sugg
+
+    if sugg is None or sugg.get("stage") != "placed":
+        pred = ghost_tab.predict_ghost_suggestion(
+            selected_refs=selected_refs,
+            board=board,
+            draw_overlay=False,
+            ignore_dismissals=True,
+        )
+        if not pred.get("has_suggestion"):
+            return {
+                "ok": False,
+                "error": "No unrouted nets found for the selected component(s).",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        sid = pred["suggestion_id"]
+        sugg = ghost_tab._ACTIVE_GHOST.get(sid)
+        if sugg is None:
+            return {"ok": False, "error": "Suggestion expired."}
+        if sugg.get("stage") in ("ready", "previewed") and sugg.get("moves"):
+            ghost_tab.place_tab_suggestion(suggestion_id=sid, board=board)
+
+    anchor_ref = str(sugg.get("anchor_ref") or "")
+    cluster_refs = {anchor_ref} | {str(r) for r in (sugg.get("parts") or [])}
+    cluster_refs.discard("")
+    pad_subsets = ghost_tab._build_cluster_pad_subsets(board, cluster_refs)
+    explicit_local = [str(n) for n in (sugg.get("local_nets") or []) if str(n).strip()]
+    if sugg.get("kind") in ("cluster_route_ready", "multiselect_route") and explicit_local:
+        local_nets = explicit_local
+        pad_subsets = {n: pad_subsets[n] for n in local_nets if n in pad_subsets}
+    else:
+        local_nets = list(pad_subsets.keys()) if pad_subsets else explicit_local
+
+    if not local_nets:
+        if sid:
+            ghost_tab._ACTIVE_GHOST.pop(sid, None)
+        return {
+            "ok": True,
+            "stage": "done",
+            "action": "smart_route",
+            "mode": "smart_route",
+            "anchor_ref": anchor_ref,
+            "parts": list(sugg.get("parts") or []),
+            "routed": 0,
+            "routed_nets": [],
+            "failed_nets": [],
+            "tracks_created": 0,
+            "vias_created": 0,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    # Resolve per-net NetClass width/clearance rules
+    net_rules: dict[str, tuple[float, float]] = {}
+    try:
+        from tools.design_rules import load_project_rules_dict, resolve_net_rule
+
+        proj_rules = load_project_rules_dict(board)
+    except Exception:
+        proj_rules = None
+    for n in local_nets:
+        w, c = 0.2, 0.2
+        if proj_rules is not None:
+            try:
+                r = resolve_net_rule(proj_rules, n)
+                w = float(r.get("track_width_mm") or 0.2)
+                c = float(r.get("clearance_mm") or 0.2)
+            except Exception:
+                pass
+        net_rules[n] = (w, c)
+
+    snap = ghost_tab._extract_board_snapshot(board)
+    dps, _ = ghost_tab._split_diff_pairs(local_nets, fp_meta=snap.get("fp_meta"), board=board)
+    dp_net_set = {n for _, p, q in dps for n in (p, q)}
+
+    # 1) Single-shot fast LLM routing planner
+    r_prompt = _build_compact_route_prompt(snap, cluster_refs, local_nets, net_rules, dp_net_set)
+    llm_obj, llm_source = _call_fast_llm_json(
+        r_prompt,
+        data_dir=data_dir,
+        system_prompt=_SMART_ROUTE_SYSTEM_PROMPT,
+    )
+    if not (llm_obj and (isinstance(llm_obj.get("manual_traces"), list) or isinstance(llm_obj.get("autoroute_order"), list))):
+        cli_obj, cli_source = _call_fast_cli_json(
+            r_prompt,
+            preferred_provider=preferred_provider,
+            data_dir=data_dir,
+            system_prompt=_SMART_ROUTE_SYSTEM_PROMPT,
+            required_keys=("manual_traces", "autoroute_order"),
+        )
+        if cli_obj:
+            llm_obj = cli_obj
+            llm_source = cli_source
+        elif llm_source in ("no_api_key", "no_config"):
+            llm_source = cli_source
+
+    manual_segs_added = 0
+    used_llm = False
+    llm_order: list[str] = []
+    if isinstance(llm_obj, dict):
+        raw_manual = llm_obj.get("manual_traces")
+        if isinstance(raw_manual, list) and raw_manual:
+            validated = _validate_manual_traces(snap, set(local_nets), net_rules, raw_manual)
+            if validated:
+                manual_segs_added = _inject_validated_manual_traces(board, validated)
+                used_llm = True
+        raw_ord = llm_obj.get("autoroute_order")
+        if isinstance(raw_ord, list) and raw_ord:
+            llm_order = [str(n).strip() for n in raw_ord if str(n).strip() in set(local_nets)]
+            if llm_order:
+                used_llm = True
+
+    # 2) Check which cluster nets are already completely routed by validated manual traces
+    snap_post_manual = ghost_tab._extract_board_snapshot(board)
+    fp_post = snap_post_manual["fp_meta"]
+    tr_post = snap_post_manual["tracks_by_net"]
+    via_post = snap_post_manual.get("vias_by_net") or {}
+
+    already_routed: list[str] = []
+    remaining_nets: list[str] = []
+    for n in local_nets:
+        pads_n = [
+            (p["x_mm"], p["y_mm"], p["radius_mm"], bool(p.get("is_pth", False)), fp_post[cref]["layer"])
+            for cref in cluster_refs
+            if cref in fp_post
+            for p in fp_post[cref]["pads"]
+            if p["net"] == n
+        ]
+        if len(pads_n) >= 2 and ghost_tab._cluster_net_is_fully_routed(pads_n, tr_post.get(n, []), via_post.get(n, [])):
+            already_routed.append(n)
+        else:
+            remaining_nets.append(n)
+
+    # Order remaining nets by LLM's explicit priority list (followed by any unlisted nets)
+    if llm_order:
+        order_idx = {n: idx for idx, n in enumerate(llm_order)}
+        remaining_nets.sort(key=lambda n: (order_idx.get(n, 999), n))
+
+    # 3) Route remaining nets cleanly via Rust A* (one priority wave at a time if LLM ordered them, else 2-wave)
+    routed_nets = list(already_routed)
+    failed_nets: list[str] = []
+    tracks_created = manual_segs_added
+    vias_created = 0
+    route_err = ""
+
+    if remaining_nets:
+        sub_sugg = {
+            **sugg,
+            "kind": "cluster_route_ready",
+            "local_nets": remaining_nets,
+        }
+        r_res = ghost_tab._route_local_nets_detailed(sub_sugg, board, board_was_explicit)
+        routed_nets.extend(n for n in (r_res.get("routed_nets") or []) if n not in routed_nets)
+        failed_nets = [n for n in (r_res.get("failed_nets") or []) if n not in routed_nets]
+        tracks_created += int(r_res.get("tracks_created") or 0)
+        vias_created += int(r_res.get("vias_created") or 0)
+        route_err = str(r_res.get("error") or "")
+
+    if sid:
+        ghost_tab._ACTIVE_GHOST.pop(sid, None)
+
+    return {
+        "ok": True,
+        "stage": "done",
+        "action": "smart_route",
+        "mode": "smart_route_llm" if used_llm else "smart_route_deterministic",
+        "llm_source": llm_source,
+        "suggestion_id": sid,
+        "kind": sugg.get("kind"),
+        "summary": sugg.get("summary") or f"Smart routed around {anchor_ref}",
+        "anchor_ref": anchor_ref,
+        "parts": list(sugg.get("parts") or []),
+        "refs": list(sugg.get("parts") or []),
+        "routed": len(routed_nets),
+        "routed_nets": routed_nets,
+        "failed_nets": failed_nets,
+        "manual_segments_added": manual_segs_added,
+        "tracks_created": tracks_created,
+        "vias_created": vias_created,
+        "route_error": route_err or None,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }

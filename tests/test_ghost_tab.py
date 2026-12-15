@@ -1370,3 +1370,41 @@ def test_first_principles_diff_pair_topology_pretzel_guard_and_copper_avoidance(
     pad_clear = [{"x_mm": 15.0, "y_mm": 12.0, "radius_mm": 0.45, "net": "+3.3V", "is_pth": False}]
     assert ghost_tab._pad_copper_short_penalty(pad_on_track, "F.Cu", local_tracks, []) > 0.0
     assert ghost_tab._pad_copper_short_penalty(pad_clear, "F.Cu", local_tracks, []) == 0.0
+
+
+def test_smart_route_validator_accepts_clean_planar_and_rejects_shorts() -> None:
+    """Smart Tab Routing validator snaps endpoints cleanly and rejects any pad-shorting or out-of-board manual trace."""
+    from tools import smart_tab
+
+    board = _MockBoard(width_mm=80.0, height_mm=60.0)
+    d4, d4_bb = _make_fp(
+        "D4",
+        "ESD",
+        40.0,
+        30.0,
+        [("1", -1.5, -1.0, "SIG_A"), ("2", -1.5, 0.0, "GND"), ("3", -1.5, 1.0, "SIG_B")],
+        w_mm=3.5,
+        h_mm=3.5,
+        locked=True,
+    )
+    r6, r6_bb = _make_fp("R6", "22R", 34.0, 29.0, [("1", 0.8, 0.0, "SIG_A"), ("2", -0.8, 0.0, "OUT_A")])
+    r5, r5_bb = _make_fp("R5", "22R", 34.0, 31.0, [("1", 0.8, 0.0, "SIG_B"), ("2", -0.8, 0.0, "OUT_B")])
+    board.add_fp(d4, d4_bb)
+    board.add_fp(r6, r6_bb)
+    board.add_fp(r5, r5_bb)
+    snap = ghost_tab._extract_board_snapshot(board)
+
+    raw_traces = [
+        # Valid horizontal tie D4.1 (38.5, 29.0) -> R6.1 (34.8, 29.0), slightly off by 0.1 mm -> snapped & accepted!
+        {"net": "SIG_A", "layer": "F.Cu", "width_mm": 0.25, "waypoints": [[38.4, 29.0], [34.9, 29.0]]},
+        # Invalid trace slicing straight through D4.2 GND pad (38.5, 30.0) -> REJECTED!
+        {"net": "SIG_B", "layer": "F.Cu", "width_mm": 0.25, "waypoints": [[38.5, 31.0], [38.5, 30.0], [34.8, 31.0]]},
+        # Invalid trace looping outside Edge.Cuts (x=82 > 80) -> REJECTED!
+        {"net": "SIG_B", "layer": "F.Cu", "width_mm": 0.25, "waypoints": [[38.5, 31.0], [82.0, 31.0], [34.8, 31.0]]},
+    ]
+    accepted = smart_tab._validate_manual_traces(snap, {"SIG_A", "SIG_B"}, {"SIG_A": (0.25, 0.2), "SIG_B": (0.25, 0.2)}, raw_traces)
+    assert len(accepted) == 1
+    assert accepted[0]["net"] == "SIG_A"
+    # Endpoints snapped to exact pad centers (38.5, 29.0) and (34.8, 29.0)
+    assert accepted[0]["waypoints"][0] == [38.5, 29.0]
+    assert accepted[0]["waypoints"][-1] == [34.8, 29.0]

@@ -4323,7 +4323,13 @@ async def tab_step_endpoint(request: Request) -> JSONResponse:
                 return "route", new_sid, pred
             return "preview", new_sid, pred
 
-        action, sid, meta = await asyncio.to_thread(_decide_and_predict)
+        try:
+            action, sid, meta = await asyncio.to_thread(_decide_and_predict)
+        except Exception as exc:
+            err_msg = f"KiCad not connected: {exc}" if "IPC" in str(exc) else str(exc)
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "step", "error": err_msg})
+            _broadcast_event({"type": "tab_toast", "message": "KiCad IPC not connected", "is_error": True})
+            return JSONResponse({"ok": False, "stage": "error", "error": err_msg}, status_code=503)
 
         if action == "noop":
             live_label = ", ".join(refs[:3]) if refs else ""

@@ -3996,6 +3996,100 @@ def _build_body_avoidance_pcb_copy(
     return len(kos)
 
 
+def _find_diff_pair_pretzel_nets(
+    before_segs: list[tuple[str, str, float, float, float, float, float]],
+    after_segs: list[tuple[str, str, float, float, float, float, float]],
+    target_nets_lower: set[str],
+) -> list[dict[str, Any]]:
+    """Pure 2D geometric guard: detect same-net same-layer self-crossings or tight closed Dubins
+    spiral loops (< 6 mm diameter) introduced by the diff-pair router on any board."""
+    before_counts: collections.Counter = collections.Counter(before_segs)
+    new_by_nl: dict[tuple[str, str], list[tuple[float, float, float, float]]] = collections.defaultdict(list)
+    for seg in after_segs:
+        if before_counts.get(seg, 0) > 0:
+            before_counts[seg] -= 1
+            continue
+        net, layer, _w, x1, y1, x2, y2 = seg
+        if target_nets_lower and net.lower() not in target_nets_lower:
+            continue
+        if math.hypot(x2 - x1, y2 - y1) < 1e-4:
+            continue
+        new_by_nl[(net, layer)].append((x1, y1, x2, y2))
+
+    def _ccw(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+    def _proper_cross(s1: tuple[float, float, float, float], s2: tuple[float, float, float, float]) -> bool:
+        x1, y1, x2, y2 = s1
+        x3, y3, x4, y4 = s2
+        # Skip segments sharing an endpoint (normal polyline corners)
+        for px, py in ((x1, y1), (x2, y2)):
+            for qx, qy in ((x3, y3), (x4, y4)):
+                if math.hypot(px - qx, py - qy) <= 0.05:
+                    return False
+        if max(x1, x2) < min(x3, x4) or max(x3, x4) < min(x1, x2):
+            return False
+        if max(y1, y2) < min(y3, y4) or max(y3, y4) < min(y1, y2):
+            return False
+        d1 = _ccw(x3, y3, x4, y4, x1, y1)
+        d2 = _ccw(x3, y3, x4, y4, x2, y2)
+        d3 = _ccw(x1, y1, x2, y2, x3, y3)
+        d4 = _ccw(x1, y1, x2, y2, x4, y4)
+        return ((d1 > 1e-6 and d2 < -1e-6) or (d1 < -1e-6 and d2 > 1e-6)) and (
+            (d3 > 1e-6 and d4 < -1e-6) or (d3 < -1e-6 and d4 > 1e-6)
+        )
+
+    hits: list[dict[str, Any]] = []
+    seen_nets: set[str] = set()
+    for (net, layer), segs in new_by_nl.items():
+        if net in seen_nets or len(segs) < 3:
+            continue
+        # 1) Same-net same-layer self-crossing (pretzel / figure-8)
+        crossed = False
+        for i in range(len(segs)):
+            for j in range(i + 2, len(segs)):
+                if _proper_cross(segs[i], segs[j]):
+                    crossed = True
+                    break
+            if crossed:
+                break
+        if crossed:
+            seen_nets.add(net)
+            hits.append({"net": net, "layer": layer, "reason": "self_crossing_pretzel"})
+            continue
+
+        # 2) Tight closed cycle (< 6.0 mm pocket) on a single net & layer (Dubins spiral loop)
+        adj: dict[tuple[int, int], set[tuple[int, int]]] = collections.defaultdict(set)
+        for x1, y1, x2, y2 in segs:
+            u = (round(x1 * 20), round(y1 * 20))
+            v = (round(x2 * 20), round(y2 * 20))
+            if u != v:
+                adj[u].add(v)
+                adj[v].add(u)
+        # Peel degree <= 1 leaves; any remaining core is a cycle!
+        deg = {u: len(nbs) for u, nbs in adj.items()}
+        q = collections.deque(u for u, d in deg.items() if d <= 1)
+        alive = set(adj.keys())
+        while q:
+            u = q.popleft()
+            if u not in alive:
+                continue
+            alive.remove(u)
+            for nb in adj[u]:
+                if nb in alive:
+                    deg[nb] -= 1
+                    if deg[nb] <= 1:
+                        q.append(nb)
+        if len(alive) >= 3:
+            xs = [u[0] / 20.0 for u in alive]
+            ys = [u[1] / 20.0 for u in alive]
+            span = max(max(xs) - min(xs), max(ys) - min(ys))
+            if span <= 6.0:
+                seen_nets.add(net)
+                hits.append({"net": net, "layer": layer, "reason": f"tight_closed_loop_{span:.1f}mm"})
+    return hits
+
+
 def autoroute_diff_pairs(
     net_patterns: list[str],
     track_width_mm: float = 0.2,
@@ -4428,6 +4522,11 @@ def autoroute_diff_pairs(
         else:
             after_segs, after_vias = _parse_pcb_segments_and_vias(out_pcb)
         inject_nets = set(matched_diff_nets)
+        pretzel_rejected = _find_diff_pair_pretzel_nets(before_segs, after_segs, matched_lower)
+        if pretzel_rejected:
+            bad_p = {str(h["net"]).lower() for h in pretzel_rejected}
+            bad_p_bases = {b[:-1] for b in bad_p if b}
+            inject_nets = {n for n in inject_nets if n.lower() not in bad_p and n.lower()[:-1] not in bad_p_bases}
         if smd_pads:
             new_vias = _new_vias_for_nets(before_vias, after_vias, matched_lower)
             via_in_pad_rejected = find_vias_in_smd_pads(new_vias, smd_pads)
@@ -4503,8 +4602,14 @@ def autoroute_diff_pairs(
     if not failed_pairs and dp_session_failed_pairs and (used_dp_session_only or segs_added == 0):
         failed_pairs = list(dp_session_failed_pairs)
 
+    if pretzel_rejected:
+        for h in pretzel_rejected:
+            nb = str(h["net"])[:-1]
+            if nb and nb not in failed_pairs:
+                failed_pairs.append(nb)
+
     any_dp_failed = bool(
-        failed_pairs or partial_pairs or incomplete_pairs or via_in_pad_rejected
+        failed_pairs or partial_pairs or incomplete_pairs or via_in_pad_rejected or pretzel_rejected
         or (segs_added == 0 and vias_added == 0 and bool(matched_diff_nets))
     )
     dp_unrouted_diags: list[dict[str, Any]] = []
@@ -4574,6 +4679,8 @@ def autoroute_diff_pairs(
         dp_payload["emi_protection"] = emi_protection
     if via_in_pad_rejected or verbose:
         dp_payload["via_in_pad_rejected"] = via_in_pad_rejected
+    if pretzel_rejected:
+        dp_payload["pretzel_self_loop_rejected"] = pretzel_rejected
     if any_dp_failed or verbose:
         dp_payload["unrouted_diagnostics"] = dp_unrouted_diags
     if dp_session_diags and (any_dp_failed or verbose):

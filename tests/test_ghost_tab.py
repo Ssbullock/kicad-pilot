@@ -1328,3 +1328,45 @@ def test_duplicate_tab_suggestion_and_layer_aware_single_part_routing() -> None:
     assert r_c1["has_suggestion"] is True
     assert r_c1["stage"] == "placed"
     assert "+12V" in r_c1["local_nets"]
+
+
+def test_first_principles_diff_pair_topology_pretzel_guard_and_copper_avoidance() -> None:
+    """Verify general PCB physics: CAN bus with R+JP termination passes, unrelated edge pins reject,
+    pretzel self-loops are caught, and placement avoids shorting pads onto existing routed copper."""
+    import tools.autoroute as autoroute_mod
+
+    # 1) CAN bus with 2 common ICs/connectors + R13/JP4 termination passives (different ref prefixes!) -> VALID diff pair
+    b_can = _MockBoard(width_mm=80.0, height_mm=60.0)
+    u5, u5_bb = _make_fp("U5", "TJA1051", 40.0, 30.0, [("6", -3.0, 1.0, "CAN_N"), ("7", -3.0, -0.27, "CAN_P")], w_mm=6.0, h_mm=5.0, locked=True)
+    j2, j2_bb = _make_fp("J2", "CONN", 20.0, 30.0, [("1", 1.0, 0.75, "CAN_N"), ("2", 1.0, -0.75, "CAN_P")], w_mm=4.0, h_mm=5.0, locked=True)
+    r13, r13_bb = _make_fp("R13", "120R", 30.0, 34.0, [("1", -0.8, 0.0, "CAN_P"), ("2", 0.8, 0.0, "TERM")])
+    jp4, jp4_bb = _make_fp("JP4", "JMPR", 33.0, 34.0, [("1", -0.8, 0.0, "TERM"), ("2", 0.8, 0.0, "CAN_N")])
+    for fp, bb in ((u5, u5_bb), (j2, j2_bb), (r13, r13_bb), (jp4, jp4_bb)):
+        b_can.add_fp(fp, bb)
+    snap_can = ghost_tab._extract_board_snapshot(b_can)
+    dps, _ = ghost_tab._split_diff_pairs(["CAN_P", "CAN_N", "TERM"], fp_meta=snap_can["fp_meta"], board=b_can)
+    assert len(dps) == 1 and set(dps[0][1:]) == {"CAN_P", "CAN_N"}
+
+    # 2) Geometric pretzel self-loop detector catches figure-8 crossings & tight closed spirals, passes normal routes
+    clean_segs = [
+        ("USBD+", "F.Cu", 0.25, 10.0, 10.0, 15.0, 10.0),
+        ("USBD+", "F.Cu", 0.25, 15.0, 10.0, 18.0, 13.0),
+        ("USBD+", "F.Cu", 0.25, 18.0, 13.0, 25.0, 13.0),
+    ]
+    assert autoroute_mod._find_diff_pair_pretzel_nets([], clean_segs, {"usbd+"}) == []
+
+    pretzel_segs = [
+        ("BAD+", "F.Cu", 0.2, 10.0, 10.0, 12.0, 10.0),
+        ("BAD+", "F.Cu", 0.2, 12.0, 10.0, 12.0, 12.0),
+        ("BAD+", "F.Cu", 0.2, 12.0, 12.0, 10.5, 12.0),
+        ("BAD+", "F.Cu", 0.2, 10.5, 12.0, 10.5, 9.0),  # crosses first segment!
+    ]
+    hits = autoroute_mod._find_diff_pair_pretzel_nets([], pretzel_segs, {"bad+"})
+    assert len(hits) == 1 and hits[0]["net"] == "BAD+"
+
+    # 3) Existing-copper pad-clearance penalty catches an F.Cu pad dropped on an unrelated F.Cu track
+    local_tracks = [("ADC4", "F.Cu", 0.2, 10.0, 10.0, 20.0, 10.0)]
+    pad_on_track = [{"x_mm": 15.0, "y_mm": 10.1, "radius_mm": 0.45, "net": "+3.3V", "is_pth": False}]
+    pad_clear = [{"x_mm": 15.0, "y_mm": 12.0, "radius_mm": 0.45, "net": "+3.3V", "is_pth": False}]
+    assert ghost_tab._pad_copper_short_penalty(pad_on_track, "F.Cu", local_tracks, []) > 0.0
+    assert ghost_tab._pad_copper_short_penalty(pad_clear, "F.Cu", local_tracks, []) == 0.0

@@ -560,6 +560,7 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
         routed_pad_count[ref] = touched
 
     return {
+        "board": board,
         "board_bbox": board_bbox,
         "keepouts": keepouts,
         "fp_meta": fp_meta,
@@ -1107,17 +1108,67 @@ _DIFF_PAIR_SUFFIXES: tuple[tuple[str, str], ...] = (
 )
 
 
-_DIFF_PAIR_BLOCKLIST_RE = re.compile(
-    r"(?:^|[^A-Z0-9])(DOSING|PUMP|MOTOR|MOT|SOLENOID|VALVE|LED|BAT|BATT|PWR|VCC|VDD|"
-    r"PH|EC|TEMP|RELAY|HEATER|FAN|SPK|BUZZ|SENSE|PROBE|SHUNT)(?:[^A-Z0-9]|$)",
-    re.IGNORECASE,
-)
-_DIFF_PAIR_ALLOW_RE = re.compile(
+# Universal industry-standard differential serial/high-speed bus tokens (no board-specific blocklists!)
+_STD_DIFF_PROTOCOL_RE = re.compile(
     r"(?:^|[^A-Z0-9])(USB\w*|USBD\w*|CAN\w*|RS485\w*|RS422\w*|LVDS\w*|ETH\w*|MDI\w*|"
-    r"HDMI\w*|MIPI\w*|PCIE\w*|SATA\w*|DSI\w*|CSI\w*|SERDES\w*|DIFF\w*|PAIR\w*|"
-    r"TMDS\w*|SGMII\w*|LAN\w*|PHY\w*|AUX\w*|TX\d*|RX\d*|CLK\d*|D)(?:[^A-Z0-9]|$)",
+    r"HDMI\w*|MIPI\w*|PCIE\w*|SATA\w*|DSI\w*|CSI\w*|SERDES\w*|DIFF\w*|TMDS\w*|SGMII\w*|"
+    r"LAN\w*|PHY\w*|DP|DM)(?:[^A-Z0-9]|$)",
     re.IGNORECASE,
 )
+_DIFF_NETCLASS_RE = re.compile(
+    r"(diff|usb|lvds|can|eth|hdmi|mipi|pcie|sata|rs485|rs422|90\s*ohm|100\s*ohm|impedance)",
+    re.IGNORECASE,
+)
+
+
+def _declared_diff_pair_nets(board: Any, net_names: Iterable[str]) -> set[str]:
+    """Read KiCad's own `.kicad_pro` NetClass declarations to find nets explicitly assigned to a
+    differential-pair NetClass on this board (works for any custom net naming scheme on any board)."""
+    if board is None:
+        return set()
+    try:
+        from tools.design_rules import load_project_rules_dict, resolve_net_rule
+
+        proj = load_project_rules_dict(board)
+    except Exception:
+        return set()
+    ncs = proj.get("netclasses") or {}
+    if len(ncs) <= 1:
+        return set()
+    dflt = ncs.get("Default") or {}
+    dflt_gap = float(dflt.get("diff_pair_gap_mm") or 0.2)
+    dflt_w = float(dflt.get("diff_pair_width_mm") or 0.2)
+
+    declared: set[str] = set()
+    for n in net_names:
+        try:
+            rule = resolve_net_rule(proj, n)
+        except Exception:
+            continue
+        cname = str(rule.get("netclass") or "Default")
+        if cname == "Default":
+            continue
+        # Explicit diff-pair NetClass if its name indicates differential/impedance OR its diff_pair_gap
+        # was explicitly tuned narrower/different from Default (excluding pure power classes with wide tracks).
+        c_gap = float(rule.get("diff_pair_gap_mm") or dflt_gap)
+        c_w = float(rule.get("diff_pair_width_mm") or dflt_w)
+        is_named_diff = bool(_DIFF_NETCLASS_RE.search(cname))
+        has_custom_dp = (abs(c_gap - dflt_gap) > 1e-3 or abs(c_w - dflt_w) > 1e-3) and c_w <= 0.45
+        if is_named_diff or has_custom_dp:
+            declared.add(n)
+    return declared
+
+
+def _pad_edge_side(px: float, py: float, bbox: tuple[float, float, float, float]) -> str:
+    """Return which side ('W', 'E', 'N', 'S') of `bbox` a pad lies closest to."""
+    x0, y0, x1, y1 = bbox
+    dists = [
+        (abs(px - x0), "W"),
+        (abs(x1 - px), "E"),
+        (abs(py - y0), "N"),
+        (abs(y1 - py), "S"),
+    ]
+    return min(dists, key=lambda it: it[0])[1]
 
 
 def _pair_endpoints_are_coupled(
@@ -1125,9 +1176,9 @@ def _pair_endpoints_are_coupled(
     neg_net: str,
     fp_meta: dict[str, dict[str, Any]] | None,
 ) -> bool:
-    """Physical topology guard: a real differential pair shares at least one common component with
-    adjacent pads (<= 6.5 mm) and any non-shared endpoints must be symmetric 2-pin mates (<= 6.5 mm),
-    NEVER unrelated channels 30 mm apart like Q3/R9 vs Q4/R10."""
+    """Pure physical topology guard: a coupled differential pair shares >= 1 common component where
+    the pos/neg pads sit adjacent on the same edge (<= 4.5 mm), and any non-shared endpoints are
+    symmetric paired 2-pin passives within <= 6.5 mm (e.g. series resistors/caps)."""
     if not fp_meta:
         return True
     pos_pads_by_ref: dict[str, list[tuple[float, float]]] = defaultdict(list)
@@ -1148,40 +1199,51 @@ def _pair_endpoints_are_coupled(
     if not common:
         return False
 
-    # At least one common IC/connector must have pos/neg pads within 6.5 mm of each other
-    has_adjacent_common = False
+    # Count common components that have adjacent pos/neg pads on the same edge (<= 4.5 mm)
+    adjacent_common_count = 0
     for cref in common:
-        dmin = min(
-            math.hypot(px - nx, py - ny)
-            for px, py in pos_pads_by_ref[cref]
-            for nx, ny in neg_pads_by_ref[cref]
-        )
-        if dmin <= 6.5:
-            has_adjacent_common = True
-            break
-    if not has_adjacent_common:
+        cm = fp_meta[cref]
+        cb = cm.get("bbox")
+        is_multi_pin = len(cm.get("pads") or ()) >= 8
+        found_adj = False
+        for px, py in pos_pads_by_ref[cref]:
+            for nx, ny in neg_pads_by_ref[cref]:
+                if math.hypot(px - nx, py - ny) > 4.5:
+                    continue
+                if is_multi_pin and cb is not None:
+                    if _pad_edge_side(px, py, cb) != _pad_edge_side(nx, ny, cb):
+                        continue
+                found_adj = True
+                break
+            if found_adj:
+                break
+        if found_adj:
+            adjacent_common_count += 1
+    if adjacent_common_count == 0:
         return False
 
-    # Any non-common endpoints must be symmetric paired passives (e.g. R5 & R6) within 6.5 mm of each other
+    # Non-common endpoints:
+    # - If >= 2 common components already share adjacent pads (e.g. CAN transceiver U5 <-> connectors J2/J3),
+    #   allow nearby 2-pin termination/bias passives (e.g. 120R R13 + jumper JP4) within 10 mm of each other.
+    # - Otherwise require tight symmetric 2-pin mates (e.g. series resistors R5 & R6) within 6.5 mm.
     pos_only = pos_refs - common
     neg_only = neg_refs - common
     if not pos_only and not neg_only:
         return True
     if len(pos_only) != len(neg_only):
         return False
+    max_mate_dist = 10.0 if adjacent_common_count >= 2 else 6.5
     for pr in pos_only:
         pm = fp_meta[pr]
         if len(pm.get("pads") or ()) > 3:
             return False
-        pfx = _ref_prefix(pr)
-        # Must find a same-prefix mate in neg_only within 6.5 mm (or both still off-board)
         mates = [
             nr
             for nr in neg_only
-            if _ref_prefix(nr) == pfx
+            if len(fp_meta[nr].get("pads") or ()) <= 3
             and (
                 (pm.get("is_offboard") and fp_meta[nr].get("is_offboard"))
-                or math.hypot(pm["x_mm"] - fp_meta[nr]["x_mm"], pm["y_mm"] - fp_meta[nr]["y_mm"]) <= 6.5
+                or math.hypot(pm["x_mm"] - fp_meta[nr]["x_mm"], pm["y_mm"] - fp_meta[nr]["y_mm"]) <= max_mate_dist
             )
         ]
         if not mates:
@@ -1193,13 +1255,14 @@ def _split_diff_pairs(
     net_names: Iterable[str],
     *,
     fp_meta: dict[str, dict[str, Any]] | None = None,
+    board: Any = None,
 ) -> tuple[list[tuple[str, str, str]], list[str]]:
-    """Split `net_names` into `(diff_pairs, single_ended)` with strict signal + topology filtering.
-
-    Prevents unrelated `+`/`-` control/sensor/pump nets (e.g. `Dosing_PH+`/`Dosing_PH-`, `EC+`/`EC-`)
-    from ever being misrouted as coupled high-speed differential pairs!
-    """
+    """Split `net_names` into `(diff_pairs, single_ended)` from first principles:
+    1) Explicit KiCad NetClass diff-pair rules on `board` (handles any custom net naming), OR
+    2) Universal industry differential protocols (USB, CAN, RS485, LVDS, ETH, HDMI, MIPI, PCIe, SATA),
+    BOTH gated by physical endpoint coupling & same-edge pad adjacency (zero board-specific word lists)."""
     nets = [str(n).strip() for n in net_names if str(n).strip()]
+    declared_dp = _declared_diff_pair_nets(board, nets)
     by_upper = {n.upper(): n for n in nets}
     used: set[str] = set()
     pairs: list[tuple[str, str, str]] = []
@@ -1213,26 +1276,84 @@ def _split_diff_pairs(
                 continue
             base_u = nu[: -len(pos_suf)]
             base_clean = base_u.strip("/_ -")
-            # Skip power rails (+5V/+12V) and non-differential actuators/sensors (Dosing_PH+, EC+, Motor+, etc.)
             if not any(ch.isalpha() for ch in base_clean) or is_power_net(n):
-                continue
-            if _DIFF_PAIR_BLOCKLIST_RE.search(base_clean):
-                continue
-            if not _DIFF_PAIR_ALLOW_RE.search(base_clean):
                 continue
             mate_u = base_u + neg_suf
             mate = by_upper.get(mate_u)
-            if mate and mate != n and mate not in used:
-                if not _pair_endpoints_are_coupled(n, mate, fp_meta):
-                    continue
-                base_orig = n[: len(n) - len(pos_suf)]
-                pairs.append((f"{base_orig}*", n, mate))
-                used.add(n)
-                used.add(mate)
-                break
+            if not mate or mate == n or mate in used:
+                continue
+            is_declared = (n in declared_dp) and (mate in declared_dp)
+            is_std_protocol = bool(_STD_DIFF_PROTOCOL_RE.search(base_clean))
+            if not (is_declared or is_std_protocol):
+                continue
+            if not _pair_endpoints_are_coupled(n, mate, fp_meta):
+                continue
+            base_orig = n[: len(n) - len(pos_suf)]
+            pairs.append((f"{base_orig}*", n, mate))
+            used.add(n)
+            used.add(mate)
+            break
 
     singles = [n for n in nets if n not in used]
     return pairs, singles
+
+
+def _local_copper_obstacles(
+    snap: dict[str, Any] | None,
+    center_xy: tuple[float, float],
+    radius_mm: float = 16.0,
+) -> tuple[list[tuple[str, str, float, float, float, float, float]], list[tuple[str, float, float, float]]]:
+    """Collect nearby existing copper tracks & vias within `radius_mm` of `center_xy` so placement
+    never drops an SMD/PTH pad directly onto an unrelated routed trace or via."""
+    if not snap:
+        return [], []
+    cx, cy = center_xy
+    x0, y0, x1, y1 = cx - radius_mm, cy - radius_mm, cx + radius_mm, cy + radius_mm
+    local_tracks: list[tuple[str, str, float, float, float, float, float]] = []
+    for net, trs in (snap.get("tracks_by_net") or {}).items():
+        for tr in trs:
+            sx, sy, ex, ey = tr["sx"], tr["sy"], tr["ex"], tr["ey"]
+            if max(sx, ex) < x0 or min(sx, ex) > x1 or max(sy, ey) < y0 or min(sy, ey) > y1:
+                continue
+            local_tracks.append((net, str(tr.get("layer") or "F.Cu"), float(tr.get("width_mm") or 0.2), sx, sy, ex, ey))
+    local_vias: list[tuple[str, float, float, float]] = []
+    for net, vs in (snap.get("vias_by_net") or {}).items():
+        for vx, vy, vr in vs:
+            if x0 <= vx <= x1 and y0 <= vy <= y1:
+                local_vias.append((net, vx, vy, vr))
+    return local_tracks, local_vias
+
+
+def _pad_copper_short_penalty(
+    cand_pads: list[dict[str, Any]],
+    fp_layer: str,
+    local_tracks: list[tuple[str, str, float, float, float, float, float]],
+    local_vias: list[tuple[str, float, float, float]],
+) -> float:
+    """Return heavy penalty if any candidate pad overlaps an existing OTHER-net track or via."""
+    if not local_tracks and not local_vias:
+        return 0.0
+    penalty = 0.0
+    for p in cand_pads:
+        pnet = p.get("net") or ""
+        px, py, pr = float(p["x_mm"]), float(p["y_mm"]), float(p.get("radius_mm") or 0.4)
+        is_pth = bool(p.get("is_pth", False))
+        for tnet, tlayer, tw, sx, sy, ex, ey in local_tracks:
+            if tnet == pnet:
+                continue
+            if not is_pth and tlayer != fp_layer:
+                continue
+            clr = pr + 0.5 * tw + 0.22
+            if _pt_seg_dist(px, py, sx, sy, ex, ey) < clr:
+                penalty += 28.0
+                break
+        for vnet, vx, vy, vr in local_vias:
+            if vnet == pnet:
+                continue
+            if math.hypot(px - vx, py - vy) < pr + vr + 0.25:
+                penalty += 28.0
+                break
+    return penalty
 
 
 def _seed_passive_near_anchor_pin(
@@ -1244,6 +1365,7 @@ def _seed_passive_near_anchor_pin(
     obstacles: list[tuple[float, float, float, float, set[str]]],
     keepouts: list[dict[str, Any]],
     dest_hint_xy: tuple[float, float] | None = None,
+    local_copper: tuple[list[tuple[str, str, float, float, float, float, float]], list[tuple[str, float, float, float]]] | None = None,
 ) -> tuple[float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
     """Find a fast, collision-free, space- and rotation-aware seed pose next to `anchor_meta`.
 
@@ -1442,10 +1564,27 @@ def _seed_passive_near_anchor_pin(
                     if d_out + 0.1 < d_in:
                         dest_bonus = -0.8
 
+                copper_penalty = 0.0
+                if local_copper is not None:
+                    copper_penalty = _pad_copper_short_penalty(
+                        cand_pads,
+                        str(pm.get("layer") or "F.Cu"),
+                        local_copper[0],
+                        local_copper[1],
+                    )
                 center_d = math.hypot(cx - tx, cy - ty)
                 out_dot = (cx - ax) * (tx - ax) + (cy - ay) * (ty - ay)
                 side_bonus = -0.5 if out_dot > 0 else 0.5
-                score = avg_pad_d + 0.25 * center_d + bend_penalty + facing_penalty + crossing_penalty + side_bonus + dest_bonus
+                score = (
+                    avg_pad_d
+                    + 0.25 * center_d
+                    + bend_penalty
+                    + facing_penalty
+                    + crossing_penalty
+                    + copper_penalty
+                    + side_bonus
+                    + dest_bonus
+                )
                 if best is None or score < best[0]:
                     best = (score, cx, cy, rot, cand_bb, cand_pads)
             # Only early-exit for simple 1-shared-net parts when already tight & crossing-free
@@ -1762,6 +1901,9 @@ def _detect_passive_autocomplete(
     ab = anchor_meta["bbox"]
     seed_obstacles.append((ab[0], ab[1], ab[2], ab[3], set(anchor_meta["sides"])))
 
+    # Collect nearby existing copper tracks/vias so placement avoids shorting pads onto routed traces
+    local_copper = _local_copper_obstacles(snap, (ax, ay), radius_mm=18.0)
+
     # Build working poses sequentially in hop order so chained parts (J1->F1->D9->D1, L1->C6/C13/C22)
     # seed right off their already-seeded parent's exit pad!
     working: dict[str, dict[str, Any]] = {}
@@ -1808,6 +1950,7 @@ def _detect_passive_autocomplete(
                 seed_obstacles,
                 keepouts,
                 dest_hint_xy=dest_hint_xy,
+                local_copper=local_copper,
             )
             if seeded is None and parent_meta is not anchor_meta:
                 # Fallback to main anchor if parent's neighborhood is tightly packed
@@ -1822,6 +1965,7 @@ def _detect_passive_autocomplete(
                         seed_obstacles,
                         keepouts,
                         dest_hint_xy=dest_hint_xy,
+                        local_copper=local_copper,
                     )
             if seeded is None:
                 continue
@@ -1867,7 +2011,7 @@ def _detect_passive_autocomplete(
     # Diff-pair matched series passive alignment (e.g. R5 & R6 on USBD- / USBD+ coming out of D4):
     # align identical 2-pin pair resistors side-by-side at matching rotation facing their parent pins!
     all_working_nets = [n for ref in working for n in fp_meta[ref]["nets"] if not is_gnd_net(n)]
-    dp_list, _ = _split_diff_pairs(all_working_nets, fp_meta=fp_meta)
+    dp_list, _ = _split_diff_pairs(all_working_nets, fp_meta=fp_meta, board=snap.get("board"))
     for _pat, p_net, n_net in dp_list:
         p_refs = [r for r in working if p_net in fp_meta[r]["nets"] and len(fp_meta[r]["pads"]) == 2]
         n_refs = [r for r in working if n_net in fp_meta[r]["nets"] and len(fp_meta[r]["pads"]) == 2]
@@ -2147,8 +2291,9 @@ def _format_route_summary(
     nets: list[str],
     *,
     fp_meta: dict[str, dict[str, Any]] | None = None,
+    board: Any = None,
 ) -> str:
-    dps, singles = _split_diff_pairs(nets, fp_meta=fp_meta)
+    dps, singles = _split_diff_pairs(nets, fp_meta=fp_meta, board=board)
     parts: list[str] = []
     if dps:
         dp_w = "diff pair" if len(dps) == 1 else "diff pairs"
@@ -2211,7 +2356,7 @@ def _detect_multiselect_route_ready(
     sel_preview = ", ".join(sel_onboard[:4])
     if len(sel_onboard) > 4:
         sel_preview += f", +{len(sel_onboard) - 4}"
-    summary = _format_route_summary(f"between {sel_preview}", unrouted_nets, fp_meta=fp_meta)
+    summary = _format_route_summary(f"between {sel_preview}", unrouted_nets, fp_meta=fp_meta, board=snap.get("board"))
 
     return {
         "kind": "multiselect_route",
@@ -2313,7 +2458,7 @@ def _detect_cluster_route_ready(
         return None
 
     neighbor_parts = sorted(participating_parts - {anchor_ref}, key=_ref_sort_key)
-    summary = _format_route_summary(f"around {anchor_ref}", unrouted_nets, fp_meta=fp_meta)
+    summary = _format_route_summary(f"around {anchor_ref}", unrouted_nets, fp_meta=fp_meta, board=snap.get("board"))
 
     return {
         "kind": "cluster_route_ready",
@@ -2826,7 +2971,7 @@ def _route_local_nets_detailed(
     engines: list[str] = []
 
     snap_for_dp = _extract_board_snapshot(board)
-    diff_pairs, single_nets = _split_diff_pairs(local_nets, fp_meta=snap_for_dp.get("fp_meta"))
+    diff_pairs, single_nets = _split_diff_pairs(local_nets, fp_meta=snap_for_dp.get("fp_meta"), board=board)
 
     # 1) Route differential pairs FIRST as coupled Dubins pairs (only when all pads of the pair are on-board)
     for dp_pat, p_net, n_net in diff_pairs:

@@ -1,0 +1,796 @@
+"""Unit & HeadlessBoard end-to-end tests for the Ghost Tab predictive autocomplete engine."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import uuid
+from pathlib import Path
+from typing import Any, Sequence
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from kipy.board_types import (  # noqa: E402
+    BoardLayer,
+    BoardRectangle,
+    BoardSegment,
+    BoardShape,
+    BoardText,
+    FootprintInstance,
+    Track,
+    Zone,
+    ZoneType,
+)
+from kipy.geometry import Box2, Vector2  # noqa: E402
+from kipy.proto.board import board_types_pb2  # noqa: E402
+from kipy.util.units import from_mm, to_mm  # noqa: E402
+
+from tools import ghost_tab  # noqa: E402
+from tools.cluster_optimizer import _boxes_overlap, rotate_offset_kicad  # noqa: E402
+from tools.headless_board import HeadlessBoard, _close_all_headless, has_kicad_pcbnew  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Lightweight pure-Python kipy-compatible MockBoard for sub-ms unit tests
+# ---------------------------------------------------------------------------
+
+
+def _make_fp(
+    ref: str,
+    val: str,
+    x_mm: float,
+    y_mm: float,
+    pads_local: list[tuple[str, float, float, str]],
+    *,
+    rot_deg: float = 0.0,
+    w_mm: float = 2.0,
+    h_mm: float = 1.2,
+    locked: bool = False,
+    layer: int = BoardLayer.BL_F_Cu,
+) -> tuple[FootprintInstance, Box2]:
+    pb = board_types_pb2.FootprintInstance()
+    uid = uuid.uuid4().hex
+    pb.id.value = uid
+    pb.position.x_nm = from_mm(x_mm)
+    pb.position.y_nm = from_mm(y_mm)
+    pb.orientation.value_degrees = float(rot_deg)
+    pb.layer = int(layer)
+    pb.locked = 1 if locked else 0
+
+    for pnum, ldx, ldy, net in pads_local:
+        rx, ry = rotate_offset_kicad(ldx, ldy, rot_deg)
+        pad_pb = board_types_pb2.Pad()
+        pad_pb.id.value = uuid.uuid4().hex
+        pad_pb.number = str(pnum)
+        pad_pb.position.x_nm = from_mm(x_mm + rx)
+        pad_pb.position.y_nm = from_mm(y_mm + ry)
+        pad_pb.net.name = str(net)
+        pad_pb.type = board_types_pb2.PadType.PT_SMD
+        cl = pad_pb.pad_stack.copper_layers.add()
+        cl.layer = int(layer)
+        cl.size.x_nm = from_mm(0.8)
+        cl.size.y_nm = from_mm(0.8)
+        any_item = pb.definition.items.add()
+        any_item.Pack(pad_pb)
+
+    fp = FootprintInstance(pb)
+    fp.reference_field.text.value = ref
+    fp.value_field.text.value = val
+
+    # Compute rotated AABB
+    corners = [(-0.5 * w_mm, -0.5 * h_mm), (0.5 * w_mm, -0.5 * h_mm), (0.5 * w_mm, 0.5 * h_mm), (-0.5 * w_mm, 0.5 * h_mm)]
+    xs = [x_mm + rotate_offset_kicad(cx, cy, rot_deg)[0] for cx, cy in corners]
+    ys = [y_mm + rotate_offset_kicad(cx, cy, rot_deg)[1] for cx, cy in corners]
+    bb = Box2.from_xywh(from_mm(min(xs)), from_mm(min(ys)), from_mm(max(xs) - min(xs)), from_mm(max(ys) - min(ys)))
+    return fp, bb
+
+
+def _make_track(x1: float, y1: float, x2: float, y2: float, net: str, width_mm: float = 0.25) -> Track:
+    pb = board_types_pb2.Track()
+    pb.id.value = uuid.uuid4().hex
+    pb.start.x_nm = from_mm(x1)
+    pb.start.y_nm = from_mm(y1)
+    pb.end.x_nm = from_mm(x2)
+    pb.end.y_nm = from_mm(y2)
+    pb.width.value_nm = from_mm(width_mm)
+    pb.layer = int(BoardLayer.BL_F_Cu)
+    pb.net.name = net
+    return Track(pb)
+
+
+def _make_keepout(x0: float, y0: float, x1: float, y1: float) -> tuple[Zone, Box2]:
+    pb = board_types_pb2.Zone()
+    pb.id.value = uuid.uuid4().hex
+    pb.name = "KO1"
+    pb.type = board_types_pb2.ZoneType.ZT_RULE_AREA
+    pb.layers.append(int(BoardLayer.BL_F_Cu))
+    z = Zone(pb)
+    bb = Box2.from_xywh(from_mm(x0), from_mm(y0), from_mm(x1 - x0), from_mm(y1 - y0))
+    return z, bb
+
+
+class _MockBoard:
+    """In-memory board mock implementing the exact `kipy` interface used by `ghost_tab`."""
+
+    def __init__(self, width_mm: float = 80.0, height_mm: float = 60.0) -> None:
+        self._fps: list[FootprintInstance] = []
+        self._tracks: list[Track] = []
+        self._vias: list[Any] = []
+        self._zones: list[Zone] = []
+        self._shapes: list[Any] = []
+        self._texts: list[BoardText] = []
+        self._bboxes: dict[str, Box2] = {}
+        self._selection: list[Any] = []
+        self._ag_kicad_client = None  # causes live_commit to bypass BeginCommit
+
+        edge = BoardRectangle()
+        edge.id.value = uuid.uuid4().hex
+        edge.layer = int(BoardLayer.BL_Edge_Cuts)
+        edge.top_left = Vector2.from_xy_mm(0.0, 0.0)
+        edge.bottom_right = Vector2.from_xy_mm(width_mm, height_mm)
+        self._shapes.append(edge)
+        self._bboxes[edge.id.value] = Box2.from_xywh(0, 0, from_mm(width_mm), from_mm(height_mm))
+
+    def add_fp(self, fp: FootprintInstance, bb: Box2) -> None:
+        self._fps.append(fp)
+        self._bboxes[fp.id.value] = bb
+
+    def add_track(self, tr: Track) -> None:
+        self._tracks.append(tr)
+
+    def add_zone(self, z: Zone, bb: Box2) -> None:
+        self._zones.append(z)
+        self._bboxes[z.id.value] = bb
+
+    def get_footprints(self) -> list[FootprintInstance]:
+        return list(self._fps)
+
+    def get_tracks(self) -> list[Track]:
+        return list(self._tracks)
+
+    def get_vias(self) -> list[Any]:
+        return list(self._vias)
+
+    def get_zones(self) -> list[Zone]:
+        return list(self._zones)
+
+    def get_shapes(self) -> list[Any]:
+        return list(self._shapes)
+
+    def get_text(self) -> list[BoardText]:
+        return list(self._texts)
+
+    def get_item_bounding_box(self, item: Any) -> Box2 | None:
+        uid = getattr(getattr(item, "id", None), "value", "")
+        return self._bboxes.get(uid)
+
+    def get_selection(self) -> list[Any]:
+        return list(self._selection)
+
+    def set_selection(self, items: Sequence[Any]) -> None:
+        self._selection = list(items)
+
+    def create_items(self, items: Sequence[Any]) -> list[Any]:
+        out: list[Any] = []
+        for it in items:
+            if hasattr(it, "id") and not it.id.value:
+                it.id.value = uuid.uuid4().hex
+            if isinstance(it, BoardText):
+                self._texts.append(it)
+            elif isinstance(it, (BoardRectangle, BoardSegment, BoardShape)):
+                self._shapes.append(it)
+            elif isinstance(it, Track):
+                self._tracks.append(it)
+            out.append(it)
+        return out
+
+    def remove_items(self, items: Sequence[Any]) -> None:
+        rm_ids = {getattr(getattr(it, "id", None), "value", "") for it in items}
+        rm_objs = {id(it) for it in items}
+        self._texts = [t for t in self._texts if t.id.value not in rm_ids and id(t) not in rm_objs]
+        self._shapes = [s for s in self._shapes if s.id.value not in rm_ids and id(s) not in rm_objs]
+
+    def update_items(self, items: Sequence[Any]) -> list[Any]:
+        return list(items)
+
+
+@pytest.fixture(autouse=True)
+def _clean_ghost_state() -> None:
+    ghost_tab.reset_ghost_state()
+
+
+def _build_ldo_board() -> _MockBoard:
+    board = _MockBoard(width_mm=80.0, height_mm=60.0)
+    # Anchor LDO U2 at (25, 25)
+    u2, u2_bb = _make_fp(
+        "U2",
+        "AMS1117-3.3",
+        25.0,
+        25.0,
+        [("1", -2.2, -1.5, "GND"), ("2", 2.2, 0.0, "+3.3V"), ("3", -2.2, 1.5, "VIN_5V")],
+        w_mm=5.6,
+        h_mm=4.4,
+        locked=True,
+    )
+    board.add_fp(u2, u2_bb)
+
+    # Off-board input decoupling cap C5
+    c5, c5_bb = _make_fp(
+        "C5",
+        "10uF",
+        95.0,
+        15.0,
+        [("1", -0.8, 0.0, "VIN_5V"), ("2", 0.8, 0.0, "GND")],
+        w_mm=2.2,
+        h_mm=1.4,
+    )
+    board.add_fp(c5, c5_bb)
+
+    # Far (> 6mm) output decoupling cap C7
+    c7, c7_bb = _make_fp(
+        "C7",
+        "10uF",
+        55.0,
+        45.0,
+        [("1", -0.8, 0.0, "+3.3V"), ("2", 0.8, 0.0, "GND")],
+        w_mm=2.2,
+        h_mm=1.4,
+    )
+    board.add_fp(c7, c7_bb)
+
+    # Unrelated obstacle IC U9 nearby on top side + keepout on bottom
+    u9, u9_bb = _make_fp(
+        "U9",
+        "AT24C256",
+        25.0,
+        17.0,
+        [("1", -1.5, 0.0, "SDA"), ("2", 1.5, 0.0, "SCL")],
+        w_mm=4.5,
+        h_mm=3.5,
+        locked=True,
+    )
+    board.add_fp(u9, u9_bb)
+
+    ko, ko_bb = _make_keepout(22.0, 29.0, 28.0, 34.0)
+    board.add_zone(ko, ko_bb)
+    return board
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Unit Tests
+# ---------------------------------------------------------------------------
+
+
+def test_passive_autocomplete_around_ldo_sub_200ms() -> None:
+    """Off-board & far decoupling caps around LDO U2 snap pin-facing cleanly in <200ms."""
+    board = _build_ldo_board()
+
+    # Add a pre-existing user graphic on Eco1.User that must NEVER be deleted
+    user_txt = BoardText()
+    user_txt.id.value = uuid.uuid4().hex
+    user_txt.layer = int(BoardLayer.BL_Eco1_User)
+    user_txt.value = "USER NOTE DO NOT TOUCH"
+    user_txt.position = Vector2.from_xy_mm(5.0, 5.0)
+    board._texts.append(user_txt)
+
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)
+
+    # Must be JSON-serializable and fast
+    encoded = json.dumps(res)
+    assert encoded
+    assert res["has_suggestion"] is True, res
+    assert res["kind"] == "passive_autocomplete"
+    assert res["anchor_ref"] == "U2"
+    assert res["elapsed_ms"] < 200.0, f"Too slow: {res['elapsed_ms']} ms"
+    assert set(res["parts"]) == {"C5", "C7"}
+    assert "U2" in res["summary"] and "C5" in res["summary"] and "C7" in res["summary"]
+    assert res["routes_count"] >= 2
+
+    # Every move must be strictly inside Edge.Cuts, near U2, and collision/keepout free
+    u2_box = (25.0 - 2.8, 25.0 - 2.2, 25.0 + 2.8, 25.0 + 2.2)
+    u9_box = (25.0 - 2.25, 17.0 - 1.75, 25.0 + 2.25, 17.0 + 1.75)
+    ko_box = (22.0, 29.0, 28.0, 34.0)
+    placed_boxes: list[tuple[float, float, float, float]] = []
+
+    for m in res["moves"]:
+        x, y, bw, bh = m["x_mm"], m["y_mm"], m["bbox_w"], m["bbox_h"]
+        cand_box = (x - 0.5 * bw, y - 0.5 * bh, x + 0.5 * bw, y + 0.5 * bh)
+        assert cand_box[0] >= 0.4 and cand_box[1] >= 0.4 and cand_box[2] <= 79.6 and cand_box[3] <= 59.6, cand_box
+        assert not _boxes_overlap(cand_box, u2_box, gap=0.2), (m, u2_box)
+        assert not _boxes_overlap(cand_box, u9_box, gap=0.2), (m, u9_box)
+        assert not _boxes_overlap(cand_box, ko_box, gap=0.0), (m, ko_box)
+        for prev in placed_boxes:
+            assert not _boxes_overlap(cand_box, prev, gap=0.2), (m, prev)
+        placed_boxes.append(cand_box)
+        assert math.hypot(x - 25.0, y - 25.0) <= 10.0, f"{m['ref']} not snapped near U2: {m}"
+
+    # Verify pin-facing orientation: each passive's matching-net pad is closer to U2's matching pin than its GND pad
+    moves_by_ref = {m["ref"]: m for m in res["moves"]}
+    c5m = moves_by_ref["C5"]
+    c5_vin_dx, c5_vin_dy = rotate_offset_kicad(-0.8, 0.0, c5m["rotation_deg"])
+    c5_gnd_dx, c5_gnd_dy = rotate_offset_kicad(0.8, 0.0, c5m["rotation_deg"])
+    assert math.hypot((c5m["x_mm"] + c5_vin_dx) - 22.8, (c5m["y_mm"] + c5_vin_dy) - 26.5) < math.hypot(
+        (c5m["x_mm"] + c5_gnd_dx) - 22.8, (c5m["y_mm"] + c5_gnd_dy) - 26.5
+    ), f"C5 VIN_5V pad not facing U2 VIN pin: {c5m}"
+
+    c7m = moves_by_ref["C7"]
+    c7_v33_dx, c7_v33_dy = rotate_offset_kicad(-0.8, 0.0, c7m["rotation_deg"])
+    c7_gnd_dx, c7_gnd_dy = rotate_offset_kicad(0.8, 0.0, c7m["rotation_deg"])
+    assert math.hypot((c7m["x_mm"] + c7_v33_dx) - 27.2, (c7m["y_mm"] + c7_v33_dy) - 25.0) < math.hypot(
+        (c7m["x_mm"] + c7_gnd_dx) - 27.2, (c7m["y_mm"] + c7_gnd_dy) - 25.0
+    ), f"C7 +3.3V pad not facing U2 +3.3V pin: {c7m}"
+
+    # Verify [KP-GHOST] overlay items were drawn on Eco1.User
+    eco_texts = [t for t in board.get_text() if int(t.layer) == int(BoardLayer.BL_Eco1_User)]
+    ghost_texts = [t for t in eco_texts if t.value.startswith(ghost_tab.GHOST_TAG_PREFIX)]
+    assert len(ghost_texts) == 2
+    eco_shapes = [s for s in board.get_shapes() if int(s.layer) == int(BoardLayer.BL_Eco1_User)]
+    assert any(isinstance(s, BoardRectangle) for s in eco_shapes)
+    assert any(isinstance(s, BoardSegment) for s in eco_shapes)
+
+    # Clearing overlay removes ONLY ghost items, preserving user text!
+    removed = ghost_tab.clear_ghost_overlay(board=board)
+    assert removed >= 6
+    remaining_texts = [t.value for t in board.get_text()]
+    assert remaining_texts == ["USER NOTE DO NOT TOUCH"]
+    remaining_eco_shapes = [s for s in board.get_shapes() if int(s.layer) == int(BoardLayer.BL_Eco1_User)]
+    assert remaining_eco_shapes == []
+
+
+def test_passive_autocomplete_rotates_nearby_backtracked_cap() -> None:
+    """A nearby passive (<=6mm) rotated 180 deg backwards triggers an orientation fix."""
+    board = _MockBoard(width_mm=80.0, height_mm=60.0)
+    u2, u2_bb = _make_fp(
+        "U2",
+        "LDO",
+        25.0,
+        25.0,
+        [("1", -2.0, 0.0, "VIN_5V"), ("2", 2.0, 0.0, "+3.3V")],
+        w_mm=4.8,
+        h_mm=3.6,
+        locked=True,
+    )
+    board.add_fp(u2, u2_bb)
+
+    # C5 is close (3.8 mm from U2 pad 2 at x=27) but pad 1 (+3.3V) faces AWAY (+X) while GND faces U2!
+    c5, c5_bb = _make_fp(
+        "C5",
+        "1uF",
+        30.8,
+        25.0,
+        [("1", 0.8, 0.0, "+3.3V"), ("2", -0.8, 0.0, "GND")],
+        rot_deg=0.0,
+        w_mm=2.2,
+        h_mm=1.2,
+    )
+    board.add_fp(c5, c5_bb)
+
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    assert res["has_suggestion"] is True, res
+    assert res["kind"] == "passive_autocomplete"
+    assert res["parts"] == ["C5"]
+    # Rotated ~180 degrees so +3.3V pad faces U2!
+    c5_move = res["moves"][0]
+    assert abs(((c5_move["rotation_deg"] - 180.0 + 180.0) % 360.0) - 180.0) < 1.0 or c5_move["x_mm"] < 30.8
+
+
+def _build_three_channel_board(*, route_ch1: bool = True) -> _MockBoard:
+    board = _MockBoard(width_mm=100.0, height_mm=80.0)
+
+    # Shared 16-pin MCU hub U1 at top-left
+    mcu_pads = [(str(i + 1), -4.0 + (i % 8) * 1.1, -3.0 if i < 8 else 3.0, f"IO_{i}") for i in range(16)]
+    mcu_pads[0] = ("1", -4.0, -3.0, "GATE_1")
+    mcu_pads[1] = ("2", -2.9, -3.0, "GATE_2")
+    mcu_pads[2] = ("3", -1.8, -3.0, "GATE_3")
+    u1, u1_bb = _make_fp("U1", "ESP32", 15.0, 12.0, mcu_pads, w_mm=10.0, h_mm=8.0, locked=True)
+    board.add_fp(u1, u1_bb)
+
+    # 3 identical pump channels: (J, Q, D, R)
+    # Ch 1 placed cleanly inside Edge.Cuts around (20, 35)
+    channels_spec = [
+        (1, "J3", "Q1", "D5", "R7", 20.0, 35.0),
+        (2, "J4", "Q2", "D6", "R8", 115.0, 20.0),  # off-board
+        (3, "J5", "Q3", "D7", "R9", 115.0, 40.0),  # off-board
+    ]
+    for idx, jref, qref, dref, rref, bx, by in channels_spec:
+        drain = f"DRAIN_{idx}"
+        gate = f"GATE_{idx}"
+        gate_r = f"GATE_R_{idx}"
+
+        j_fp, j_bb = _make_fp(
+            jref,
+            "Screw_Terminal_01x02",
+            bx,
+            by,
+            [("1", -1.2, 0.0, "+12V"), ("2", 1.2, 0.0, drain)],
+            w_mm=4.4,
+            h_mm=3.0,
+        )
+        q_fp, q_bb = _make_fp(
+            qref,
+            "AO3400A",
+            bx,
+            by + 5.0,
+            [("1", -1.0, 0.8, gate_r), ("2", 1.0, 0.8, "GND"), ("3", 0.0, -0.8, drain)],
+            w_mm=3.0,
+            h_mm=2.6,
+        )
+        d_fp, d_bb = _make_fp(
+            dref,
+            "SS34",
+            bx + 4.5,
+            by,
+            [("1", -1.0, 0.0, drain), ("2", 1.0, 0.0, "+12V")],
+            w_mm=3.0,
+            h_mm=1.8,
+        )
+        r_fp, r_bb = _make_fp(
+            rref,
+            "100R",
+            bx - 3.5,
+            by + 5.0,
+            [("1", -0.8, 0.0, gate), ("2", 0.8, 0.0, gate_r)],
+            w_mm=2.2,
+            h_mm=1.2,
+        )
+        for fp, bb in ((j_fp, j_bb), (q_fp, q_bb), (d_fp, d_bb), (r_fp, r_bb)):
+            board.add_fp(fp, bb)
+
+    if route_ch1:
+        # Internal tracks connecting Ch 1 (J3 <-> Q1 <-> D5 on DRAIN_1, R7 <-> Q1 on GATE_R_1)
+        board.add_track(_make_track(21.2, 35.0, 20.0, 39.2, "DRAIN_1"))
+        board.add_track(_make_track(21.2, 35.0, 23.5, 35.0, "DRAIN_1"))
+        board.add_track(_make_track(17.3, 40.0, 19.0, 40.8, "GATE_R_1"))
+
+    return board
+
+
+def test_channel_replication_detects_routed_channel_and_stacks_siblings_inside_edge_cuts() -> None:
+    """1 routed channel + 2 off-board sibling channels -> stacked ghost placements inside Edge.Cuts."""
+    board = _build_three_channel_board(route_ch1=True)
+
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["J3"], board=board, draw_overlay=True)
+    assert res["has_suggestion"] is True, res
+    assert res["kind"] == "channel_replication"
+    assert res["elapsed_ms"] < 200.0, f"Too slow: {res['elapsed_ms']} ms"
+    assert len(res["moves"]) == 8  # 2 sibling channels * 4 parts
+    assert set(res["parts"]) == {"J4", "Q2", "D6", "R8", "J5", "Q3", "D7", "R9"}
+    assert "2 sibling channels" in res["summary"]
+    assert "(8 parts)" in res["summary"]
+    assert res["routes_count"] >= 4
+
+    # All replicated parts must fit strictly inside Edge.Cuts (0..100, 0..80) with zero overlaps
+    ch1_boxes = [
+        (
+            to_mm(board.get_item_bounding_box(fp).pos.x),
+            to_mm(board.get_item_bounding_box(fp).pos.y),
+            to_mm(board.get_item_bounding_box(fp).pos.x + board.get_item_bounding_box(fp).size.x),
+            to_mm(board.get_item_bounding_box(fp).pos.y + board.get_item_bounding_box(fp).size.y),
+        )
+        for fp in board.get_footprints()
+        if fp.reference_field.text.value in {"U1", "J3", "Q1", "D5", "R7"}
+    ]
+    move_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+    for m in res["moves"]:
+        x, y, bw, bh = m["x_mm"], m["y_mm"], m["bbox_w"], m["bbox_h"]
+        mb = (x - 0.5 * bw, y - 0.5 * bh, x + 0.5 * bw, y + 0.5 * bh)
+        assert mb[0] >= 0.4 and mb[1] >= 0.4 and mb[2] <= 99.6 and mb[3] <= 79.6, (m, mb)
+        for ob in ch1_boxes:
+            assert not _boxes_overlap(mb, ob, gap=0.2), (m, ob)
+        for prev_ref, pb in move_boxes:
+            assert not _boxes_overlap(mb, pb, gap=0.2), (m["ref"], prev_ref)
+        move_boxes.append((m["ref"], mb))
+
+
+def test_channel_replication_does_not_trigger_when_source_channel_unrouted() -> None:
+    """Unrouted channel must NOT trigger channel replication."""
+    board = _build_three_channel_board(route_ch1=False)
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["Q1"], board=board, draw_overlay=False)
+    assert res["has_suggestion"] is False or res["kind"] != "channel_replication"
+
+
+def test_dismissal_suppresses_retrigger_and_resets_on_selection_change() -> None:
+    """Dismissing suppresses immediate re-trigger on same selection; changing selection resets it."""
+    board = _build_ldo_board()
+
+    # 1) Initial prediction triggers
+    r1 = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)
+    assert r1["has_suggestion"] is True
+    sid = r1["suggestion_id"]
+
+    # 2) Dismiss removes overlay and suppresses immediate re-trigger on ["U2"]
+    d_res = ghost_tab.dismiss_ghost_suggestion(sid, board=board)
+    assert d_res["ok"] is True and d_res["dismissed"] is True
+    assert d_res["cleared_overlay_items"] > 0
+    assert not any(t.value.startswith(ghost_tab.GHOST_TAG_PREFIX) for t in board.get_text())
+
+    r2 = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)
+    assert r2["has_suggestion"] is False
+
+    # 3) Selecting something else clears dismissal memory
+    r_other = ghost_tab.predict_ghost_suggestion(selected_refs=["U9"], board=board, draw_overlay=True)
+    assert r_other["has_suggestion"] is False
+
+    # 4) Re-selecting U2 triggers again cleanly
+    r3 = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)
+    assert r3["has_suggestion"] is True
+    assert r3["suggestion_id"] != sid
+
+    # 5) Dismiss again, then move U2 -> new anchor_xy triggers even with same selection ["U2"]!
+    ghost_tab.dismiss_ghost_suggestion(r3["suggestion_id"], board=board)
+    assert ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)["has_suggestion"] is False
+    u2_fp = next(fp for fp in board.get_footprints() if fp.reference_field.text.value == "U2")
+    u2_fp.position = Vector2.from_xy_mm(35.0, 25.0)
+    r4 = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    assert r4["has_suggestion"] is True
+
+
+def test_accept_ghost_suggestion_on_mock_board_moves_parts_and_clears_overlay() -> None:
+    """Accepting a passive suggestion clears overlay, updates footprint poses, and removes active ghost."""
+    board = _build_ldo_board()
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)
+    assert res["has_suggestion"] is True
+    sid = res["suggestion_id"]
+
+    acc = ghost_tab.accept_ghost_suggestion(sid, board=board, route=False)
+    assert acc["ok"] is True
+    assert acc["kind"] == "passive_autocomplete"
+    assert acc["moved"] == 2
+    assert sid not in ghost_tab._ACTIVE_GHOST
+    # Overlay must be cleared
+    assert not any(t.value.startswith(ghost_tab.GHOST_TAG_PREFIX) for t in board.get_text())
+
+    # Footprint objects must now sit at the proposed coordinates
+    by_ref = {fp.reference_field.text.value: fp for fp in board.get_footprints()}
+    for m in res["moves"]:
+        fp = by_ref[m["ref"]]
+        assert abs(to_mm(fp.position.x) - m["x_mm"]) < 0.01
+        assert abs(to_mm(fp.position.y) - m["y_mm"]) < 0.01
+
+
+def test_accept_passive_routes_fallback_to_route_segments_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When autoroute_nets fails (e.g. no KRT binary), accept_ghost_suggestion falls back to route_segments_batch."""
+    import tools.autoroute as autoroute_mod
+    import tools.placement as placement_mod
+    import tools.routing_and_rules as rr_mod
+
+    board = _build_ldo_board()
+    monkeypatch.setattr(ghost_tab, "connect", lambda: (None, board))
+
+    calls: dict[str, Any] = {"moved": 0, "autoroute": 0, "batch": 0}
+
+    def _fake_move(moves: list[dict[str, Any]], commit_message: str = "") -> str:
+        calls["moved"] += len(moves)
+        return json.dumps({"status": "ok", "moved": moves})
+
+    def _fail_autoroute(*args: Any, **kwargs: Any) -> str:
+        calls["autoroute"] += 1
+        raise RuntimeError("KRT router binary not installed")
+
+    def _fake_batch(routes: list[dict[str, Any]], **kwargs: Any) -> str:
+        calls["batch"] += len(routes)
+        return json.dumps({"status": "ok", "tracks_created": len(routes)})
+
+    monkeypatch.setattr(placement_mod, "move_footprints", _fake_move)
+    monkeypatch.setattr(autoroute_mod, "autoroute_nets", _fail_autoroute)
+    monkeypatch.setattr(rr_mod, "route_segments_batch", _fake_batch)
+
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)
+    assert res["has_suggestion"] is True
+
+    acc = ghost_tab.accept_ghost_suggestion(res["suggestion_id"], board=None, route=True)
+    assert acc["ok"] is True
+    assert acc["moved"] == 2
+    assert acc["routed"] >= 2
+    assert calls["moved"] == 2 and calls["autoroute"] == 1 and calls["batch"] >= 2
+
+
+def test_accept_channel_replication_calls_replicate_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accepting a channel_replication ghost delegates each sibling channel to replicate_channel."""
+    import tools.placement as placement_mod
+
+    board = _build_three_channel_board(route_ch1=True)
+    monkeypatch.setattr(ghost_tab, "connect", lambda: (None, board))
+
+    rep_calls: list[dict[str, Any]] = []
+
+    def _fake_replicate(
+        source_refs: list[str],
+        target_refs: list[str],
+        anchor_offset_mm: list[float] | None = None,
+        copy_routing: bool = True,
+        reroute: bool = True,
+    ) -> str:
+        rep_calls.append(
+            {
+                "source_refs": list(source_refs),
+                "target_refs": list(target_refs),
+                "anchor_offset_mm": list(anchor_offset_mm or []),
+            }
+        )
+        return json.dumps({"status": "ok", "cloned_tracks": 3, "routed_nets": []})
+
+    monkeypatch.setattr(placement_mod, "replicate_channel", _fake_replicate)
+
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["J3"], board=board, draw_overlay=True)
+    assert res["has_suggestion"] is True and res["kind"] == "channel_replication"
+
+    acc = ghost_tab.accept_ghost_suggestion(res["suggestion_id"], board=None, route=True)
+    assert acc["ok"] is True
+    assert acc["kind"] == "channel_replication"
+    assert acc["moved"] == 8
+    assert acc["routed"] == 6
+    assert len(rep_calls) == 2
+
+
+def test_active_ghost_store_is_bounded_lru_and_dense_board_stays_sub_200ms() -> None:
+    """_ACTIVE_GHOST is bounded LRU, and prediction on a 60-part dense board stays well under 200ms."""
+    for i in range(ghost_tab._MAX_ACTIVE_GHOSTS + 5):
+        ghost_tab._store_active_ghost(f"sid-{i}", {"kind": "passive_autocomplete", "moves": []})
+    assert len(ghost_tab._ACTIVE_GHOST) == ghost_tab._MAX_ACTIVE_GHOSTS
+    assert "sid-0" not in ghost_tab._ACTIVE_GHOST
+    assert f"sid-{ghost_tab._MAX_ACTIVE_GHOSTS + 4}" in ghost_tab._ACTIVE_GHOST
+
+    ghost_tab.reset_ghost_state()
+    board = _build_ldo_board()
+    # Add 50 unrelated background components + 80 tracks to simulate a dense board
+    for k in range(50):
+        bx = 6.0 + (k % 10) * 7.0
+        by = 6.0 + (k // 10) * 10.0
+        if math.hypot(bx - 25.0, by - 25.0) < 12.0:
+            bx += 35.0
+        fp, bb = _make_fp(
+            f"R{100 + k}",
+            "10k",
+            bx,
+            by,
+            [("1", -0.8, 0.0, f"NET_{k}"), ("2", 0.8, 0.0, "GND")],
+            w_mm=2.0,
+            h_mm=1.2,
+            locked=True,
+        )
+        board.add_fp(fp, bb)
+        board.add_track(_make_track(bx - 0.8, by, bx - 0.8, by + 2.0, f"NET_{k}"))
+        board.add_track(_make_track(bx + 0.8, by, bx + 0.8, by + 2.0, "GND"))
+
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)
+    assert res["has_suggestion"] is True
+    assert res["elapsed_ms"] < 200.0, f"Dense board too slow: {res['elapsed_ms']} ms"
+
+
+# ---------------------------------------------------------------------------
+# End-to-End HeadlessBoard Test (auto-skipped on CI without KiCad pcbnew)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not has_kicad_pcbnew(), reason="KiCad pcbnew not installed on this host")
+def test_headless_board_e2e_ghost_overlay_dismiss_and_accept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end HeadlessBoard test: Eco1.User [KP-GHOST] overlay -> dismiss -> re-predict -> accept persists on disk."""
+    pcb = tmp_path / "ghost_tab_e2e.kicad_pcb"
+    pcb.write_text(
+        """(kicad_pcb
+\t(version 20241229)
+\t(generator "pcbnew")
+\t(layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (42 "Eco1.User" user) (46 "F.CrtYd" user) (37 "F.SilkS" user))
+\t(net 0 "")
+\t(net 1 "GND")
+\t(net 2 "VIN_5V")
+\t(net 3 "+3.3V")
+\t(gr_rect (start 0 0) (end 60 50) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+\t(footprint "Regulator:SOT-223" (layer "F.Cu") (at 25 25 0) (locked yes)
+\t\t(property "Reference" "U2" (at 0 -3 0) (layer "F.SilkS"))
+\t\t(property "Value" "AMS1117-3.3" (at 0 3 0) (layer "F.Fab"))
+\t\t(fp_rect (start -2.8 -2.2) (end 2.8 2.2) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+\t\t(pad "1" smd rect (at -2.2 -1.2) (size 1.0 1.0) (layers "F.Cu") (net 1 "GND"))
+\t\t(pad "2" smd rect (at 2.2 0.0) (size 1.0 1.4) (layers "F.Cu") (net 3 "+3.3V"))
+\t\t(pad "3" smd rect (at -2.2 1.2) (size 1.0 1.0) (layers "F.Cu") (net 2 "VIN_5V"))
+\t)
+\t(footprint "Capacitor_SMD:C_0805" (layer "F.Cu") (at 75 10 0)
+\t\t(property "Reference" "C5" (at 0 -1.5 0) (layer "F.SilkS"))
+\t\t(property "Value" "10uF" (at 0 1.5 0) (layer "F.Fab"))
+\t\t(fp_rect (start -1.2 -0.7) (end 1.2 0.7) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+\t\t(pad "1" smd rect (at -0.8 0) (size 0.8 1.0) (layers "F.Cu") (net 2 "VIN_5V"))
+\t\t(pad "2" smd rect (at 0.8 0) (size 0.8 1.0) (layers "F.Cu") (net 1 "GND"))
+\t)
+\t(footprint "Capacitor_SMD:C_0805" (layer "F.Cu") (at 52 42 0)
+\t\t(property "Reference" "C7" (at 0 -1.5 0) (layer "F.SilkS"))
+\t\t(property "Value" "10uF" (at 0 1.5 0) (layer "F.Fab"))
+\t\t(fp_rect (start -1.2 -0.7) (end 1.2 0.7) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+\t\t(pad "1" smd rect (at -0.8 0) (size 0.8 1.0) (layers "F.Cu") (net 3 "+3.3V"))
+\t\t(pad "2" smd rect (at 0.8 0) (size 0.8 1.0) (layers "F.Cu") (net 1 "GND"))
+\t)
+)
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("KICAD_PILOT_HEADLESS_PCB", str(pcb))
+    try:
+        _close_all_headless()
+        board = HeadlessBoard(pcb)
+        created_overlay_items: list[Any] = []
+        removed_overlay_items: list[Any] = []
+        orig_create = board.create_items
+        orig_remove = board.remove_items
+
+        def _spy_create(items: Sequence[Any]) -> list[Any]:
+            created_overlay_items.extend(items)
+            return orig_create(items)
+
+        def _spy_remove(items: Sequence[Any]) -> None:
+            removed_overlay_items.extend(items)
+            return orig_remove(items)
+
+        monkeypatch.setattr(board, "create_items", _spy_create)
+        monkeypatch.setattr(board, "remove_items", _spy_remove)
+
+        # 1) Predict via live selection on HeadlessBoard
+        u2_fp = next(fp for fp in board.get_footprints() if fp.reference_field.text.value == "U2")
+        board.clear_selection()
+        board.add_to_selection([u2_fp])
+
+        pred = ghost_tab.predict_ghost_suggestion(selected_refs=None, board=board, draw_overlay=True)
+        assert pred["has_suggestion"] is True, pred
+        assert pred["kind"] == "passive_autocomplete"
+        assert set(pred["parts"]) == {"C5", "C7"}
+        assert pred["elapsed_ms"] < 300.0, f"Headless predict exceeded 300ms: {pred['elapsed_ms']} ms"
+
+        # Verify [KP-GHOST] items were emitted onto Eco1.User
+        ghost_texts = [
+            it for it in created_overlay_items
+            if isinstance(it, BoardText) and int(it.layer) == int(BoardLayer.BL_Eco1_User)
+            and it.value.startswith(ghost_tab.GHOST_TAG_PREFIX)
+        ]
+        ghost_rects = [
+            it for it in created_overlay_items
+            if isinstance(it, BoardRectangle) and int(it.layer) == int(BoardLayer.BL_Eco1_User)
+        ]
+        ghost_segs = [
+            it for it in created_overlay_items
+            if isinstance(it, BoardSegment) and int(it.layer) == int(BoardLayer.BL_Eco1_User)
+        ]
+        assert len(ghost_texts) == 2
+        assert len(ghost_rects) == 2
+        assert len(ghost_segs) >= 2
+
+        # 2) Dismiss removes overlay cleanly and suppresses immediate re-trigger
+        dismissed = ghost_tab.dismiss_ghost_suggestion(pred["suggestion_id"], board=board)
+        assert dismissed["ok"] is True and dismissed["dismissed"] is True
+        assert dismissed["cleared_overlay_items"] == len(created_overlay_items)
+        assert len(removed_overlay_items) == len(created_overlay_items)
+        assert ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)["has_suggestion"] is False
+
+        # 3) Reset selection, re-predict, and accept -> moves footprints onto board on disk!
+        ghost_tab.predict_ghost_suggestion(selected_refs=[], board=board, draw_overlay=True)
+        pred2 = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)
+        assert pred2["has_suggestion"] is True
+
+        acc = ghost_tab.accept_ghost_suggestion(pred2["suggestion_id"], board=board, route=False)
+        assert acc["ok"] is True
+        assert acc["moved"] == 2
+        board.close()
+        _close_all_headless()
+
+        # Re-open fresh HeadlessBoard from disk to confirm persisted on-board positions!
+        reopened = HeadlessBoard(pcb)
+        try:
+            fps = {fp.reference_field.text.value: fp for fp in reopened.get_footprints() if fp.reference_field}
+            for ref in ("C5", "C7"):
+                px = to_mm(fps[ref].position.x)
+                py = to_mm(fps[ref].position.y)
+                assert 0.5 <= px <= 59.5 and 0.5 <= py <= 49.5, f"{ref} still off-board: ({px}, {py})"
+                assert math.hypot(px - 25.0, py - 25.0) <= 10.0, f"{ref} not snapped near U2: ({px}, {py})"
+            # Locked U2 stays untouched
+            assert abs(to_mm(fps["U2"].position.x) - 25.0) < 1e-3
+            assert abs(to_mm(fps["U2"].position.y) - 25.0) < 1e-3
+        finally:
+            reopened.close()
+    finally:
+        _close_all_headless()

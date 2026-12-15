@@ -1,0 +1,1957 @@
+"""Sub-second (<300ms) predictive Ghost Tab Passive & Channel Autocomplete engine.
+
+Provides Cursor-Tab-style deterministic layout & routing predictions on the live KiCad board
+with zero LLM calls:
+- Detector A (`channel_replication`): Detects when the selected footprint(s) belong to a placed &
+  routed multi-channel subcircuit while >= 1 isomorphic sibling channel is off-board or unrouted,
+  proposing stacked collision-free sibling placements + preview copper inside Edge.Cuts.
+- Detector B (`passive_autocomplete`): Detects when a selected anchor IC/regulator/connector
+  (`U*`, `J*`, `VR*`, `PS*`, `IC*`) has off-board, far (>6 mm), or backtracked 2/3-pin passives
+  (`C*`, `R*`, `D*`, `L*`, `FB*`), snapping & orienting them via `solve_cluster_layout` with
+  direct Manhattan preview wires.
+- Non-destructive `Eco1.User` ghost overlay (`[KP-GHOST]` tagged graphics) with atomic
+  Accept (`Tab`) and Dismiss (`Esc`) lifecycle.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+import json
+import math
+import os
+import re
+import time
+import uuid
+from typing import Any, Iterable
+
+from kipy.board_types import (
+    BoardLayer,
+    BoardRectangle,
+    BoardSegment,
+    BoardText,
+    FootprintInstance,
+    ZoneType,
+)
+from kipy.geometry import Angle, Vector2
+from kipy.util.units import from_mm, to_mm
+
+from tools.cluster_optimizer import (
+    _boxes_overlap,
+    is_gnd_net,
+    is_power_net,
+    is_test_point,
+    rotate_offset_kicad,
+    solve_cluster_layout,
+)
+from tools.ipc_client import connect, fp_by_ref, live_commit
+
+GHOST_TAG_PREFIX = "[KP-GHOST]"
+GHOST_OVERLAY_LAYER = "Eco1.User"
+
+_MAX_ACTIVE_GHOSTS = 16
+_ACTIVE_GHOST: dict[str, dict[str, Any]] = {}
+_DISMISSED_KEYS: set[str] = set()
+_DISMISSED_SELECTION: tuple[str, ...] | None = None
+_GHOST_ITEM_IDS: set[str] = set()
+_GHOST_ITEMS_BY_BOARD: dict[int, list[Any]] = {}
+_GHOST_SHAPE_SIGS_BY_BOARD: dict[int, set[tuple[str, int, int, int, int]]] = {}
+
+_OVERLAY_LAYER_MAP: dict[str, int] = {
+    "eco1.user": int(BoardLayer.BL_Eco1_User),
+    "eco2.user": int(BoardLayer.BL_Eco2_User),
+    "user.drawings": int(BoardLayer.BL_Dwgs_User),
+    "dwgs.user": int(BoardLayer.BL_Dwgs_User),
+    "user.comments": int(BoardLayer.BL_Cmts_User),
+    "cmts.user": int(BoardLayer.BL_Cmts_User),
+}
+
+_ANCHOR_REF_RE = re.compile(r"^(U|J|VR|PS|IC)(?:\d+|[_\-].*)?$", re.IGNORECASE)
+_PASSIVE_REF_RE = re.compile(r"^(C|R|D|L|FB)(?:\d+|[_\-].*)?$", re.IGNORECASE)
+_SYMMETRIC_2PIN_RE = re.compile(r"^(R|C|L|FB)\d+", re.IGNORECASE)
+_MECH_REF_RE = re.compile(r"^(H|MH|FID|TP|NT)\d*", re.IGNORECASE)
+_GLOBAL_POWER_RE = re.compile(
+    r"^([+\-]?\d+(\.\d+)?v.*|vcc.*|vdd.*|vbat.*|vbus.*|vin.*|vout.*|"
+    r"gnd.*|agnd.*|dgnd.*|pgnd.*|gnda.*|gndd.*|vss.*|earth.*|3v3.*|5v.*|12v.*|24v.*)$",
+    re.IGNORECASE,
+)
+
+
+def reset_ghost_state() -> None:
+    """Clear all in-memory ghost suggestion, dismissal, and overlay tracking state."""
+    global _DISMISSED_SELECTION
+    _ACTIVE_GHOST.clear()
+    _DISMISSED_KEYS.clear()
+    _DISMISSED_SELECTION = None
+    _GHOST_ITEM_IDS.clear()
+    _GHOST_ITEMS_BY_BOARD.clear()
+    _GHOST_SHAPE_SIGS_BY_BOARD.clear()
+
+
+def _is_unconnected_net(net: str) -> bool:
+    n = (net or "").strip()
+    return (not n) or n.lower().startswith("unconnected-")
+
+
+def _is_global_power_net(net: str) -> bool:
+    n = (net or "").strip()
+    if not n:
+        return False
+    return bool(_GLOBAL_POWER_RE.match(n))
+
+
+def _ref_prefix(ref: str) -> str:
+    return re.sub(r"\d+$", "", ref.strip()).upper()
+
+
+def _ref_sort_key(ref: str) -> tuple[str, int, str]:
+    m = re.match(r"^([A-Za-z_]+)(\d+)(.*)$", ref.strip())
+    if m:
+        return (m.group(1).upper(), int(m.group(2)), m.group(3))
+    return (ref.strip().upper(), 0, "")
+
+
+def _angle_diff_deg(a: float, b: float) -> float:
+    return abs(((a - b + 180.0) % 360.0) - 180.0)
+
+
+def _pt_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _transform_bbox(
+    bbox: tuple[float, float, float, float],
+    orig_pos: tuple[float, float],
+    orig_rot: float,
+    new_pos: tuple[float, float],
+    new_rot: float,
+) -> tuple[float, float, float, float]:
+    """Rotate & translate an axis-aligned footprint bbox from `(orig_pos, orig_rot)` to `(new_pos, new_rot)`."""
+    ox, oy = orig_pos
+    nx, ny = new_pos
+    delta = (new_rot - orig_rot) % 360.0
+    if abs(delta) < 1e-6:
+        dx, dy = nx - ox, ny - oy
+        return (bbox[0] + dx, bbox[1] + dy, bbox[2] + dx, bbox[3] + dy)
+    corners = (
+        (bbox[0] - ox, bbox[1] - oy),
+        (bbox[2] - ox, bbox[1] - oy),
+        (bbox[2] - ox, bbox[3] - oy),
+        (bbox[0] - ox, bbox[3] - oy),
+    )
+    xs: list[float] = []
+    ys: list[float] = []
+    for cx, cy in corners:
+        rx, ry = rotate_offset_kicad(cx, cy, delta)
+        xs.append(nx + rx)
+        ys.append(ny + ry)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _transform_pads(
+    pads: list[dict[str, Any]],
+    orig_pos: tuple[float, float],
+    orig_rot: float,
+    new_pos: tuple[float, float],
+    new_rot: float,
+) -> list[dict[str, Any]]:
+    ox, oy = orig_pos
+    nx, ny = new_pos
+    delta = (new_rot - orig_rot) % 360.0
+    out: list[dict[str, Any]] = []
+    for p in pads:
+        rx, ry = rotate_offset_kicad(p["x_mm"] - ox, p["y_mm"] - oy, delta)
+        q = dict(p)
+        q["x_mm"] = nx + rx
+        q["y_mm"] = ny + ry
+        out.append(q)
+    return out
+
+
+def _is_inside_board(
+    bbox: tuple[float, float, float, float],
+    board_bbox: tuple[float, float, float, float] | None,
+    margin_mm: float = 0.5,
+) -> bool:
+    if board_bbox is None:
+        return True
+    return (
+        bbox[0] >= board_bbox[0] + margin_mm - 1e-6
+        and bbox[1] >= board_bbox[1] + margin_mm - 1e-6
+        and bbox[2] <= board_bbox[2] - margin_mm + 1e-6
+        and bbox[3] <= board_bbox[3] - margin_mm + 1e-6
+    )
+
+
+def _point_inside_board(
+    x: float,
+    y: float,
+    board_bbox: tuple[float, float, float, float] | None,
+    tol_mm: float = 0.5,
+) -> bool:
+    if board_bbox is None:
+        return True
+    return (
+        board_bbox[0] - tol_mm <= x <= board_bbox[2] + tol_mm
+        and board_bbox[1] - tol_mm <= y <= board_bbox[3] + tol_mm
+    )
+
+
+def _pose_is_clear(
+    cand_bb: tuple[float, float, float, float],
+    sides: set[str],
+    board_bbox: tuple[float, float, float, float] | None,
+    obstacles: list[tuple[float, float, float, float, set[str]]],
+    keepouts: list[dict[str, Any]],
+    min_gap_mm: float = 0.35,
+    edge_margin_mm: float = 0.5,
+) -> bool:
+    if not _is_inside_board(cand_bb, board_bbox, margin_mm=edge_margin_mm):
+        return False
+    for ko in keepouts:
+        if not (ko["layers"] & sides):
+            continue
+        if _boxes_overlap(cand_bb, ko["bbox"], gap=0.05):
+            return False
+    for ox0, oy0, ox1, oy1, osides in obstacles:
+        if not (osides & sides):
+            continue
+        if _boxes_overlap(cand_bb, (ox0, oy0, ox1, oy1), gap=min_gap_mm):
+            return False
+    return True
+
+
+def _resolve_overlay_layer_id(board: Any, layer: str = GHOST_OVERLAY_LAYER) -> int:
+    key = (layer or GHOST_OVERLAY_LAYER).strip().lower()
+    if key in _OVERLAY_LAYER_MAP:
+        return _OVERLAY_LAYER_MAP[key]
+    try:
+        lid = int(board.get_layer_by_name(layer))
+        # Safety guard: NEVER allow ghost overlay graphics onto a copper layer!
+        if lid not in (
+            int(BoardLayer.BL_F_Cu),
+            int(BoardLayer.BL_B_Cu),
+            int(BoardLayer.BL_In1_Cu),
+            int(BoardLayer.BL_In2_Cu),
+            int(BoardLayer.BL_In3_Cu),
+            int(BoardLayer.BL_In4_Cu),
+        ):
+            return lid
+    except Exception:
+        pass
+    return int(BoardLayer.BL_Eco1_User)
+
+
+def _make_dismissal_key(
+    kind: str,
+    refs: Iterable[str],
+    anchor_xy: tuple[float, float],
+) -> str:
+    sorted_refs = ",".join(sorted({str(r) for r in refs if r}))
+    return f"{kind}|{sorted_refs}|{round(float(anchor_xy[0]), 1):.1f},{round(float(anchor_xy[1]), 1):.1f}"
+
+
+def _shape_signature(item: Any) -> tuple[str, int, int, int, int] | None:
+    try:
+        if isinstance(item, BoardRectangle):
+            return (
+                "rect",
+                round(to_mm(item.top_left.x) * 100),
+                round(to_mm(item.top_left.y) * 100),
+                round(to_mm(item.bottom_right.x) * 100),
+                round(to_mm(item.bottom_right.y) * 100),
+            )
+        if isinstance(item, BoardSegment):
+            return (
+                "seg",
+                round(to_mm(item.start.x) * 100),
+                round(to_mm(item.start.y) * 100),
+                round(to_mm(item.end.x) * 100),
+                round(to_mm(item.end.y) * 100),
+            )
+    except Exception:
+        return None
+    return None
+
+
+def _item_uuid(item: Any) -> str:
+    try:
+        uid = getattr(getattr(item, "id", None), "value", "")
+        return str(uid or "")
+    except Exception:
+        return ""
+
+
+def _resolve_selected_refs(board: Any, selected_refs: list[str] | None) -> list[str]:
+    if selected_refs is not None:
+        return [str(r).strip() for r in selected_refs if str(r).strip()]
+    refs: list[str] = []
+    seen: set[str] = set()
+    try:
+        sel = board.get_selection() or []
+    except Exception:
+        sel = []
+    for item in sel:
+        ref = ""
+        rf = getattr(item, "reference_field", None)
+        if rf is not None:
+            txt = getattr(rf, "text", None)
+            ref = str(getattr(txt, "value", "") or "").strip()
+        elif isinstance(item, str):
+            ref = item.strip()
+        if ref and ref not in seen:
+            seen.add(ref)
+            refs.append(ref)
+    return refs
+
+
+def _extract_board_snapshot(board: Any) -> dict[str, Any]:
+    """Single-pass fast extraction of footprints, pads, tracks, keepouts, and Edge.Cuts bbox."""
+    # 1) Edge.Cuts bounding box
+    ex_xs: list[float] = []
+    ex_ys: list[float] = []
+    try:
+        shapes = list(board.get_shapes() or [])
+    except Exception:
+        shapes = []
+    for sh in shapes:
+        try:
+            if int(sh.layer) != int(BoardLayer.BL_Edge_Cuts):
+                continue
+            bb = board.get_item_bounding_box(sh)
+            if bb is not None:
+                ex_xs.extend([to_mm(bb.pos.x), to_mm(bb.pos.x + bb.size.x)])
+                ex_ys.extend([to_mm(bb.pos.y), to_mm(bb.pos.y + bb.size.y)])
+            elif hasattr(sh, "top_left") and hasattr(sh, "bottom_right"):
+                ex_xs.extend([to_mm(sh.top_left.x), to_mm(sh.bottom_right.x)])
+                ex_ys.extend([to_mm(sh.top_left.y), to_mm(sh.bottom_right.y)])
+            elif hasattr(sh, "start") and hasattr(sh, "end"):
+                ex_xs.extend([to_mm(sh.start.x), to_mm(sh.end.x)])
+                ex_ys.extend([to_mm(sh.start.y), to_mm(sh.end.y)])
+        except Exception:
+            continue
+    board_bbox: tuple[float, float, float, float] | None = None
+    if ex_xs and ex_ys:
+        min_x, max_x = min(ex_xs), max(ex_xs)
+        min_y, max_y = min(ex_ys), max(ex_ys)
+        if max_x - min_x > 1.0 and max_y - min_y > 1.0:
+            board_bbox = (min_x, min_y, max_x, max_y)
+
+    # 2) Keepout zones (rule areas)
+    keepouts: list[dict[str, Any]] = []
+    try:
+        zones = list(board.get_zones() or [])
+    except Exception:
+        zones = []
+    for z in zones:
+        try:
+            is_rule = False
+            if hasattr(z, "type") and getattr(z, "type", None) == ZoneType.ZT_RULE_AREA:
+                is_rule = True
+            elif hasattr(z, "is_rule_area"):
+                val = z.is_rule_area() if callable(z.is_rule_area) else z.is_rule_area
+                is_rule = bool(val)
+            if not is_rule:
+                continue
+            bb = board.get_item_bounding_box(z)
+            if bb is None:
+                continue
+            zx0, zy0 = to_mm(bb.pos.x), to_mm(bb.pos.y)
+            zw, zh = to_mm(bb.size.x), to_mm(bb.size.y)
+            if zw <= 1e-4 or zh <= 1e-4:
+                continue
+            z_layers: set[str] = set()
+            for lid in getattr(z, "layers", []) or []:
+                if int(lid) == int(BoardLayer.BL_F_Cu):
+                    z_layers.add("F.Cu")
+                elif int(lid) == int(BoardLayer.BL_B_Cu):
+                    z_layers.add("B.Cu")
+            keepouts.append(
+                {
+                    "bbox": (zx0, zy0, zx0 + zw, zy0 + zh),
+                    "layers": z_layers or {"F.Cu", "B.Cu"},
+                }
+            )
+        except Exception:
+            continue
+
+    # 3) Footprints & pads
+    try:
+        footprints = list(board.get_footprints() or [])
+    except Exception:
+        footprints = []
+
+    fp_meta: dict[str, dict[str, Any]] = {}
+    net_to_refs: dict[str, set[str]] = defaultdict(set)
+
+    for fp in footprints:
+        rf = getattr(fp, "reference_field", None)
+        ref = str(getattr(getattr(rf, "text", None), "value", "") or "").strip()
+        if not ref:
+            continue
+        vf = getattr(fp, "value_field", None)
+        val = str(getattr(getattr(vf, "text", None), "value", "") or "").strip()
+        fx = float(to_mm(fp.position.x))
+        fy = float(to_mm(fp.position.y))
+        rot = float(getattr(getattr(fp, "orientation", None), "degrees", 0.0) or 0.0) % 360.0
+        fp_layer_id = int(getattr(fp, "layer", BoardLayer.BL_F_Cu))
+        layer_name = "B.Cu" if fp_layer_id == int(BoardLayer.BL_B_Cu) else "F.Cu"
+        locked = bool(getattr(fp, "locked", False))
+
+        pads_out: list[dict[str, Any]] = []
+        nets_set: set[str] = set()
+        has_pth = False
+        raw_pads = getattr(getattr(fp, "definition", None), "pads", None) or []
+        for idx, p in enumerate(raw_pads):
+            net_name = str(getattr(getattr(p, "net", None), "name", "") or "").strip()
+            px = float(to_mm(p.position.x))
+            py = float(to_mm(p.position.y))
+            pnum = str(getattr(p, "number", str(idx + 1)) or str(idx + 1))
+            pr = 0.45
+            try:
+                cl = p.padstack.copper_layers
+                if cl:
+                    pr = max(to_mm(cl[0].size.x), to_mm(cl[0].size.y)) * 0.5
+            except Exception:
+                pass
+            is_pth = False
+            try:
+                pt_s = str(getattr(p, "pad_type", "") or "").upper()
+                if "PTH" in pt_s or "NPTH" in pt_s:
+                    is_pth = True
+                elif getattr(getattr(p, "padstack", None), "drill", None) is not None:
+                    if to_mm(p.padstack.drill.diameter.x) > 0.05:
+                        is_pth = True
+            except Exception:
+                pass
+            if is_pth:
+                has_pth = True
+            pads_out.append(
+                {
+                    "num": pnum,
+                    "x_mm": px,
+                    "y_mm": py,
+                    "radius_mm": max(pr, 0.2),
+                    "net": net_name,
+                    "is_pth": is_pth,
+                }
+            )
+            if not _is_unconnected_net(net_name):
+                nets_set.add(net_name)
+                net_to_refs[net_name].add(ref)
+
+        bbox: tuple[float, float, float, float] | None = None
+        try:
+            bb = board.get_item_bounding_box(fp)
+            if bb is not None:
+                bx0, by0 = float(to_mm(bb.pos.x)), float(to_mm(bb.pos.y))
+                bw, bh = float(to_mm(bb.size.x)), float(to_mm(bb.size.y))
+                if bw > 0.05 and bh > 0.05:
+                    bbox = (bx0, by0, bx0 + bw, by0 + bh)
+        except Exception:
+            bbox = None
+        if bbox is None:
+            if pads_out:
+                px0 = min(p["x_mm"] - p["radius_mm"] for p in pads_out) - 0.25
+                py0 = min(p["y_mm"] - p["radius_mm"] for p in pads_out) - 0.25
+                px1 = max(p["x_mm"] + p["radius_mm"] for p in pads_out) + 0.25
+                py1 = max(p["y_mm"] + p["radius_mm"] for p in pads_out) + 0.25
+                bbox = (px0, py0, px1, py1)
+            else:
+                bbox = (fx - 1.0, fy - 0.6, fx + 1.0, fy + 0.6)
+
+        sides = {"F.Cu", "B.Cu"} if has_pth else {layer_name}
+        is_offboard = not _point_inside_board(fx, fy, board_bbox, tol_mm=0.5)
+        fp_meta[ref] = {
+            "ref": ref,
+            "value": val,
+            "x_mm": fx,
+            "y_mm": fy,
+            "rotation_deg": rot,
+            "layer": layer_name,
+            "sides": sides,
+            "locked": locked,
+            "bbox": bbox,
+            "bbox_w": round(bbox[2] - bbox[0], 3),
+            "bbox_h": round(bbox[3] - bbox[1], 3),
+            "pads": pads_out,
+            "nets": nets_set,
+            "is_offboard": is_offboard,
+            "is_mech": bool(_MECH_REF_RE.match(ref)) or is_test_point(ref, val),
+            "fp_obj": fp,
+        }
+
+    # 4) Tracks & pad-touch index
+    tracks_by_net: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    try:
+        tracks = list(board.get_tracks() or [])
+    except Exception:
+        tracks = []
+    for tr in tracks:
+        try:
+            net_name = str(getattr(getattr(tr, "net", None), "name", "") or "").strip()
+            if not net_name:
+                continue
+            sx, sy = float(to_mm(tr.start.x)), float(to_mm(tr.start.y))
+            ex, ey = float(to_mm(tr.end.x)), float(to_mm(tr.end.y))
+            width_mm = float(to_mm(tr.width)) if getattr(tr, "width", None) else 0.25
+            lid = int(getattr(tr, "layer", BoardLayer.BL_F_Cu))
+            lname = "B.Cu" if lid == int(BoardLayer.BL_B_Cu) else "F.Cu"
+            tracks_by_net[net_name].append(
+                {
+                    "net": net_name,
+                    "sx": sx,
+                    "sy": sy,
+                    "ex": ex,
+                    "ey": ey,
+                    "width_mm": round(max(width_mm, 0.15), 3),
+                    "layer": lname,
+                }
+            )
+        except Exception:
+            continue
+
+    routed_pad_count: dict[str, int] = {}
+    for ref, m in fp_meta.items():
+        touched = 0
+        for p in m["pads"]:
+            net = p["net"]
+            if not net or net not in tracks_by_net:
+                continue
+            px, py, pr = p["x_mm"], p["y_mm"], p["radius_mm"]
+            tol = pr + 0.45
+            for tr in tracks_by_net[net]:
+                if _pt_seg_dist(px, py, tr["sx"], tr["sy"], tr["ex"], tr["ey"]) <= tol:
+                    touched += 1
+                    break
+        routed_pad_count[ref] = touched
+
+    return {
+        "board_bbox": board_bbox,
+        "keepouts": keepouts,
+        "fp_meta": fp_meta,
+        "net_to_refs": net_to_refs,
+        "tracks_by_net": tracks_by_net,
+        "routed_pad_count": routed_pad_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Detector A — Isomorphic Channel Replication
+# ---------------------------------------------------------------------------
+
+
+def _norm_channel_val(val: str) -> str:
+    s = (val or "").strip().upper()
+    if not s:
+        return ""
+    return re.sub(r"(?<=[A-Z_])\d+$", "#", s)[:16]
+
+
+def _detect_repeated_channel_groups_fast(snap: dict[str, Any]) -> list[list[list[str]]]:
+    """Fast pure-Python 1-hop/component isomorphism detector for repeated multi-channel circuits."""
+    fp_meta = snap["fp_meta"]
+    net_to_refs = snap["net_to_refs"]
+
+    major_hubs = {
+        r
+        for r, m in fp_meta.items()
+        if len(m["pads"]) >= 12 and not m["is_mech"]
+    }
+
+    adj: dict[str, set[str]] = defaultdict(set)
+    for net_name, refs_on_net in net_to_refs.items():
+        if _is_unconnected_net(net_name) or _is_global_power_net(net_name):
+            continue
+        valid_r = [
+            r
+            for r in refs_on_net
+            if r in fp_meta and not fp_meta[r]["is_mech"] and r not in major_hubs
+        ]
+        if 2 <= len(valid_r) <= 10:
+            for i, ra in enumerate(valid_r):
+                for rb in valid_r[i + 1 :]:
+                    adj[ra].add(rb)
+                    adj[rb].add(ra)
+
+    visited: set[str] = set()
+    components: list[list[str]] = []
+    for r in sorted(adj.keys(), key=_ref_sort_key):
+        if r in visited:
+            continue
+        comp: list[str] = []
+        stack = [r]
+        visited.add(r)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nb in sorted(adj.get(cur, ()), key=_ref_sort_key):
+                if nb not in visited:
+                    visited.add(nb)
+                    stack.append(nb)
+        if 2 <= len(comp) <= 10:
+            components.append(sorted(comp, key=_ref_sort_key))
+
+    def _comp_sig(comp: list[str]) -> tuple[tuple[str, int, str, int], ...]:
+        comp_set = set(comp)
+        rows = []
+        for r in comp:
+            m = fp_meta[r]
+            internal_deg = len(adj.get(r, set()) & comp_set)
+            rows.append((_ref_prefix(r), len(m["pads"]), _norm_channel_val(m["value"]), internal_deg))
+        return tuple(sorted(rows))
+
+    sig_groups: dict[tuple[tuple[str, int, str, int], ...], list[list[str]]] = defaultdict(list)
+    for comp in components:
+        sig_groups[_comp_sig(comp)].append(comp)
+
+    groups: list[list[list[str]]] = []
+    for ch_list in sig_groups.values():
+        if len(ch_list) >= 2:
+            groups.append(sorted(ch_list, key=lambda c: _ref_sort_key(c[0])))
+    return groups
+
+
+def _order_channel_refs(refs: list[str], fp_meta: dict[str, dict[str, Any]]) -> list[str]:
+    """Order channel parts with the primary anchor (connector/IC/FET, highest pad count) first."""
+    priority = {"J": 0, "U": 1, "Q": 2, "K": 3, "VR": 4, "D": 5, "L": 6, "R": 7, "C": 8}
+
+    def _key(r: str) -> tuple[int, int, tuple[str, int, str]]:
+        m = fp_meta[r]
+        pfx = _ref_prefix(r)
+        return (-len(m["pads"]), priority.get(pfx, 10), _ref_sort_key(r))
+
+    return sorted(refs, key=_key)
+
+
+def _map_channel_1to1(
+    src_ordered: list[str],
+    tgt_refs: list[str],
+    fp_meta: dict[str, dict[str, Any]],
+) -> list[str] | None:
+    """Map target channel footprints 1-to-1 onto `src_ordered` by part signature + topology."""
+    if len(src_ordered) != len(tgt_refs):
+        return None
+    src_set = set(src_ordered)
+    tgt_set = set(tgt_refs)
+
+    def _internal_neighbors(r: str, members: set[str]) -> list[tuple[str, int]]:
+        m = fp_meta[r]
+        nbs: set[str] = set()
+        for n in m["nets"]:
+            if _is_global_power_net(n):
+                continue
+            for other in members:
+                if other != r and n in fp_meta[other]["nets"]:
+                    nbs.add(other)
+        return sorted((_ref_prefix(o), len(fp_meta[o]["pads"])) for o in nbs)
+
+    def _role_sig(r: str, members: set[str]) -> tuple[str, int, str, tuple[tuple[str, int], ...]]:
+        m = fp_meta[r]
+        return (
+            _ref_prefix(r),
+            len(m["pads"]),
+            _norm_channel_val(m["value"]),
+            tuple(_internal_neighbors(r, members)),
+        )
+
+    remaining = list(sorted(tgt_refs, key=_ref_sort_key))
+    mapped: list[str] = []
+    for sref in src_ordered:
+        s_sig = _role_sig(sref, src_set)
+        match = next((t for t in remaining if _role_sig(t, tgt_set) == s_sig), None)
+        if match is None:
+            # Relax neighbor signature tie-breaker to (prefix, pad_count, norm_val)
+            sm = fp_meta[sref]
+            s_basic = (_ref_prefix(sref), len(sm["pads"]), _norm_channel_val(sm["value"]))
+            match = next(
+                (
+                    t
+                    for t in remaining
+                    if (_ref_prefix(t), len(fp_meta[t]["pads"]), _norm_channel_val(fp_meta[t]["value"])) == s_basic
+                ),
+                None,
+            )
+        if match is None:
+            return None
+        mapped.append(match)
+        remaining.remove(match)
+    return mapped
+
+
+def _build_channel_net_map_and_swaps(
+    src_ordered: list[str],
+    tgt_ordered: list[str],
+    fp_meta: dict[str, dict[str, Any]],
+) -> tuple[dict[str, str], set[str]]:
+    """Build 1-to-1 source->target net map and detect 180-deg pin-swapped symmetric 2-pin passives."""
+    src_to_tgt_net: dict[str, str] = {}
+    swapped_tgt_refs: set[str] = set()
+
+    # Pass 1: multi-pin / polarized parts establish unambiguous net map
+    sym2_pairs: list[tuple[str, str]] = []
+    for sref, tref in zip(src_ordered, tgt_ordered):
+        spads = fp_meta[sref]["pads"]
+        tpads = fp_meta[tref]["pads"]
+        if len(spads) == 2 and len(tpads) == 2 and _SYMMETRIC_2PIN_RE.match(sref):
+            sym2_pairs.append((sref, tref))
+            continue
+        t_by_num = {p["num"]: p["net"] for p in tpads}
+        for sp in spads:
+            sn = sp["net"]
+            tn = t_by_num.get(sp["num"], "")
+            if sn and tn:
+                src_to_tgt_net[sn] = tn
+
+    # Pass 2: symmetric 2-pin passives check direct vs swapped orientation
+    for sref, tref in sym2_pairs:
+        spads = fp_meta[sref]["pads"]
+        tpads = fp_meta[tref]["pads"]
+        s1, s2 = spads[0]["net"], spads[1]["net"]
+        t1, t2 = tpads[0]["net"], tpads[1]["net"]
+        direct_hits = int(bool(s1 and src_to_tgt_net.get(s1) == t1)) + int(bool(s2 and src_to_tgt_net.get(s2) == t2))
+        swapped_hits = int(bool(s1 and src_to_tgt_net.get(s1) == t2)) + int(bool(s2 and src_to_tgt_net.get(s2) == t1))
+        if swapped_hits > direct_hits:
+            swapped_tgt_refs.add(tref)
+            if s1 and t2 and s1 not in src_to_tgt_net:
+                src_to_tgt_net[s1] = t2
+            if s2 and t1 and s2 not in src_to_tgt_net:
+                src_to_tgt_net[s2] = t1
+        else:
+            if s1 and t1 and s1 not in src_to_tgt_net:
+                src_to_tgt_net[s1] = t1
+            if s2 and t2 and s2 not in src_to_tgt_net:
+                src_to_tgt_net[s2] = t2
+
+    return src_to_tgt_net, swapped_tgt_refs
+
+
+def _detect_channel_replication(
+    snap: dict[str, Any],
+    selected_refs: list[str],
+) -> dict[str, Any] | None:
+    """Detector A: Isomorphic multi-channel replication when selected channel is placed & routed."""
+    fp_meta = snap["fp_meta"]
+    board_bbox = snap["board_bbox"]
+    keepouts = snap["keepouts"]
+    tracks_by_net = snap["tracks_by_net"]
+    routed_pad_count = snap["routed_pad_count"]
+
+    sel_set = set(selected_refs)
+    groups = _detect_repeated_channel_groups_fast(snap)
+    if not groups:
+        return None
+
+    chosen_group: list[list[str]] | None = None
+    source_ch: list[str] | None = None
+    source_ch_idx = 1
+    for grp in groups:
+        for idx, ch in enumerate(grp, 1):
+            ch_set = set(ch)
+            if (sel_set & ch_set) and sel_set.issubset(ch_set):
+                chosen_group = grp
+                source_ch = ch
+                source_ch_idx = idx
+                break
+        if source_ch is not None:
+            break
+
+    if chosen_group is None or source_ch is None:
+        return None
+
+    # Source channel must be placed on-board AND routed (has copper tracks touching its pads)
+    if any(fp_meta[r]["is_offboard"] for r in source_ch):
+        return None
+    src_routed_pads = sum(routed_pad_count.get(r, 0) for r in source_ch)
+    if src_routed_pads < 1:
+        return None
+
+    # Find sibling channels that have parts off-board OR are unrouted
+    target_channels_raw: list[list[str]] = []
+    for ch in chosen_group:
+        if ch == source_ch:
+            continue
+        has_offboard = any(fp_meta[r]["is_offboard"] for r in ch)
+        ch_routed = sum(routed_pad_count.get(r, 0) for r in ch)
+        is_unrouted = ch_routed == 0 or ch_routed < max(1, src_routed_pads // 2)
+        if has_offboard or is_unrouted:
+            target_channels_raw.append(ch)
+
+    if not target_channels_raw:
+        return None
+
+    src_ordered = _order_channel_refs(source_ch, fp_meta)
+    src_anchor = src_ordered[0]
+    sax, say = fp_meta[src_anchor]["x_mm"], fp_meta[src_anchor]["y_mm"]
+
+    # Collective bounding box of source channel
+    sc_x0 = min(fp_meta[r]["bbox"][0] for r in src_ordered)
+    sc_y0 = min(fp_meta[r]["bbox"][1] for r in src_ordered)
+    sc_x1 = max(fp_meta[r]["bbox"][2] for r in src_ordered)
+    sc_y1 = max(fp_meta[r]["bbox"][3] for r in src_ordered)
+    cw = max(sc_x1 - sc_x0, 2.0)
+    ch_h = max(sc_y1 - sc_y0, 2.0)
+
+    # Extract relative internal source copper segments for ghost preview
+    src_nets: set[str] = set()
+    for r in src_ordered:
+        src_nets |= fp_meta[r]["nets"]
+    exp_x0, exp_y0, exp_x1, exp_y1 = sc_x0 - 2.0, sc_y0 - 2.0, sc_x1 + 2.0, sc_y1 + 2.0
+    src_rel_segs: list[dict[str, Any]] = []
+    for net in sorted(src_nets):
+        is_global = _is_global_power_net(net)
+        for tr in tracks_by_net.get(net, ()):
+            s_in = exp_x0 <= tr["sx"] <= exp_x1 and exp_y0 <= tr["sy"] <= exp_y1
+            e_in = exp_x0 <= tr["ex"] <= exp_x1 and exp_y0 <= tr["ey"] <= exp_y1
+            if (is_global and not (s_in and e_in)) or (not is_global and not (s_in or e_in)):
+                continue
+            src_rel_segs.append(
+                {
+                    "src_net": net,
+                    "rx1": tr["sx"] - sax,
+                    "ry1": tr["sy"] - say,
+                    "rx2": tr["ex"] - sax,
+                    "ry2": tr["ey"] - say,
+                    "layer": tr["layer"],
+                    "width_mm": tr["width_mm"],
+                }
+            )
+
+    # Fixed obstacles: all placed on-board footprints NOT belonging to target sibling channels
+    all_target_refs = {r for tch in target_channels_raw for r in tch}
+    occupied: list[tuple[float, float, float, float, set[str]]] = []
+    for ref, m in fp_meta.items():
+        if ref in all_target_refs or m["is_offboard"]:
+            continue
+        b = m["bbox"]
+        occupied.append((b[0], b[1], b[2], b[3], set(m["sides"])))
+
+    pitch_x = cw + 1.5
+    pitch_y = ch_h + 1.5
+
+    def _offset_valid(dx: float, dy: float) -> bool:
+        for sref in src_ordered:
+            sm = fp_meta[sref]
+            b = sm["bbox"]
+            cand_bb = (b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy)
+            if not _pose_is_clear(
+                cand_bb,
+                sm["sides"],
+                board_bbox,
+                occupied,
+                keepouts,
+                min_gap_mm=0.35,
+                edge_margin_mm=0.5,
+            ):
+                return False
+        return True
+
+    # Generate deterministic candidate stacking offsets inside Edge.Cuts
+    def _find_best_offset(tgt_anchor_ref: str, preferred_axis: str | None) -> tuple[float, float] | None:
+        candidates: list[tuple[float, float]] = []
+        seen_off: set[tuple[int, int]] = set()
+
+        def _add_off(dx: float, dy: float) -> None:
+            k = (round(dx * 20), round(dy * 20))
+            if k not in seen_off and (abs(dx) > 0.2 or abs(dy) > 0.2):
+                seen_off.add(k)
+                candidates.append((round(dx, 3), round(dy, 3)))
+
+        # If target anchor is locked and already on-board, prioritize its exact offset
+        tam = fp_meta[tgt_anchor_ref]
+        if tam["locked"] and not tam["is_offboard"]:
+            _add_off(tam["x_mm"] - sax, tam["y_mm"] - say)
+
+        # Primary 1D row/column stacking along +X, -X, +Y, -Y
+        for k in range(1, 9):
+            _add_off(k * pitch_x, 0.0)
+            _add_off(-k * pitch_x, 0.0)
+            _add_off(0.0, k * pitch_y)
+            _add_off(0.0, -k * pitch_y)
+
+        # 2D tiled grid around source channel
+        for gx in range(-4, 5):
+            for gy in range(-4, 5):
+                if gx == 0 and gy == 0:
+                    continue
+                _add_off(gx * pitch_x, gy * pitch_y)
+
+        # Fallback board-wide scan if Edge.Cuts is known and channel sits near a corner
+        if board_bbox is not None:
+            bx0, by0, bx1, by1 = board_bbox
+            step_x = max(2.0, min(pitch_x, 6.0))
+            step_y = max(2.0, min(pitch_y, 6.0))
+            x = bx0 + 0.6 + (sax - sc_x0)
+            while x <= bx1 - 0.6 - (sc_x1 - sax) + 1e-6:
+                y = by0 + 0.6 + (say - sc_y0)
+                while y <= by1 - 0.6 - (sc_y1 - say) + 1e-6:
+                    _add_off(x - sax, y - say)
+                    y += step_y
+                x += step_x
+
+        best: tuple[float, tuple[float, float]] | None = None
+        for dx, dy in candidates:
+            if not _offset_valid(dx, dy):
+                continue
+            dist = math.hypot(dx, dy)
+            aligned_x = abs(dy) < 0.05
+            aligned_y = abs(dx) < 0.05
+            axis_bonus = 0.0
+            if aligned_x or aligned_y:
+                axis_bonus -= 2.5
+            if preferred_axis == "x" and aligned_x:
+                axis_bonus -= 2.0
+            elif preferred_axis == "y" and aligned_y:
+                axis_bonus -= 2.0
+            # Mild preference for +X / +Y progression
+            if dx > 0 or dy > 0:
+                axis_bonus -= 0.25
+            score = dist + axis_bonus
+            if best is None or score < best[0]:
+                best = (score, (dx, dy))
+        return best[1] if best is not None else None
+
+    moves: list[dict[str, Any]] = []
+    routes: list[dict[str, Any]] = []
+    channel_plan_targets: list[dict[str, Any]] = []
+    preferred_axis: str | None = None
+
+    for raw_tch in target_channels_raw:
+        tgt_ordered = _map_channel_1to1(src_ordered, raw_tch, fp_meta)
+        if not tgt_ordered:
+            continue
+        off = _find_best_offset(tgt_ordered[0], preferred_axis)
+        if off is None:
+            continue
+        dx, dy = off
+        if preferred_axis is None:
+            if abs(dy) < 0.05:
+                preferred_axis = "x"
+            elif abs(dx) < 0.05:
+                preferred_axis = "y"
+
+        src_to_tgt_net, swapped_tgt_refs = _build_channel_net_map_and_swaps(src_ordered, tgt_ordered, fp_meta)
+        for sref, tref in zip(src_ordered, tgt_ordered):
+            sm = fp_meta[sref]
+            tx = round(sm["x_mm"] + dx, 3)
+            ty = round(sm["y_mm"] + dy, 3)
+            trot = round((sm["rotation_deg"] + (180.0 if tref in swapped_tgt_refs else 0.0)) % 360.0, 2)
+            sb = sm["bbox"]
+            placed_bb = (sb[0] + dx, sb[1] + dy, sb[2] + dx, sb[3] + dy)
+            occupied.append((placed_bb[0], placed_bb[1], placed_bb[2], placed_bb[3], set(sm["sides"])))
+            moves.append(
+                {
+                    "ref": tref,
+                    "x_mm": tx,
+                    "y_mm": ty,
+                    "rotation_deg": trot,
+                    "bbox_w": round(placed_bb[2] - placed_bb[0], 3),
+                    "bbox_h": round(placed_bb[3] - placed_bb[1], 3),
+                }
+            )
+
+        for seg in src_rel_segs:
+            tnet = src_to_tgt_net.get(seg["src_net"], seg["src_net"] if _is_global_power_net(seg["src_net"]) else "")
+            if not tnet:
+                continue
+            routes.append(
+                {
+                    "net": tnet,
+                    "x1": round(sax + dx + seg["rx1"], 3),
+                    "y1": round(say + dy + seg["ry1"], 3),
+                    "x2": round(sax + dx + seg["rx2"], 3),
+                    "y2": round(say + dy + seg["ry2"], 3),
+                    "layer": seg["layer"],
+                    "width_mm": seg["width_mm"],
+                }
+            )
+
+        channel_plan_targets.append(
+            {
+                "source_refs": list(src_ordered),
+                "target_refs": list(tgt_ordered),
+                "anchor_offset_mm": [round(dx, 3), round(dy, 3)],
+            }
+        )
+
+    if not moves:
+        return None
+
+    n_sib = len(channel_plan_targets)
+    sib_word = "sibling channel" if n_sib == 1 else "sibling channels"
+    src_preview = ", ".join(src_ordered[:5])
+    if len(src_ordered) > 5:
+        src_preview += f", +{len(src_ordered) - 5}"
+    summary = f"Replicate Ch {source_ch_idx} ({src_preview}) → {n_sib} {sib_word} ({len(moves)} parts)"
+    target_refs_all = [m["ref"] for m in moves]
+
+    return {
+        "kind": "channel_replication",
+        "title": "Channel Replication",
+        "summary": summary,
+        "anchor_ref": src_anchor,
+        "anchor_xy": (sax, say),
+        "parts": target_refs_all,
+        "moves": moves,
+        "routes": routes,
+        "local_nets": sorted({r["net"] for r in routes if not is_gnd_net(r["net"])}),
+        "channel_plan": {
+            "source_refs": list(src_ordered),
+            "target_channels": channel_plan_targets,
+        },
+        "dismissal_key": _make_dismissal_key("channel_replication", target_refs_all, (sax, say)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Detector B — Support Passive / Decoupling Autocomplete
+# ---------------------------------------------------------------------------
+
+
+def _seed_passive_near_anchor_pin(
+    pm: dict[str, Any],
+    anchor_meta: dict[str, Any],
+    target_pad: dict[str, Any],
+    shared_net: str,
+    board_bbox: tuple[float, float, float, float] | None,
+    obstacles: list[tuple[float, float, float, float, set[str]]],
+    keepouts: list[dict[str, Any]],
+) -> tuple[float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
+    """Find a fast, collision-free, pin-facing seed pose right next to `target_pad` on `anchor_meta`."""
+    ax, ay = anchor_meta["x_mm"], anchor_meta["y_mm"]
+    ab = anchor_meta["bbox"]
+    tx, ty = target_pad["x_mm"], target_pad["y_mm"]
+    orig_pos = (pm["x_mm"], pm["y_mm"])
+    orig_rot = pm["rotation_deg"]
+    orig_bb = pm["bbox"]
+    sides = pm["sides"]
+    pw = max(orig_bb[2] - orig_bb[0], 0.8)
+    ph = max(orig_bb[3] - orig_bb[1], 0.8)
+    half_max = 0.5 * max(pw, ph)
+    half_min = 0.5 * min(pw, ph)
+
+    # Determine primary outward side of target_pad relative to anchor bbox
+    side_dists = [
+        (abs(tx - ab[0]), (-1.0, 0.0)),
+        (abs(ab[2] - tx), (1.0, 0.0)),
+        (abs(ty - ab[1]), (0.0, -1.0)),
+        (abs(ab[3] - ty), (0.0, 1.0)),
+    ]
+    side_dists.sort(key=lambda item: item[0])
+
+    # Build candidate center coordinates right outside anchor edges facing target_pad
+    cand_centers: list[tuple[float, float]] = []
+    seen_c: set[tuple[int, int]] = set()
+
+    def _add_c(x: float, y: float) -> None:
+        k = (round(x * 10), round(y * 10))
+        if k not in seen_c:
+            seen_c.add(k)
+            cand_centers.append((round(x, 3), round(y, 3)))
+
+    gaps = (0.55, 1.1, 1.8, 2.7, 3.8, 5.2)
+    tangents = (0.0, -1.2, 1.2, -2.4, 2.4, -3.8, 3.8)
+    for _, (nx, ny) in side_dists:
+        for gap in gaps:
+            for half_dim in (half_min, half_max):
+                if nx < 0:
+                    bx = ab[0] - gap - half_dim
+                    for off_t in tangents:
+                        _add_c(bx, ty + off_t)
+                elif nx > 0:
+                    bx = ab[2] + gap + half_dim
+                    for off_t in tangents:
+                        _add_c(bx, ty + off_t)
+                elif ny < 0:
+                    by = ab[1] - gap - half_dim
+                    for off_t in tangents:
+                        _add_c(tx + off_t, by)
+                else:
+                    by = ab[3] + gap + half_dim
+                    for off_t in tangents:
+                        _add_c(tx + off_t, by)
+
+    # Radial fallback ring around target pad
+    for r in (2.2, 3.4, 4.8, 6.5):
+        for k in range(12):
+            ang = k * (2.0 * math.pi / 12.0)
+            _add_c(tx + r * math.cos(ang), ty + r * math.sin(ang))
+
+    best: tuple[float, float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None = None
+    for cx, cy in cand_centers:
+        for rot in (0.0, 90.0, 180.0, 270.0):
+            cand_bb = _transform_bbox(orig_bb, orig_pos, orig_rot, (cx, cy), rot)
+            if not _pose_is_clear(
+                cand_bb,
+                sides,
+                board_bbox,
+                obstacles,
+                keepouts,
+                min_gap_mm=0.35,
+                edge_margin_mm=0.5,
+            ):
+                continue
+            cand_pads = _transform_pads(pm["pads"], orig_pos, orig_rot, (cx, cy), rot)
+            # Distance from passive's matching-net pad to anchor target pad
+            match_dists = [
+                math.hypot(p["x_mm"] - tx, p["y_mm"] - ty)
+                for p in cand_pads
+                if p["net"] == shared_net
+            ]
+            pad_d = min(match_dists) if match_dists else math.hypot(cx - tx, cy - ty)
+            other_dists = [
+                math.hypot(p["x_mm"] - tx, p["y_mm"] - ty)
+                for p in cand_pads
+                if p["net"] != shared_net
+            ]
+            # Reward matching pad facing INWARD toward anchor pin (closer than other pad!)
+            facing_penalty = 0.0
+            if other_dists and pad_d > min(other_dists) + 0.05:
+                facing_penalty = 2.0
+            center_d = math.hypot(cx - tx, cy - ty)
+            # Slight preference for staying outside anchor center line
+            out_dot = (cx - ax) * (tx - ax) + (cy - ay) * (ty - ay)
+            side_bonus = -0.3 if out_dot > 0 else 0.3
+            score = pad_d + 0.3 * center_d + facing_penalty + side_bonus
+            if best is None or score < best[0]:
+                best = (score, cx, cy, rot, cand_bb, cand_pads)
+        # Early exit once we have a tight, clean pin-facing placement (< 2.6 mm pad distance)
+        if best is not None and best[0] < 3.2:
+            break
+
+    if best is None:
+        return None
+    return (best[1], best[2], best[3], best[4], best[5])
+
+
+def _manhattan_preview_segments(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    net: str,
+    anchor_center: tuple[float, float],
+) -> list[dict[str, Any]]:
+    x1, y1 = p1
+    x2, y2 = p2
+    if math.hypot(x2 - x1, y2 - y1) < 0.05:
+        return []
+    if abs(x2 - x1) <= 0.15 or abs(y2 - y1) <= 0.15:
+        return [{"net": net, "x1": round(x1, 3), "y1": round(y1, 3), "x2": round(x2, 3), "y2": round(y2, 3)}]
+    # Choose L-elbow farther from anchor IC body center so wire doesn't cross over IC
+    acx, acy = anchor_center
+    e1 = (x2, y1)
+    e2 = (x1, y2)
+    d1 = math.hypot(e1[0] - acx, e1[1] - acy)
+    d2 = math.hypot(e2[0] - acx, e2[1] - acy)
+    mx, my = e1 if d1 >= d2 else e2
+    return [
+        {"net": net, "x1": round(x1, 3), "y1": round(y1, 3), "x2": round(mx, 3), "y2": round(my, 3)},
+        {"net": net, "x1": round(mx, 3), "y1": round(my, 3), "x2": round(x2, 3), "y2": round(y2, 3)},
+    ]
+
+
+def _detect_passive_autocomplete(
+    snap: dict[str, Any],
+    selected_refs: list[str],
+) -> dict[str, Any] | None:
+    """Detector B: Snap & orient connected support passives around a selected anchor IC/regulator/connector."""
+    fp_meta = snap["fp_meta"]
+    net_to_refs = snap["net_to_refs"]
+    board_bbox = snap["board_bbox"]
+    keepouts = snap["keepouts"]
+    routed_pad_count = snap["routed_pad_count"]
+
+    # Pick primary anchor among selected footprints matching U*, J*, VR*, PS*, IC*
+    anchor_cands = [
+        r for r in selected_refs if r in fp_meta and _ANCHOR_REF_RE.match(r) and not fp_meta[r]["is_offboard"]
+    ]
+    if not anchor_cands:
+        return None
+    anchor_cands.sort(key=lambda r: (-len(fp_meta[r]["pads"]), _ref_sort_key(r)))
+    anchor_ref = anchor_cands[0]
+    anchor_meta = fp_meta[anchor_ref]
+    ax, ay = anchor_meta["x_mm"], anchor_meta["y_mm"]
+
+    # Non-GND nets present on anchor
+    anchor_pads_by_net: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in anchor_meta["pads"]:
+        net = p["net"]
+        if not _is_unconnected_net(net) and not is_gnd_net(net):
+            anchor_pads_by_net[net].append(p)
+    if not anchor_pads_by_net:
+        return None
+
+    # Pre-collect on-board anchor ICs per global rail so we don't steal another IC's placed decap
+    all_onboard_anchors = [
+        r
+        for r, m in fp_meta.items()
+        if _ANCHOR_REF_RE.match(r) and not m["is_offboard"]
+    ]
+
+    candidates: list[tuple[tuple[int, int, float, tuple[str, int, str]], str, str, dict[str, Any], float, bool]] = []
+    seen_p: set[str] = set()
+    for net, apads in anchor_pads_by_net.items():
+        refs_on_net = net_to_refs.get(net, set())
+        is_wide_rail = len(refs_on_net) > 4 and is_power_net(net)
+        for ref in refs_on_net:
+            if ref == anchor_ref or ref in seen_p or ref not in fp_meta:
+                continue
+            pm = fp_meta[ref]
+            if pm["locked"] or not _PASSIVE_REF_RE.match(ref):
+                continue
+            if not (2 <= len(pm["pads"]) <= 3):
+                continue
+
+            # Closest matching pad on anchor
+            target_pad = min(apads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
+            dist_pin = math.hypot(pm["x_mm"] - target_pad["x_mm"], pm["y_mm"] - target_pad["y_mm"])
+            is_off = pm["is_offboard"]
+
+            # On a wide board-wide power rail, don't steal a passive that's already snapped to a DIFFERENT anchor
+            if is_wide_rail and not is_off and dist_pin > 6.0:
+                my_d = math.hypot(pm["x_mm"] - ax, pm["y_mm"] - ay)
+                other_anchors = [
+                    r for r in all_onboard_anchors if r != anchor_ref and net in fp_meta[r]["nets"]
+                ]
+                if any(
+                    math.hypot(pm["x_mm"] - fp_meta[oa]["x_mm"], pm["y_mm"] - fp_meta[oa]["y_mm"]) + 0.5 < my_d
+                    for oa in other_anchors
+                ):
+                    continue
+
+            # Skip passives that are already close, on-board, and already routed
+            if not is_off and dist_pin <= 6.0 and routed_pad_count.get(ref, 0) > 0:
+                continue
+
+            seen_p.add(ref)
+            needs_snap = is_off or dist_pin > 6.0
+            sort_k = (0 if not is_power_net(net) else 1, 0 if is_off else 1, round(dist_pin, 3), _ref_sort_key(ref))
+            candidates.append((sort_k, ref, net, target_pad, dist_pin, needs_snap))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: item[0])
+    candidates = candidates[:8]  # Keep solve_cluster_layout strictly < 40 ms
+    cand_refs = {c[1] for c in candidates}
+    any_needs_snap = any(c[5] for c in candidates)
+
+    # Fixed obstacles: all placed on-board footprints outside {anchor_ref} U cand_refs
+    fixed_obstacles: list[tuple[float, float, float, float, set[str]]] = []
+    for ref, m in fp_meta.items():
+        if ref == anchor_ref or ref in cand_refs or m["is_offboard"]:
+            continue
+        b = m["bbox"]
+        fixed_obstacles.append((b[0], b[1], b[2], b[3], set(m["sides"])))
+
+    # Obstacles list used during seeding (includes anchor + already seeded passives)
+    seed_obstacles: list[tuple[float, float, float, float, set[str]]] = list(fixed_obstacles)
+    ab = anchor_meta["bbox"]
+    seed_obstacles.append((ab[0], ab[1], ab[2], ab[3], set(anchor_meta["sides"])))
+
+    # Build working poses (seeding off-board / far passives right next to anchor's target pin)
+    working: dict[str, dict[str, Any]] = {}
+    for _sk, ref, shared_net, target_pad, dist_pin, _needs_snap in candidates:
+        pm = fp_meta[ref]
+        if pm["is_offboard"] or dist_pin > 4.0:
+            seeded = _seed_passive_near_anchor_pin(
+                pm,
+                anchor_meta,
+                target_pad,
+                shared_net,
+                board_bbox,
+                seed_obstacles,
+                keepouts,
+            )
+            if seeded is None:
+                continue
+            sx, sy, srot, sbb, spads = seeded
+            working[ref] = {
+                "ref": ref,
+                "value": pm["value"],
+                "x_mm": sx,
+                "y_mm": sy,
+                "rotation_deg": srot,
+                "bbox": sbb,
+                "sides": set(pm["sides"]),
+                "locked": False,
+                "pads": spads,
+                "is_test_point": False,
+                "shared_net": shared_net,
+                "was_seeded": True,
+            }
+            seed_obstacles.append((sbb[0], sbb[1], sbb[2], sbb[3], set(pm["sides"])))
+        else:
+            working[ref] = {
+                "ref": ref,
+                "value": pm["value"],
+                "x_mm": pm["x_mm"],
+                "y_mm": pm["y_mm"],
+                "rotation_deg": pm["rotation_deg"],
+                "bbox": pm["bbox"],
+                "sides": set(pm["sides"]),
+                "locked": False,
+                "pads": list(pm["pads"]),
+                "is_test_point": False,
+                "shared_net": shared_net,
+                "was_seeded": False,
+            }
+            wb = pm["bbox"]
+            seed_obstacles.append((wb[0], wb[1], wb[2], wb[3], set(pm["sides"])))
+
+    if not working:
+        return None
+
+    # Assemble parts list for fast pure-Python cluster solver (<40ms)
+    solver_parts: list[dict[str, Any]] = [
+        {
+            "ref": anchor_ref,
+            "value": anchor_meta["value"],
+            "x_mm": anchor_meta["x_mm"],
+            "y_mm": anchor_meta["y_mm"],
+            "rotation_deg": anchor_meta["rotation_deg"],
+            "bbox": anchor_meta["bbox"],
+            "sides": set(anchor_meta["sides"]),
+            "locked": True,
+            "pads": list(anchor_meta["pads"]),
+            "is_test_point": False,
+        }
+    ]
+    for ref in sorted(working.keys(), key=_ref_sort_key):
+        w = working[ref]
+        solver_parts.append(
+            {
+                "ref": w["ref"],
+                "value": w["value"],
+                "x_mm": w["x_mm"],
+                "y_mm": w["y_mm"],
+                "rotation_deg": w["rotation_deg"],
+                "bbox": w["bbox"],
+                "sides": w["sides"],
+                "locked": False,
+                "pads": w["pads"],
+                "is_test_point": False,
+            }
+        )
+
+    sol = solve_cluster_layout(
+        parts=solver_parts,
+        fixed_obstacles=fixed_obstacles,
+        board_bbox=board_bbox,
+        keepouts=keepouts,
+        allow_translate=True,
+        move_test_points_to_perimeter=False,
+        step_mm=0.5,
+        max_shift_mm=2.5,
+        min_gap_mm=0.3,
+        edge_margin_mm=0.5,
+        anchor_refs=[anchor_ref],
+    )
+
+    # Apply solver refinements back onto working poses
+    sol_by_ref = {m["ref"]: m for m in (sol.get("moves") or [])}
+    if not any_needs_snap:
+        # All passives were already close & on-board: require real orientation/wirelength/backtrack win
+        wl_gain = float(sol.get("wirelength_before_mm", 0.0)) - float(sol.get("wirelength_after_mm", 0.0))
+        bt_gain = float(sol.get("backtrack_before", 0.0)) - float(sol.get("backtrack_after", 0.0))
+        cr_gain = int(sol.get("crossings_before", 0)) - int(sol.get("crossings_after", 0))
+        if not sol_by_ref or (wl_gain < 0.25 and bt_gain < 0.1 and cr_gain < 1):
+            return None
+
+    moves: list[dict[str, Any]] = []
+    routes: list[dict[str, Any]] = []
+    for ref in sorted(working.keys(), key=_ref_sort_key):
+        pm = fp_meta[ref]
+        w = working[ref]
+        if ref in sol_by_ref:
+            fx = float(sol_by_ref[ref]["x_mm"])
+            fy = float(sol_by_ref[ref]["y_mm"])
+            frot = float(sol_by_ref[ref]["rotation_deg"]) % 360.0
+        else:
+            fx = float(w["x_mm"])
+            fy = float(w["y_mm"])
+            frot = float(w["rotation_deg"]) % 360.0
+
+        moved_dist = math.hypot(fx - pm["x_mm"], fy - pm["y_mm"])
+        rot_delta = _angle_diff_deg(frot, pm["rotation_deg"])
+        if moved_dist <= 0.1 and rot_delta <= 1.0:
+            continue
+
+        final_bb = _transform_bbox(pm["bbox"], (pm["x_mm"], pm["y_mm"]), pm["rotation_deg"], (fx, fy), frot)
+        final_pads = _transform_pads(pm["pads"], (pm["x_mm"], pm["y_mm"]), pm["rotation_deg"], (fx, fy), frot)
+        moves.append(
+            {
+                "ref": ref,
+                "x_mm": round(fx, 3),
+                "y_mm": round(fy, 3),
+                "rotation_deg": round(frot, 2),
+                "bbox_w": round(final_bb[2] - final_bb[0], 3),
+                "bbox_h": round(final_bb[3] - final_bb[1], 3),
+            }
+        )
+
+        # Direct 1- or 2-segment Manhattan preview wire(s) from passive pad to matching anchor pad
+        for pp in final_pads:
+            pnet = pp["net"]
+            if not pnet or pnet not in anchor_pads_by_net:
+                continue
+            ap = min(
+                anchor_pads_by_net[pnet],
+                key=lambda a: math.hypot(a["x_mm"] - pp["x_mm"], a["y_mm"] - pp["y_mm"]),
+            )
+            routes.extend(
+                _manhattan_preview_segments(
+                    (pp["x_mm"], pp["y_mm"]),
+                    (ap["x_mm"], ap["y_mm"]),
+                    pnet,
+                    (ax, ay),
+                )
+            )
+
+    if not moves:
+        return None
+
+    parts_list = [m["ref"] for m in moves]
+    p_word = "passive" if len(parts_list) == 1 else "passives"
+    refs_preview = ", ".join(parts_list[:5])
+    if len(parts_list) > 5:
+        refs_preview += f", +{len(parts_list) - 5}"
+    summary = f"Snap & wire {len(parts_list)} {p_word} around {anchor_ref} ({refs_preview})"
+
+    return {
+        "kind": "passive_autocomplete",
+        "title": "Passive Autocomplete",
+        "summary": summary,
+        "anchor_ref": anchor_ref,
+        "anchor_xy": (ax, ay),
+        "parts": parts_list,
+        "moves": moves,
+        "routes": routes,
+        "local_nets": sorted({r["net"] for r in routes if not is_gnd_net(r["net"])}),
+        "dismissal_key": _make_dismissal_key("passive_autocomplete", parts_list, (ax, ay)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Non-Destructive KiCad Canvas Overlay
+# ---------------------------------------------------------------------------
+
+
+def clear_ghost_overlay(board: Any = None, layer: str = GHOST_OVERLAY_LAYER) -> int:
+    """Remove ONLY `[KP-GHOST]` overlay items on `layer` via `live_commit` — never touches user graphics."""
+    if board is None:
+        _, board = connect()
+    layer_id = _resolve_overlay_layer_id(board, layer)
+    bid = id(board)
+    tracked_sigs = _GHOST_SHAPE_SIGS_BY_BOARD.get(bid, set())
+
+    to_remove: list[Any] = []
+    seen_keys: set[tuple[str, Any]] = set()
+
+    def _add_rm(item: Any) -> None:
+        uid = _item_uuid(item)
+        key = ("uid", uid) if uid else ("obj", id(item))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            to_remove.append(item)
+
+    # 1) BoardText items on `layer_id` whose text starts with `[KP-GHOST]` or tracked UUID
+    get_text_fn = getattr(board, "get_text", None)
+    if callable(get_text_fn):
+        try:
+            for txt in get_text_fn() or []:
+                if int(getattr(txt, "layer", -1)) != layer_id:
+                    continue
+                val = str(getattr(txt, "value", "") or "")
+                uid = _item_uuid(txt)
+                if val.startswith(GHOST_TAG_PREFIX) or (uid and uid in _GHOST_ITEM_IDS):
+                    _add_rm(txt)
+        except Exception:
+            pass
+
+    # 2) BoardRectangle / BoardSegment items on `layer_id` matching tracked UUIDs or tracked geometry
+    get_shapes_fn = getattr(board, "get_shapes", None)
+    if callable(get_shapes_fn):
+        try:
+            for sh in get_shapes_fn() or []:
+                if int(getattr(sh, "layer", -1)) != layer_id:
+                    continue
+                if not isinstance(sh, (BoardRectangle, BoardSegment)):
+                    continue
+                uid = _item_uuid(sh)
+                sig = _shape_signature(sh)
+                if (uid and uid in _GHOST_ITEM_IDS) or (sig is not None and sig in tracked_sigs):
+                    _add_rm(sh)
+        except Exception:
+            pass
+
+    # 3) Fallback tracked items for boards without get_text() / Eco1.User shape echo (e.g. HeadlessBoard)
+    tracked_items = _GHOST_ITEMS_BY_BOARD.pop(bid, [])
+    if not callable(get_text_fn):
+        for item in tracked_items:
+            _add_rm(item)
+
+    if to_remove:
+        with live_commit(board, f"KiCad Pilot: clear {len(to_remove)} ghost overlay item(s)"):
+            board.remove_items(to_remove)
+
+    for item in to_remove:
+        uid = _item_uuid(item)
+        if uid:
+            _GHOST_ITEM_IDS.discard(uid)
+    _GHOST_SHAPE_SIGS_BY_BOARD.pop(bid, None)
+    return len(to_remove)
+
+
+def render_ghost_overlay(
+    suggestion: dict[str, Any],
+    board: Any = None,
+    layer: str = GHOST_OVERLAY_LAYER,
+) -> dict[str, Any]:
+    """Draw non-destructive ghost rectangles, preview wire segments, and `[KP-GHOST]` labels onto `Eco1.User`."""
+    if board is None:
+        _, board = connect()
+    layer_id = _resolve_overlay_layer_id(board, layer)
+    cleared = clear_ghost_overlay(board=board, layer=layer)
+
+    new_items: list[Any] = []
+    sigs: set[tuple[str, int, int, int, int]] = set()
+    rect_count = 0
+    seg_count = 0
+    label_count = 0
+
+    for m in suggestion.get("moves") or []:
+        x = float(m["x_mm"])
+        y = float(m["y_mm"])
+        w = max(0.8, float(m.get("bbox_w") or 1.6))
+        h = max(0.8, float(m.get("bbox_h") or 1.0))
+        x0, y0 = round(x - 0.5 * w, 3), round(y - 0.5 * h, 3)
+        x1, y1 = round(x + 0.5 * w, 3), round(y + 0.5 * h, 3)
+
+        rect = BoardRectangle()
+        rect.layer = layer_id
+        rect.top_left = Vector2.from_xy_mm(x0, y0)
+        rect.bottom_right = Vector2.from_xy_mm(x1, y1)
+        try:
+            rect.attributes.stroke.width = from_mm(0.15)
+        except Exception:
+            pass
+        new_items.append(rect)
+        rect_count += 1
+        sig = _shape_signature(rect)
+        if sig is not None:
+            sigs.add(sig)
+
+        bt = BoardText()
+        bt.layer = layer_id
+        bt.value = f"{GHOST_TAG_PREFIX} {m['ref']}"
+        bt.position = Vector2.from_xy_mm(round(x, 3), round(y0 - 0.5, 3))
+        try:
+            bt.attributes.size = Vector2.from_xy_mm(0.75, 0.75)
+            bt.attributes.stroke_width = from_mm(0.12)
+        except Exception:
+            pass
+        new_items.append(bt)
+        label_count += 1
+
+    for r in suggestion.get("routes") or []:
+        x1, y1 = round(float(r["x1"]), 3), round(float(r["y1"]), 3)
+        x2, y2 = round(float(r["x2"]), 3), round(float(r["y2"]), 3)
+        if math.hypot(x2 - x1, y2 - y1) < 0.05:
+            continue
+        seg = BoardSegment()
+        seg.layer = layer_id
+        seg.start = Vector2.from_xy_mm(x1, y1)
+        seg.end = Vector2.from_xy_mm(x2, y2)
+        try:
+            seg.attributes.stroke.width = from_mm(0.15)
+        except Exception:
+            pass
+        new_items.append(seg)
+        seg_count += 1
+        sig = _shape_signature(seg)
+        if sig is not None:
+            sigs.add(sig)
+
+    created: list[Any] = []
+    if new_items:
+        with live_commit(
+            board,
+            f"KiCad Pilot: preview ghost overlay ({rect_count} parts on {layer})",
+        ):
+            res = board.create_items(new_items)
+            created = list(res) if res else list(new_items)
+
+    bid = id(board)
+    _GHOST_ITEMS_BY_BOARD[bid] = list(created)
+    _GHOST_SHAPE_SIGS_BY_BOARD[bid] = sigs
+    for it in created:
+        uid = _item_uuid(it)
+        if uid:
+            _GHOST_ITEM_IDS.add(uid)
+
+    return {
+        "ok": True,
+        "layer": layer,
+        "cleared_previous": cleared,
+        "drawn": len(created),
+        "rects": rect_count,
+        "segments": seg_count,
+        "labels": label_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public Prediction, Accept, and Dismiss API
+# ---------------------------------------------------------------------------
+
+
+def _store_active_ghost(sid: str, suggestion: dict[str, Any]) -> None:
+    if sid in _ACTIVE_GHOST:
+        _ACTIVE_GHOST.pop(sid, None)
+    _ACTIVE_GHOST[sid] = suggestion
+    while len(_ACTIVE_GHOST) > _MAX_ACTIVE_GHOSTS:
+        oldest = next(iter(_ACTIVE_GHOST))
+        _ACTIVE_GHOST.pop(oldest, None)
+
+
+def predict_ghost_suggestion(
+    selected_refs: list[str] | None = None,
+    board: Any = None,
+    draw_overlay: bool = True,
+) -> dict[str, Any]:
+    """Sub-second (<300ms) deterministic Ghost Tab predictor (zero LLM calls).
+
+    Evaluates Detector A (isomorphic channel replication) and Detector B (support passive /
+    decoupling autocomplete) on the live or passed board.
+    """
+    global _DISMISSED_SELECTION
+    t0 = time.perf_counter()
+
+    if board is None:
+        _, board = connect()
+
+    resolved_refs = _resolve_selected_refs(board, selected_refs)
+    sel_key = tuple(sorted(set(resolved_refs)))
+
+    # Reset dismissals as soon as the user selects something different
+    if _DISMISSED_SELECTION is not None and sel_key != _DISMISSED_SELECTION:
+        _DISMISSED_KEYS.clear()
+        _DISMISSED_SELECTION = None
+
+    if not resolved_refs:
+        if draw_overlay and (_GHOST_ITEM_IDS or _GHOST_ITEMS_BY_BOARD.get(id(board))):
+            clear_ghost_overlay(board=board)
+        return {
+            "has_suggestion": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    snap = _extract_board_snapshot(board)
+
+    # Evaluate Detector A (Channel Replication) then Detector B (Passive Autocomplete)
+    chosen: dict[str, Any] | None = None
+    for detector in (_detect_channel_replication, _detect_passive_autocomplete):
+        cand = detector(snap, resolved_refs)
+        if cand is None or not cand.get("moves"):
+            continue
+        if cand.get("dismissal_key") in _DISMISSED_KEYS:
+            continue
+        chosen = cand
+        break
+
+    if chosen is None:
+        if draw_overlay and (_GHOST_ITEM_IDS or _GHOST_ITEMS_BY_BOARD.get(id(board))):
+            clear_ghost_overlay(board=board)
+        return {
+            "has_suggestion": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    sid = uuid.uuid4().hex[:10]
+    chosen["suggestion_id"] = sid
+    chosen["selection_key"] = sel_key
+    _store_active_ghost(sid, chosen)
+
+    if draw_overlay:
+        render_ghost_overlay(chosen, board=board)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "has_suggestion": True,
+        "suggestion_id": sid,
+        "kind": chosen["kind"],
+        "title": chosen["title"],
+        "summary": chosen["summary"],
+        "anchor_ref": chosen["anchor_ref"],
+        "parts": list(chosen["parts"]),
+        "moves": list(chosen["moves"]),
+        "routes_count": len(chosen.get("routes") or []),
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def _apply_moves_directly(board: Any, moves: list[dict[str, Any]], commit_msg: str) -> int:
+    by_ref = fp_by_ref(board)
+    updated: list[Any] = []
+    for m in moves:
+        fp = by_ref.get(m["ref"])
+        if fp is None:
+            continue
+        fp.position = Vector2.from_xy_mm(float(m["x_mm"]), float(m["y_mm"]))
+        fp.orientation = Angle.from_degrees(float(m["rotation_deg"]))
+        updated.append(fp)
+    if updated:
+        with live_commit(board, commit_msg):
+            board.update_items(updated)
+    return len(updated)
+
+
+def _apply_moves_helper(
+    board: Any,
+    board_was_explicit: bool,
+    moves: list[dict[str, Any]],
+    commit_msg: str,
+) -> int:
+    """Apply moves via `tools.placement.move_footprints` when connected, falling back to `board` directly."""
+    if not board_was_explicit or os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip():
+        try:
+            from tools.placement import move_footprints
+
+            fp_moves = [
+                {
+                    "reference": m["ref"],
+                    "x_mm": float(m["x_mm"]),
+                    "y_mm": float(m["y_mm"]),
+                    "rotation_deg": float(m["rotation_deg"]),
+                }
+                for m in moves
+            ]
+            raw = move_footprints(fp_moves, commit_message=commit_msg)
+            parsed = json.loads(raw)
+            if parsed.get("status") == "ok":
+                if hasattr(board, "_invalidate"):
+                    board._invalidate()
+                return len(parsed.get("moved") or [])
+        except Exception:
+            if not board_was_explicit:
+                raise
+    return _apply_moves_directly(board, moves, commit_msg)
+
+
+def _routes_to_batch_payload(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    batch: list[dict[str, Any]] = []
+    for r in routes:
+        net = str(r.get("net") or "").strip()
+        if not net:
+            continue
+        x1, y1, x2, y2 = float(r["x1"]), float(r["y1"]), float(r["x2"]), float(r["y2"])
+        if math.hypot(x2 - x1, y2 - y1) < 0.05:
+            continue
+        entry: dict[str, Any] = {
+            "net_name": net,
+            "waypoints_mm": [[round(x1, 3), round(y1, 3)], [round(x2, 3), round(y2, 3)]],
+            "layer": str(r.get("layer") or "F.Cu"),
+        }
+        if r.get("width_mm"):
+            entry["width_mm"] = float(r["width_mm"])
+        batch.append(entry)
+    return batch
+
+
+def _route_local_nets(
+    suggestion: dict[str, Any],
+    board_was_explicit: bool,
+) -> int:
+    local_nets = list(suggestion.get("local_nets") or [])
+    routes = list(suggestion.get("routes") or [])
+    can_use_global_connect = (not board_was_explicit) or bool(
+        os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip()
+    )
+    if not can_use_global_connect:
+        return 0
+
+    if local_nets:
+        try:
+            from tools.autoroute import autoroute_nets
+
+            raw = autoroute_nets(local_nets, fast=True)
+            parsed = json.loads(raw)
+            if parsed.get("status") == "ok":
+                routed_list = parsed.get("routed_nets") or parsed.get("routed") or []
+                if isinstance(routed_list, list) and len(routed_list) > 0:
+                    return len(routed_list)
+                if isinstance(routed_list, int) and routed_list > 0:
+                    return routed_list
+        except Exception:
+            pass
+
+    batch_routes = _routes_to_batch_payload(routes)
+    if batch_routes:
+        try:
+            from tools.routing_and_rules import route_segments_batch
+
+            raw = route_segments_batch(
+                batch_routes,
+                check_collisions=True,
+                abort_on_collision=False,
+                refill_zones=False,
+            )
+            parsed = json.loads(raw)
+            if parsed.get("status") == "ok":
+                return int(parsed.get("tracks_created") or parsed.get("segments_created") or len(batch_routes))
+        except Exception:
+            pass
+    return 0
+
+
+def accept_ghost_suggestion(
+    suggestion_id: str | None = None,
+    board: Any = None,
+    route: bool = True,
+) -> dict[str, Any]:
+    """Atomically accept an active ghost suggestion, clear its overlay, apply moves, and optionally route."""
+    t0 = time.perf_counter()
+    if suggestion_id is None:
+        if not _ACTIVE_GHOST:
+            return {"ok": False, "error": "No active ghost suggestion to accept."}
+        sid = next(reversed(_ACTIVE_GHOST))
+    else:
+        sid = str(suggestion_id)
+    suggestion = _ACTIVE_GHOST.get(sid)
+    if suggestion is None:
+        return {"ok": False, "error": f"Ghost suggestion '{sid}' not found or expired."}
+
+    board_was_explicit = board is not None
+    if board is None:
+        _, board = connect()
+
+    clear_ghost_overlay(board=board)
+
+    kind = suggestion["kind"]
+    summary = suggestion["summary"]
+    moves = list(suggestion.get("moves") or [])
+    moved_count = 0
+    routed_count = 0
+
+    if kind == "passive_autocomplete":
+        moved_count = _apply_moves_helper(
+            board,
+            board_was_explicit,
+            moves,
+            f"KiCad Pilot Ghost Tab: {summary}",
+        )
+        if route:
+            routed_count = _route_local_nets(suggestion, board_was_explicit)
+
+    elif kind == "channel_replication":
+        targets = (suggestion.get("channel_plan") or {}).get("target_channels") or []
+        used_replicate = False
+        can_use_global_connect = (not board_was_explicit) or bool(
+            os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip()
+        )
+        if targets and can_use_global_connect:
+            try:
+                from tools.placement import replicate_channel
+
+                rep_moved = 0
+                rep_routed = 0
+                all_ok = True
+                for tgt in targets:
+                    raw = replicate_channel(
+                        source_refs=tgt["source_refs"],
+                        target_refs=tgt["target_refs"],
+                        anchor_offset_mm=tgt.get("anchor_offset_mm"),
+                        copy_routing=bool(route),
+                        reroute=bool(route),
+                    )
+                    parsed = json.loads(raw)
+                    if parsed.get("status") != "ok":
+                        all_ok = False
+                        break
+                    rep_moved += len(tgt["target_refs"])
+                    rep_routed += int(parsed.get("cloned_tracks", 0) or 0) + len(parsed.get("routed_nets") or [])
+                if all_ok and rep_moved > 0:
+                    if hasattr(board, "_invalidate"):
+                        board._invalidate()
+                    moved_count = rep_moved
+                    routed_count = rep_routed
+                    used_replicate = True
+            except Exception:
+                used_replicate = False
+
+        if not used_replicate:
+            moved_count = _apply_moves_helper(
+                board,
+                board_was_explicit,
+                moves,
+                f"KiCad Pilot Ghost Tab: {summary}",
+            )
+            if route and can_use_global_connect:
+                batch_routes = _routes_to_batch_payload(list(suggestion.get("routes") or []))
+                if batch_routes:
+                    try:
+                        from tools.routing_and_rules import route_segments_batch
+
+                        raw = route_segments_batch(
+                            batch_routes,
+                            check_collisions=True,
+                            abort_on_collision=False,
+                            refill_zones=False,
+                        )
+                        parsed = json.loads(raw)
+                        if parsed.get("status") == "ok":
+                            routed_count = int(
+                                parsed.get("tracks_created") or parsed.get("segments_created") or len(batch_routes)
+                            )
+                    except Exception:
+                        pass
+
+    _ACTIVE_GHOST.pop(sid, None)
+    return {
+        "ok": True,
+        "suggestion_id": sid,
+        "kind": kind,
+        "moved": moved_count,
+        "routed": routed_count,
+        "summary": summary,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def dismiss_ghost_suggestion(
+    suggestion_id: str | None = None,
+    board: Any = None,
+) -> dict[str, Any]:
+    """Dismiss an active ghost suggestion, clear its overlay, and suppress immediate re-pop."""
+    global _DISMISSED_SELECTION
+
+    if suggestion_id is None:
+        sid = next(reversed(_ACTIVE_GHOST)) if _ACTIVE_GHOST else None
+    else:
+        sid = str(suggestion_id)
+
+    cleared = 0
+    try:
+        cleared = clear_ghost_overlay(board=board)
+    except Exception:
+        cleared = 0
+
+    suggestion = _ACTIVE_GHOST.pop(sid, None) if sid is not None else None
+    if suggestion is not None:
+        dkey = suggestion.get("dismissal_key")
+        if dkey:
+            _DISMISSED_KEYS.add(str(dkey))
+        sel_k = suggestion.get("selection_key")
+        if isinstance(sel_k, tuple):
+            _DISMISSED_SELECTION = sel_k
+
+    return {
+        "ok": True,
+        "dismissed": True,
+        "suggestion_id": sid,
+        "cleared_overlay_items": cleared,
+    }

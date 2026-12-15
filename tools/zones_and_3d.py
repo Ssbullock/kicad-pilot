@@ -1275,6 +1275,58 @@ def get_zones(
     return json.dumps({"zone_count": len(out), "zones": out}, separators=(",", ":"))
 
 
+def _zone_obj_has_fill(z: Any) -> bool:
+    """Return True if a live KiCad Zone object already reports filled copper polygons."""
+    try:
+        fps = getattr(z, "filled_polygons", None)
+        if isinstance(fps, dict) and any(bool(v) for v in fps.values()):
+            return True
+    except Exception:
+        pass
+    try:
+        if bool(getattr(z, "filled", False)):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _target_zones_filled_in_islands(
+    target_zones: list[Any],
+    islands: dict[tuple[str, str], list[dict[str, Any]]],
+    board: Any,
+    normalize_net_name,
+) -> bool:
+    """Return True if every target copper zone already has filled polygon(s) in `islands`."""
+    if not target_zones:
+        return True
+    if not islands:
+        return False
+    filled_by_net_layer: set[tuple[str, str]] = set()
+    filled_nets: set[str] = set()
+    for (znet, lyr), polys in islands.items():
+        if polys:
+            nk = normalize_net_name(znet)
+            filled_nets.add(nk)
+            filled_by_net_layer.add((nk, str(lyr)))
+    for z in target_zones:
+        zn = z.net.name if getattr(z, "net", None) and z.net.name else ""
+        nk = normalize_net_name(zn)
+        if not nk or nk not in filled_nets:
+            return False
+        z_layers = getattr(z, "layers", None) or []
+        if z_layers:
+            resolved_names: list[str] = []
+            for lid in z_layers:
+                try:
+                    resolved_names.append(board.get_layer_name(int(lid)))
+                except Exception:
+                    pass
+            if resolved_names and not any((nk, ln) in filled_by_net_layer for ln in resolved_names):
+                return False
+    return True
+
+
 def fix_gnd_islands_and_thermals(
     references: list[str] | None = None,
     net_names: list[str] | None = None,
@@ -1283,6 +1335,7 @@ def fix_gnd_islands_and_thermals(
     via_drill_mm: float | None = None,
     allow_under_parts: bool = False,
     refill_before: bool = True,
+    force_refill_before: bool = False,
 ) -> str:
     """Single-call post-routing cleanup: auto-stitch isolated pour islands (GND & power pours) + tie starved thermals.
 
@@ -1309,8 +1362,10 @@ def fix_gnd_islands_and_thermals(
         via_diameter_mm: Optional override for stitching via outer diameter (default: project DRC floor >= 0.6 mm).
         via_drill_mm: Optional override for stitching via drill diameter (default: project DRC floor >= 0.3 mm).
         allow_under_parts: If True, permit stitching vias inside footprint courtyards (via-in-pad still rejected).
-        refill_before: Refill zones before the initial DRC (default True). Pass False when zones were just
-            refilled (e.g. right after `refill_zones` / `add_copper_pour`) to save a refill.
+        refill_before: Refill zones before the initial DRC (default True). Skipped automatically when target
+            copper zones already have filled polygons unless `force_refill_before=True`.
+        force_refill_before: If True, always call `board.refill_zones()` before the initial DRC even when
+            target zones already have filled polygons.
     """
     import math
     import re
@@ -1327,13 +1382,69 @@ def fix_gnd_islands_and_thermals(
 
     t_start = time.perf_counter()
     _, board = connect()
-    zones_list = []
+    zones_list: list[Any] = []
     try:
         zones_list = list(board.get_zones())
-        if zones_list and refill_before:
-            board.refill_zones()
     except Exception:
-        pass
+        zones_list = []
+
+    # Determine target pour nets BEFORE pre-refill so we can check if target zones are already filled
+    poured_nets: set[str] = set()
+    for z in zones_list:
+        zn = z.net.name if getattr(z, "net", None) and z.net.name else ""
+        if zn:
+            if include_power_pours or zn.upper() == "GND":
+                poured_nets.add(normalize_net_name(zn))
+    if net_names:
+        target_pour_nets = {normalize_net_name(n) for n in net_names if n and n.strip()}
+    else:
+        target_pour_nets = poured_nets or {"gnd"}
+
+    target_copper_zones = [
+        z for z in zones_list
+        if getattr(z, "net", None) and z.net.name and normalize_net_name(z.net.name) in target_pour_nets
+    ]
+
+    did_refill_before = False
+    skipped_refill_before = False
+    isl_map: dict[tuple[str, str], list[dict[str, Any]]] | None = None
+    pcb_txt = ""
+    drc_before: dict[str, Any] | None = None
+
+    if zones_list and refill_before:
+        if force_refill_before:
+            try:
+                board.refill_zones()
+                did_refill_before = True
+            except Exception:
+                pass
+        elif target_copper_zones and all(_zone_obj_has_fill(z) for z in target_copper_zones):
+            skipped_refill_before = True
+        elif not target_copper_zones:
+            skipped_refill_before = True
+        else:
+            # Inspect one board snapshot to see if target copper zones already carry filled polygons
+            with temp_board_snapshot(board) as snap0:
+                try:
+                    pcb_txt = snap0.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    pcb_txt = ""
+                try:
+                    isl_map = extract_zone_islands(pcb_txt) if pcb_txt else {}
+                except Exception:
+                    isl_map = {}
+                if _target_zones_filled_in_islands(target_copper_zones, isl_map, board, normalize_net_name):
+                    skipped_refill_before = True
+                    drc_before = run_drc_cached(snap0, timeout=45)
+                else:
+                    pcb_txt = ""
+                    isl_map = None
+            if not skipped_refill_before:
+                try:
+                    board.refill_zones()
+                    did_refill_before = True
+                except Exception:
+                    pass
 
     edge_bb = _get_board_edge_bbox(board)
     proj_rules = load_project_rules_dict(board).get("rules", {})
@@ -1346,30 +1457,19 @@ def fix_gnd_islands_and_thermals(
     tie_w = max(0.25, float(proj_rules.get("min_track_width_mm", 0.2)))
     tie_hw = tie_w * 0.5
 
-    # Determine target pour nets
-    poured_nets: set[str] = set()
-    for z in zones_list:
-        zn = z.net.name if getattr(z, "net", None) and z.net.name else ""
-        if zn:
-            if include_power_pours or zn.upper() == "GND":
-                poured_nets.add(normalize_net_name(zn))
-    if net_names:
-        target_pour_nets = {normalize_net_name(n) for n in net_names if n and n.strip()}
-    else:
-        target_pour_nets = poured_nets or {"gnd"}
-
     def _run_drc_json() -> dict[str, Any]:
         with temp_board_snapshot(board) as snap:
             return run_drc_cached(snap, timeout=45)
 
-    # One snapshot serves both the initial DRC and the keepout/courtyard parse
-    pcb_txt = ""
-    with temp_board_snapshot(board) as snap0:
-        try:
-            pcb_txt = snap0.read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            pcb_txt = ""
-        drc_before = run_drc_cached(snap0, timeout=45)
+    # One snapshot serves both the initial DRC and the keepout/courtyard parse (reused if already read above)
+    if drc_before is None:
+        with temp_board_snapshot(board) as snap0:
+            try:
+                pcb_txt = snap0.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                pcb_txt = ""
+            drc_before = run_drc_cached(snap0, timeout=45)
+    drc_before = drc_before or {}
     unconn_before = drc_before.get("unconnected_items") or []
     starved_before = [v for v in (drc_before.get("violations") or []) if v.get("type") == "starved_thermal"]
     ref_filter = {r.strip().lower() for r in (references or []) if r and r.strip()}
@@ -1395,6 +1495,9 @@ def fix_gnd_islands_and_thermals(
                 "note": "No disconnected pour islands or starved thermals on target nets; nothing to fix.",
                 "vias_added": 0,
                 "ties_added": 0,
+                "refill_before_performed": did_refill_before,
+                "refill_before_skipped_already_filled": skipped_refill_before,
+                "refill_after_performed": False,
                 "unconnected_before": len(unconn_before),
                 "unconnected_after": len(unconn_before),
                 "starved_thermal_before": len(starved_before),
@@ -1407,8 +1510,9 @@ def fix_gnd_islands_and_thermals(
 
     fcu_id = resolve_layer(board, "F.Cu")
     bcu_id = resolve_layer(board, "B.Cu")
-    # Snapshot all board copper obstacles for DRC-safe via & tie-track checks (exact rotated pad OBBs)
+    # Snapshot all board copper obstacles for DRC-safe via & tie-track checks (exact rotated pad OBBs + bbox pre-filters)
     all_pads: list[tuple[str, str, str, float, float, float, float, float, float, bool]] = []
+    all_pad_radii: list[float] = []
     tht_joints: list[tuple[str, float, float, float]] = []
     all_pad_layers: list[set[int]] = []
     footprints = list(board.get_footprints())
@@ -1436,16 +1540,26 @@ def fix_gnd_islands_and_thermals(
             p_deg = float(p_ori.degrees) if (p_ori is not None and hasattr(p_ori, "degrees")) else fp_deg
             is_npth = (not pn) and dr > 0.05
             is_th = (dr > 0.05) or ("TH" in str(getattr(p, "pad_type", "")).upper())
-            all_pads.append((pn, fref, str(p.number), px, py, max(hx, dr), max(hy, dr), dr, p_deg, is_npth))
+            eff_hx, eff_hy = max(hx, dr), max(hy, dr)
+            all_pads.append((pn, fref, str(p.number), px, py, eff_hx, eff_hy, dr, p_deg, is_npth))
+            all_pad_radii.append(math.hypot(eff_hx, eff_hy))
             all_pad_layers.append({fcu_id, bcu_id} if is_th else {fp_lyr_id})
             if pn and (p.pad_type == PadType.PT_PTH or dr > 0.05):
                 tht_joints.append((pn, px, py, max(hx, hy, dr)))
     all_tracks: list[tuple[str, int, float, float, float, float, float]] = []
+    all_track_bboxes: list[tuple[float, float, float, float]] = []
+
+    def _add_track_obs(tn_: str, lid_: int, sx_: float, sy_: float, ex_: float, ey_: float, hw_: float) -> None:
+        all_tracks.append((tn_, lid_, sx_, sy_, ex_, ey_, hw_))
+        all_track_bboxes.append(
+            (min(sx_, ex_) - hw_, min(sy_, ey_) - hw_, max(sx_, ex_) + hw_, max(sy_, ey_) + hw_)
+        )
+
     for tr in board.get_tracks():
         if not isinstance(tr, Track):
             continue
         tn = normalize_net_name(tr.net.name) if tr.net and tr.net.name else ""
-        all_tracks.append((
+        _add_track_obs(
             tn,
             int(tr.layer),
             to_mm(tr.start.x),
@@ -1453,7 +1567,7 @@ def fix_gnd_islands_and_thermals(
             to_mm(tr.end.x),
             to_mm(tr.end.y),
             to_mm(tr.width) * 0.5,
-        ))
+        )
 
     all_vias: list[tuple[str, float, float, float]] = []
     for v in board.get_vias():
@@ -1532,7 +1646,11 @@ def fix_gnd_islands_and_thermals(
                 for a, b in zip(kpts, kpts[1:] + kpts[:1]):
                     if _pt_seg_dist(x, y, a[0], a[1], b[0], b[1]) < v_rad + 0.25:
                         return False
-        for pn, _r, _pnum, opx, opy, ohx, ohy, odr, odeg, is_npth in all_pads:
+        via_pad_margin = v_rad + max(eff_clr, eff_hole_clr) + 0.08
+        for idx_p, (pn, _r, _pnum, opx, opy, ohx, ohy, odr, odeg, is_npth) in enumerate(all_pads):
+            reach = all_pad_radii[idx_p] + via_pad_margin
+            if abs(x - opx) > reach or abs(y - opy) > reach:
+                continue
             if is_npth:
                 if math.hypot(x - opx, y - opy) < (odr + v_rad + eff_hole_clr + 0.06):
                     return False
@@ -1543,14 +1661,21 @@ def fix_gnd_islands_and_thermals(
                 if pn != net_norm and (pt_to_obb_dist(x, y, opx, opy, ohx, ohy, odeg) - v_rad) < (eff_clr + 0.06):
                     return False
         same_sep = max(eff_dia + 0.4, 2.0) if min_same_via_sep is None else float(min_same_via_sep)
+        via_other_margin = v_rad + eff_clr + 0.06
         for vn, ovx, ovy, ovr in all_vias:
-            d = math.hypot(x - ovx, y - ovy)
-            if vn != net_norm and d < (ovr + v_rad + eff_clr + 0.06):
+            lim = same_sep if vn == net_norm else (ovr + via_other_margin)
+            if abs(x - ovx) >= lim or abs(y - ovy) >= lim:
+                continue
+            if math.hypot(x - ovx, y - ovy) < lim:
                 return False
-            if vn == net_norm and d < same_sep:
-                return False
-        for tn, _lid, sx, sy, ex, ey, hw in all_tracks:
-            if tn != net_norm and _pt_seg_dist(x, y, sx, sy, ex, ey) < (hw + v_rad + eff_clr + 0.06):
+        trk_margin = v_rad + eff_clr + 0.06
+        for idx_t, (tn, _lid, sx, sy, ex, ey, hw) in enumerate(all_tracks):
+            if tn == net_norm:
+                continue
+            tx0, ty0, tx1, ty1 = all_track_bboxes[idx_t]
+            if x < tx0 - trk_margin or x > tx1 + trk_margin or y < ty0 - trk_margin or y > ty1 + trk_margin:
+                continue
+            if _pt_seg_dist(x, y, sx, sy, ex, ey) < (hw + trk_margin):
                 return False
         return True
 
@@ -1594,20 +1719,37 @@ def fix_gnd_islands_and_thermals(
             for a, b in zip(kpts, kpts[1:] + kpts[:1]):
                 if not _seg_seg_clearance_ok(p1, p2, a, b, eff_thw + 0.05):
                     return False
+        seg_pad_margin = eff_thw + max(eff_clr, eff_hole_clr) + 0.06
         for idx_p, (pn, _r, _pnum, opx, opy, ohx, ohy, odr, odeg, is_npth) in enumerate(all_pads):
+            if not is_npth and (pn == net_norm or layer_id not in all_pad_layers[idx_p]):
+                continue
+            pr = all_pad_radii[idx_p] + seg_pad_margin
+            if opx < seg_x0 - pr or opx > seg_x1 + pr or opy < seg_y0 - pr or opy > seg_y1 + pr:
+                continue
             if is_npth:
                 if _pt_seg_dist(opx, opy, p1[0], p1[1], p2[0], p2[1]) < (odr + eff_thw + eff_hole_clr + 0.04):
                     return False
-            elif pn != net_norm and layer_id in all_pad_layers[idx_p]:
+            else:
                 if (seg_to_obb_dist(p1[0], p1[1], p2[0], p2[1], opx, opy, ohx, ohy, odeg) - eff_thw) < (eff_clr + 0.02):
                     return False
+        via_seg_margin = eff_thw + eff_clr + 0.04
         for vn, ovx, ovy, ovr in all_vias:
-            if vn != net_norm and _pt_seg_dist(ovx, ovy, p1[0], p1[1], p2[0], p2[1]) < (ovr + eff_thw + eff_clr + 0.04):
+            if vn == net_norm:
+                continue
+            vr_lim = ovr + via_seg_margin
+            if ovx < seg_x0 - vr_lim or ovx > seg_x1 + vr_lim or ovy < seg_y0 - vr_lim or ovy > seg_y1 + vr_lim:
+                continue
+            if _pt_seg_dist(ovx, ovy, p1[0], p1[1], p2[0], p2[1]) < vr_lim:
                 return False
-        for tn, lid, sx, sy, ex, ey, hw in all_tracks:
-            if lid == layer_id and tn != net_norm:
-                if not _seg_seg_clearance_ok(p1, p2, (sx, sy), (ex, ey), hw + eff_thw + eff_clr + 0.04):
-                    return False
+        trk_seg_margin = eff_thw + eff_clr + 0.04
+        for idx_t, (tn, lid, sx, sy, ex, ey, hw) in enumerate(all_tracks):
+            if lid != layer_id or tn == net_norm:
+                continue
+            tx0, ty0, tx1, ty1 = all_track_bboxes[idx_t]
+            if seg_x1 < tx0 - trk_seg_margin or seg_x0 > tx1 + trk_seg_margin or seg_y1 < ty0 - trk_seg_margin or seg_y0 > ty1 + trk_seg_margin:
+                continue
+            if not _seg_seg_clearance_ok(p1, p2, (sx, sy), (ex, ey), hw + trk_seg_margin):
+                return False
         return True
 
     new_items: list[Any] = []
@@ -1657,8 +1799,6 @@ def fix_gnd_islands_and_thermals(
             if abs(math.atan2(math.sin(ang_cand - ang_tr), math.cos(ang_cand - ang_tr))) < math.radians(25.0):
                 return True
         return False
-
-    isl_map: dict[tuple[str, str], list[dict[str, Any]]] | None = None
 
     def _get_isl_map() -> dict[tuple[str, str], list[dict[str, Any]]]:
         nonlocal isl_map
@@ -1726,7 +1866,7 @@ def fix_gnd_islands_and_thermals(
                 vias_added_log.append({"net": net_obj.name, "pos_mm": [vx, vy], "from_mm": [round(px, 2), round(py, 2)]})
                 if rad > 0.05:
                     new_items.append(_mk_track(net_obj, (px, py), (vx, vy), fcu_id))
-                    all_tracks.append((nk, fcu_id, px, py, vx, vy, tie_hw))
+                    _add_track_obs(nk, fcu_id, px, py, vx, vy, tie_hw)
                     ties_added_log.append({"net": net_obj.name, "reason": "island_stitch_tie", "start_mm": [round(px, 2), round(py, 2)], "end_mm": [vx, vy]})
                 stitched_pts.append((nk, px, py))
                 stitched_nets.add(nk)
@@ -1756,7 +1896,7 @@ def fix_gnd_islands_and_thermals(
                         continue
                     if _tie_track_ok((px, py), (tx, ty), nk, fcu_id, p1_is_existing_pad=is_pad_src, track_w=cand_tw):
                         new_items.append(_mk_track(net_obj, (px, py), (tx, ty), fcu_id, width_mm=cand_tw))
-                        all_tracks.append((nk, fcu_id, px, py, tx, ty, cand_tw * 0.5))
+                        _add_track_obs(nk, fcu_id, px, py, tx, ty, cand_tw * 0.5)
                         ties_added_log.append({"net": net_obj.name, "reason": "island_direct_tie", "start_mm": [round(px, 2), round(py, 2)], "end_mm": [round(tx, 2), round(ty, 2)]})
                         stitched_pts.append((nk, px, py))
                         stitched_nets.add(nk)
@@ -1816,7 +1956,7 @@ def fix_gnd_islands_and_thermals(
                 all_vias.append((nk, vx, vy, v_rad))
                 vias_added_log.append({"net": net_obj.name, "pos_mm": [vx, vy], "from_mm": [round(px, 2), round(py, 2)], "reason": "courtyard_escape_via"})
                 new_items.append(_mk_track(net_obj, (px, py), (vx, vy), fcu_id, width_mm=chosen_esc_tw))
-                all_tracks.append((nk, fcu_id, px, py, vx, vy, chosen_esc_tw * 0.5))
+                _add_track_obs(nk, fcu_id, px, py, vx, vy, chosen_esc_tw * 0.5)
                 ties_added_log.append({"net": net_obj.name, "reason": "island_stitch_tie", "start_mm": [round(px, 2), round(py, 2)], "end_mm": [vx, vy]})
                 stitched_pts.append((nk, px, py))
                 stitched_nets.add(nk)
@@ -1932,7 +2072,7 @@ def fix_gnd_islands_and_thermals(
                                 continue
                             if _tie_track_ok((sx_i, sy_i), (tx_i, ty_i), nk, isl_lyr_id, track_w=min_tie_w):
                                 new_items.append(_mk_track(net_obj, (sx_i, sy_i), (tx_i, ty_i), isl_lyr_id, width_mm=min_tie_w))
-                                all_tracks.append((nk, isl_lyr_id, sx_i, sy_i, tx_i, ty_i, min_tie_w * 0.5))
+                                _add_track_obs(nk, isl_lyr_id, sx_i, sy_i, tx_i, ty_i, min_tie_w * 0.5)
                                 ties_added_log.append({
                                     "net": net_obj.name,
                                     "reason": "zone_sliver_bridge",
@@ -2032,7 +2172,7 @@ def fix_gnd_islands_and_thermals(
                     continue
                 if _tie_track_ok((px, py), (tx, ty), nk, fcu_id, p1_is_existing_pad=True):
                     new_items.append(_mk_track(net_obj, (px, py), (tx, ty), fcu_id))
-                    all_tracks.append((nk, fcu_id, px, py, tx, ty, tie_hw))
+                    _add_track_obs(nk, fcu_id, px, py, tx, ty, tie_hw)
                     ties_added_log.append({
                         "net": net_obj.name,
                         "reason": "starved_thermal_tie",
@@ -2054,7 +2194,7 @@ def fix_gnd_islands_and_thermals(
                             new_items.append(_mk_via(net_obj, vx, vy))
                             new_items.append(_mk_track(net_obj, (px, py), (vx, vy), fcu_id))
                             all_vias.append((nk, vx, vy, v_rad))
-                            all_tracks.append((nk, fcu_id, px, py, vx, vy, tie_hw))
+                            _add_track_obs(nk, fcu_id, px, py, vx, vy, tie_hw)
                             vias_added_log.append({"net": net_obj.name, "pos_mm": [vx, vy], "from_mm": [round(px, 2), round(py, 2)], "reason": "starved_thermal_via"})
                             ties_added_log.append({
                                 "net": net_obj.name,
@@ -2112,7 +2252,7 @@ def fix_gnd_islands_and_thermals(
                 if chosen_spoke is not None:
                     sx, sy = chosen_spoke
                     new_items.append(_mk_track(net_obj, (px, py), (sx, sy), fcu_id, width_mm=chosen_spoke_w))
-                    all_tracks.append((nk, fcu_id, px, py, sx, sy, chosen_spoke_w * 0.5))
+                    _add_track_obs(nk, fcu_id, px, py, sx, sy, chosen_spoke_w * 0.5)
                     ties_added_log.append({
                         "net": net_obj.name,
                         "reason": "starved_thermal_pour_spoke",
@@ -2121,14 +2261,17 @@ def fix_gnd_islands_and_thermals(
                         "end_mm": [sx, sy],
                     })
 
+    refill_after_performed = False
     if new_items:
         with live_commit(board, f"KiCad Pilot: fix {len(vias_added_log)} pour island(s) & {len(ties_added_log)} thermal tie(s)"):
             board.create_items(new_items)
-        try:
-            if zones_list:
+        # Only refill zones once at the end when stitching vias were actually added (vias_added > 0)
+        if zones_list and vias_added_log:
+            try:
                 board.refill_zones()
-        except Exception:
-            pass
+                refill_after_performed = True
+            except Exception:
+                pass
         drc_after = _run_drc_json()
     else:
         # Nothing committed -> board unchanged; skip the redundant refill + DRC
@@ -2141,6 +2284,9 @@ def fix_gnd_islands_and_thermals(
             "status": "ok" if new_items else "no_op",
             "vias_added": len(vias_added_log),
             "ties_added": len(ties_added_log),
+            "refill_before_performed": did_refill_before,
+            "refill_before_skipped_already_filled": skipped_refill_before,
+            "refill_after_performed": refill_after_performed,
             "vias": vias_added_log[:20],
             "ties": ties_added_log[:20],
             "unresolved_islands": unresolved_log[:10],

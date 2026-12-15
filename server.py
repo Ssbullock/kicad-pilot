@@ -16,6 +16,7 @@ import atexit
 import base64
 import contextlib
 import hmac
+import inspect
 import json
 import math
 import os
@@ -939,6 +940,7 @@ def _tool_verb_label(fn: str, args: dict[str, Any]) -> str:
         "run_live_drc": "Running live KiCad DRC",
         "render_board_view": f"Rendering board view ({args.get('mode', 'routed')})",
         "render_3d_view": f"Rendering 3D view ({args.get('side', 'top')})",
+        "ghost_tab_accept": "Applying Ghost Tab suggestion",
     }
     return verb_map.get(fn, fn)
 
@@ -1048,6 +1050,11 @@ def _make_change_record(fn: str, args: dict[str, Any], revert_payload: dict[str,
     elif fn == "apply_teardrops":
         label = "Applied teardrops"
         badge = "Via"
+    elif fn == "ghost_tab_accept":
+        refs = [str(r) for r in (args.get("refs") or []) if r]
+        summ = str(args.get("summary") or "").strip()
+        label = f"Ghost Tab: {summ}" if summ else (f"Ghost Tab ({', '.join(refs[:4])})" if refs else "Ghost Tab suggestion")
+        badge = "Ghost"
 
     if not refs and revert_payload.get("fp_restore"):
         refs = list(revert_payload["fp_restore"].keys())
@@ -2207,6 +2214,8 @@ async def _stream_agy(
     prompt_text: str,
     model_id: str,
     effort: str | None = None,
+    *,
+    system_preamble: str | None = None,
 ) -> AsyncIterator[str]:
     if not AGY_BIN:
         yield f"data: {json.dumps({'type': 'error', 'text': 'Antigravity CLI (agy) not found.'})}\n\n"
@@ -2243,7 +2252,8 @@ async def _stream_agy(
     if agy_cid:
         cmd.extend(["--conversation", agy_cid, "-p", prompt_text])
     else:
-        cmd.extend(["-p", f"{_build_system_preamble(work_cwd)}\n\nUser: {prompt_text}"])
+        pre = system_preamble if system_preamble is not None else _build_system_preamble(work_cwd)
+        cmd.extend(["-p", f"{pre}\n\nUser: {prompt_text}"])
 
     global _active_proc
     proc = await asyncio.create_subprocess_exec(
@@ -2407,6 +2417,8 @@ async def _stream_claude(
     prompt_text: str,
     model_id: str,
     effort: str | None = None,
+    *,
+    system_preamble: str | None = None,
 ) -> AsyncIterator[str]:
     if not CLAUDE_BIN:
         yield f"data: {json.dumps({'type': 'error', 'text': 'Claude Code CLI (claude) not found on PATH.'})}\n\n"
@@ -2443,7 +2455,8 @@ async def _stream_claude(
     if sess_id:
         cmd.extend(["--resume", sess_id, "--", prompt_text])
     else:
-        cmd.extend(["--append-system-prompt", _build_system_preamble(work_cwd), "--", prompt_text])
+        pre = system_preamble if system_preamble is not None else _build_system_preamble(work_cwd)
+        cmd.extend(["--append-system-prompt", pre, "--", prompt_text])
 
     global _active_proc
     proc = await asyncio.create_subprocess_exec(
@@ -2552,15 +2565,18 @@ async def _stream_codex(
     prompt_text: str,
     model_id: str = "",
     effort: str | None = None,
+    *,
+    system_preamble: str | None = None,
 ) -> AsyncIterator[str]:
     if not CODEX_BIN:
         yield f"data: {json.dumps({'type': 'error', 'text': 'Codex CLI not installed on this machine (npm i -g @openai/codex).'})}\n\n"
         return
     work_cwd = await asyncio.to_thread(_resolve_workspace_cwd)
     thread_id = convo.get("codex_thread_id")
+    pre = system_preamble if system_preamble is not None else _build_system_preamble(work_cwd)
     cmd = _codex_argv(
         CODEX_BIN,
-        prompt_text if thread_id else f"{_build_system_preamble(work_cwd)}\n\nUser: {prompt_text}",
+        prompt_text if thread_id else f"{pre}\n\nUser: {prompt_text}",
         model_id, effort, thread_id, ALLOW_UNSAFE_PERMISSIONS,
     )
     try:
@@ -3349,6 +3365,586 @@ async def dock_bridge_reload_schematic(_request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "in_process_alive": alive, "seq": _dock_reload_sch_seq})
 
 
+# ---------------------------------------------------------------------------
+# Cmd+K Fast Inline Command Bar & Ghost Tab Predictive Endpoints
+# ---------------------------------------------------------------------------
+
+CMDK_SYSTEM_PREAMBLE = (
+    "[KiCad Pilot Cmd+K — Fast Selection-Scoped Inline Edit]\n"
+    "1. Turn-0 selection pad coordinates, nets, and nearby obstacles are already provided below — skip discovery calls.\n"
+    "2. Execute immediately in 1–3 tool calls; NO planning essays, NO update_steps, keep fast=True and refill_zones=False unless explicitly requested.\n"
+    "3. Reply with one crisp sentence summarizing what changed (or why blocked)."
+)
+
+CMDK_FAST_TOOL_NAMES = frozenset(
+    {
+        "move_footprints",
+        "place_parts",
+        "optimize_placement",
+        "route_manual",
+        "edit_tracks",
+        "autoroute",
+        "polish_traces",
+        "edit_footprints",
+        "inspect_context",
+        "highlight_in_kicad",
+    }
+)
+_CMDK_MAX_CONTEXT_CHARS = 6000
+
+
+def _get_cmdk_scoped_tools() -> list[Any]:
+    """Return the surgical 10-tool subset for fast Cmd+K direct API turns."""
+    try:
+        from tools.consolidated import CONSOLIDATED_TOOLS
+
+        scoped = [fn for fn in CONSOLIDATED_TOOLS if getattr(fn, "__name__", "") in CMDK_FAST_TOOL_NAMES]
+        if scoped:
+            return scoped
+    except Exception:
+        pass
+    try:
+        from tools import ALL_TOOLS
+
+        return [fn for fn in ALL_TOOLS if getattr(fn, "__name__", "") in CMDK_FAST_TOOL_NAMES]
+    except Exception:
+        return []
+
+
+def _extract_selected_refs_from_board(board: Any) -> list[str]:
+    """Read live selected footprint references from a KiCad IPC board."""
+    refs: list[str] = []
+    seen: set[str] = set()
+    try:
+        sel = board.get_selection() or []
+    except Exception:
+        sel = []
+    for item in sel:
+        ref = ""
+        rfield = getattr(item, "reference_field", None)
+        if rfield is not None:
+            rtext = getattr(rfield, "text", None)
+            ref = str(getattr(rtext, "value", "") or "").strip()
+        if not ref:
+            raw_r = getattr(item, "reference", None)
+            if isinstance(raw_r, str):
+                ref = raw_r.strip()
+        if ref and ref not in seen:
+            seen.add(ref)
+            refs.append(ref)
+    return refs
+
+
+def _gather_cmdk_selection_context_sync(selected_refs: list[str] | None) -> tuple[list[str], str]:
+    """Gather live selection refs (if omitted) + concise Turn-0 subcircuit context in a worker thread."""
+    refs: list[str] = []
+    if selected_refs is None:
+        try:
+            _, board = connect()
+            refs = _extract_selected_refs_from_board(board)
+        except Exception:
+            refs = []
+        if not refs:
+            refs = [str(r).strip() for r in (_shared_selection.get("refs") or []) if str(r).strip()]
+    else:
+        seen: set[str] = set()
+        for r in selected_refs:
+            s = str(r or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                refs.append(s)
+
+    ctx_text = ""
+    if refs:
+        try:
+            from tools.placement import inspect_subcircuit_context
+
+            raw_ctx = inspect_subcircuit_context(references=refs[:24])
+            if isinstance(raw_ctx, dict):
+                ctx_text = json.dumps(raw_ctx, separators=(",", ":"))
+            else:
+                ctx_text = str(raw_ctx or "").strip()
+            if len(ctx_text) > _CMDK_MAX_CONTEXT_CHARS:
+                ctx_text = ctx_text[:_CMDK_MAX_CONTEXT_CHARS] + "...[truncated]"
+        except Exception:
+            ctx_text = ""
+    return refs, ctx_text
+
+
+def _resolve_cmdk_dispatch(req_agent: Any, req_model: Any) -> tuple[str, str]:
+    """Choose direct_api (when BYOK key is configured or requested) else active CLI agent."""
+    direct_cfg = agent_runner.get_public_provider_config(DATA_DIR)
+    has_byok = bool(direct_cfg.get("has_key")) or (
+        str(direct_cfg.get("provider") or "") == "openai_compatible"
+        and agent_runner._is_localhost_url(str(direct_cfg.get("base_url") or ""))
+    )
+
+    agent_str = str(req_agent or "").strip()
+    model_str = str(req_model or "").strip()
+    clean_model = model_str if (model_str and _MODEL_RE.match(model_str)) else ""
+
+    if agent_str:
+        prov, parsed_model, _ = _parse_agent(agent_str)
+        if prov == "direct_api":
+            return "direct_api", clean_model or parsed_model
+        return prov, clean_model or parsed_model
+
+    if has_byok:
+        return "direct_api", clean_model or str(direct_cfg.get("model") or "")
+
+    prov, parsed_model, _ = _parse_agent(DEFAULT_PROFILE_ID)
+    return prov, clean_model or parsed_model
+
+
+async def cmdk_endpoint(request: Request) -> Response:
+    """Selection-scoped fast inline Cmd+K command bar endpoint (SSE streaming + Review Changes)."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        return JSONResponse({"ok": False, "error": "Empty prompt."}, status_code=400)
+
+    raw_refs_val = body.get("selected_refs")
+    if raw_refs_val is not None and not isinstance(raw_refs_val, list):
+        return JSONResponse({"ok": False, "error": "selected_refs must be a list or null."}, status_code=400)
+    raw_refs: list[str] | None = (
+        [str(r) for r in raw_refs_val if r is not None] if isinstance(raw_refs_val, list) else None
+    )
+
+    conversation_id = str(body.get("conversation_id") or "").strip() or None
+    req_agent = body.get("agent")
+    req_model = body.get("model")
+    client_id = str(body.get("client_id") or "")
+    provider, model = _resolve_cmdk_dispatch(req_agent, req_model)
+
+    async def event_stream() -> AsyncIterator[str]:
+        async with _turn_lock:
+            convo = (
+                _conversations[conversation_id]
+                if (conversation_id and conversation_id in _conversations)
+                else _ensure_active_convo()
+            )
+            convo.setdefault("changes", [])
+            cmdk_msg_id = f"cmdk_{uuid.uuid4().hex[:8]}"
+            cmdk_msg: dict[str, Any] = {
+                "id": cmdk_msg_id,
+                "role": "assistant",
+                "text": "",
+                "reasoning": "",
+                "steps": [],
+            }
+            # Ephemeral message list avoids dragging full chat history into fast Cmd+K turns,
+            # while sharing `convo["changes"]` so Accept/Reject lands directly in Review Changes.
+            cmdk_convo: dict[str, Any] = {
+                "local_id": convo["local_id"],
+                "messages": [],
+                "changes": convo["changes"],
+            }
+            t0 = time.time()
+
+            def _emit(payload: dict[str, Any]) -> str:
+                return f"data: {json.dumps(payload)}\n\n"
+
+            refs, ctx_json = await asyncio.to_thread(_gather_cmdk_selection_context_sync, raw_refs)
+            yield _emit(
+                {
+                    "type": "cmdk_context",
+                    "selected_refs": refs,
+                    "has_context": bool(ctx_json),
+                    "msg_id": cmdk_msg_id,
+                    "provider": provider,
+                }
+            )
+            yield _emit(
+                {
+                    "type": "activity",
+                    "current": f"Editing {', '.join(refs[:4])}..." if refs else "Executing Cmd+K...",
+                    "steps": [],
+                    "msg_id": cmdk_msg_id,
+                }
+            )
+
+            scope_line = (
+                f"[Cmd+K Selection: {', '.join(refs)}]"
+                if refs
+                else "[Cmd+K Scope: Board-wide (no footprints selected)]"
+            )
+            ctx_block = f"\n[Turn-0 Subcircuit Context]\n{ctx_json}" if ctx_json else ""
+            full_prompt = f"{scope_line}{ctx_block}\n\nInstruction: {prompt}"
+
+            pre_turn_snap = None
+            try:
+                pre_turn_snap = await asyncio.to_thread(_capture_board_snapshot)
+                if pre_turn_snap is not None:
+                    _turn_baseline_snaps[cmdk_msg_id] = pre_turn_snap
+                    _save_turn_baselines()
+            except Exception:
+                pre_turn_snap = None
+
+            global _cancel_requested
+            _cancel_requested = False
+
+            def _on_cmdk_board_change(fn_name: str, fn_args: dict[str, Any], rev: dict[str, Any]) -> list[dict[str, Any]]:
+                new_chs = _collect_changes_for_tool(fn_name, fn_args, rev)
+                if new_chs:
+                    for ch in new_chs:
+                        ch["msg_id"] = cmdk_msg_id
+                        convo["changes"].append(ch)
+                    _save_history()
+                    pub = [_public_change(ch) for ch in convo["changes"]]
+                    _broadcast_event(
+                        {
+                            "type": "changes_updated",
+                            "sender_id": client_id,
+                            "local_id": convo["local_id"],
+                            "changes": pub,
+                        }
+                    )
+                    return pub
+                return [_public_change(ch) for ch in convo["changes"]]
+
+            try:
+                if provider == "direct_api":
+                    target_fn = getattr(agent_runner.stream_direct_api, "side_effect", None)
+                    sig_target = target_fn if callable(target_fn) else agent_runner.stream_direct_api
+                    sig_params = inspect.signature(sig_target).parameters
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                    call_kwargs: dict[str, Any] = {
+                        "system_prompt": CMDK_SYSTEM_PREAMBLE,
+                        "data_dir": DATA_DIR,
+                        "is_cancelled": lambda: _cancel_requested,
+                        "on_board_change": _on_cmdk_board_change,
+                        "tool_verb_label": _tool_verb_label,
+                    }
+                    if "max_turns" in sig_params or has_var_kw:
+                        call_kwargs["max_turns"] = 4
+                    if "fast_mode" in sig_params:
+                        call_kwargs["fast_mode"] = True
+                    scoped_tools = _get_cmdk_scoped_tools()
+                    if ("tools" in sig_params or has_var_kw) and scoped_tools:
+                        call_kwargs["tools"] = scoped_tools
+                    if "tool_allowlist" in sig_params:
+                        call_kwargs["tool_allowlist"] = sorted(CMDK_FAST_TOOL_NAMES)
+                    if not has_var_kw:
+                        call_kwargs = {k: v for k, v in call_kwargs.items() if k in sig_params}
+
+                    async for chunk in agent_runner.stream_direct_api(
+                        cmdk_convo,
+                        cmdk_msg,
+                        full_prompt,
+                        model or None,
+                        **call_kwargs,
+                    ):
+                        yield chunk
+                elif provider == "claude":
+                    async for chunk in _stream_claude(
+                        cmdk_convo, cmdk_msg, full_prompt, model, system_preamble=CMDK_SYSTEM_PREAMBLE
+                    ):
+                        yield chunk
+                elif provider == "codex":
+                    async for chunk in _stream_codex(
+                        cmdk_convo, cmdk_msg, full_prompt, model, system_preamble=CMDK_SYSTEM_PREAMBLE
+                    ):
+                        yield chunk
+                else:
+                    async for chunk in _stream_agy(
+                        cmdk_convo, cmdk_msg, full_prompt, model, system_preamble=CMDK_SYSTEM_PREAMBLE
+                    ):
+                        yield chunk
+                yield _emit({"type": "elapsed", "seconds": round(time.time() - t0, 1)})
+            except Exception as exc:
+                yield _emit({"type": "error", "text": str(exc)})
+            finally:
+                _cancel_requested = False
+                # Reconcile / consolidate net board diff for this Cmd+K turn so Accept/Reject is atomic
+                try:
+                    msg_chs = [
+                        c
+                        for c in (convo.get("changes") or [])
+                        if c.get("msg_id") == cmdk_msg_id and c.get("status", "pending") == "pending"
+                    ]
+                    if pre_turn_snap is not None:
+                        post_snap = await asyncio.to_thread(_capture_board_snapshot)
+                        if post_snap is not None:
+                            net_rev = _compute_revert_payload(pre_turn_snap, post_snap)
+                            if _has_revert_data(net_rev) and (not msg_chs or len(msg_chs) > 1):
+                                primary_tool = (msg_chs[-1].get("tool") if msg_chs else None) or "cmdk_edit"
+                                consolidated = _decompose_revert_into_changes(primary_tool, net_rev)
+                                if not consolidated:
+                                    consolidated = [_make_change_record(primary_tool, {"refs": refs}, net_rev)]
+                                for c in consolidated:
+                                    c["msg_id"] = cmdk_msg_id
+                                keep_others = [c for c in (convo.get("changes") or []) if c.get("msg_id") != cmdk_msg_id]
+                                convo["changes"] = keep_others + consolidated
+                                pub = [_public_change(ch) for ch in convo["changes"]]
+                                _broadcast_event(
+                                    {
+                                        "type": "changes_updated",
+                                        "sender_id": client_id,
+                                        "local_id": convo["local_id"],
+                                        "changes": pub,
+                                    }
+                                )
+                                yield _emit({"type": "changes_updated", "local_id": convo["local_id"], "changes": pub})
+                except Exception:
+                    pass
+                convo["updated_at"] = time.time()
+                _save_history()
+                _invalidate_board_entities_cache()
+                cmdk_change_ids = [
+                    c["id"]
+                    for c in (convo.get("changes") or [])
+                    if c.get("msg_id") == cmdk_msg_id and c.get("status", "pending") == "pending"
+                ]
+                yield _emit(
+                    {
+                        "type": "done",
+                        "local_id": convo["local_id"],
+                        "msg_id": cmdk_msg_id,
+                        "change_ids": cmdk_change_ids,
+                        "summary": (cmdk_msg.get("text") or "").strip(),
+                        "elapsed": round(time.time() - t0, 1),
+                    }
+                )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _coerce_ghost_result(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def _call_with_supported_kwargs(fn: Any, candidate_kwargs: dict[str, Any]) -> Any:
+    """Invoke a lazily-imported helper passing only kwargs accepted by its signature."""
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw:
+            return fn(**candidate_kwargs)
+        filtered = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+        return fn(**filtered)
+    except Exception:
+        return fn(**candidate_kwargs)
+
+
+def _ghost_predict_sync(selected_refs: list[str] | None, draw_overlay: bool) -> dict[str, Any]:
+    try:
+        import tools.ghost_tab as ghost_tab
+    except Exception:
+        return {"ok": True, "has_suggestion": False, "reason": "ghost_tab_unavailable"}
+    fn = getattr(ghost_tab, "predict_ghost_suggestion", None)
+    if not callable(fn):
+        return {"ok": True, "has_suggestion": False, "reason": "ghost_tab_unavailable"}
+    try:
+        raw = _call_with_supported_kwargs(
+            fn,
+            {"selected_refs": selected_refs, "draw_overlay": bool(draw_overlay)},
+        )
+        res = _coerce_ghost_result(raw)
+        res.setdefault("has_suggestion", False)
+        res.setdefault("ok", True)
+        return res
+    except Exception as exc:
+        return {"ok": True, "has_suggestion": False, "error": str(exc)}
+
+
+async def ghost_predict_endpoint(request: Request) -> JSONResponse:
+    """Predict next placement/routing ghost suggestion for the active KiCad selection."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+
+    raw_refs = body.get("selected_refs")
+    if raw_refs is not None and not isinstance(raw_refs, list):
+        return JSONResponse({"ok": False, "error": "selected_refs must be a list or null."}, status_code=400)
+    refs: list[str] | None = (
+        [str(r).strip() for r in raw_refs if str(r or "").strip()] if isinstance(raw_refs, list) else None
+    )
+    draw_overlay = bool(body.get("draw_overlay", True))
+
+    res = await asyncio.to_thread(_ghost_predict_sync, refs, draw_overlay)
+    return JSONResponse(res)
+
+
+def _ghost_accept_sync(suggestion_id: str | None, route: bool) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    try:
+        import tools.ghost_tab as ghost_tab
+    except Exception:
+        return {"ok": False, "error": "Ghost Tab module unavailable."}, {}, False
+    fn = getattr(ghost_tab, "accept_ghost_suggestion", None)
+    if not callable(fn):
+        return {"ok": False, "error": "Ghost Tab accept handler unavailable."}, {}, False
+
+    before_snap = None
+    try:
+        before_snap = _capture_board_snapshot()
+    except Exception:
+        before_snap = None
+
+    try:
+        raw = _call_with_supported_kwargs(
+            fn,
+            {"suggestion_id": suggestion_id, "route": bool(route)},
+        )
+        res = _coerce_ghost_result(raw)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}, {}, False
+
+    after_snap = None
+    try:
+        after_snap = _capture_board_snapshot()
+    except Exception:
+        after_snap = None
+
+    rev: dict[str, Any] = {}
+    if before_snap is not None and after_snap is not None:
+        try:
+            rev = _compute_revert_payload(before_snap, after_snap)
+        except Exception:
+            rev = {}
+
+    status_str = str(res.get("status") or "").strip().lower()
+    accepted_ok = bool(res.get("ok", status_str not in ("error", "none", "expired", "not_found")))
+    if status_str in ("error", "none", "expired", "not_found"):
+        accepted_ok = False
+    res["ok"] = accepted_ok
+    return res, rev, accepted_ok
+
+
+async def ghost_accept_endpoint(request: Request) -> JSONResponse:
+    """Accept an active Ghost Tab suggestion, capture before/after snapshot, and record Review Change."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+
+    suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    route = bool(body.get("route", True))
+    conversation_id = str(body.get("conversation_id") or "").strip() or None
+
+    async with _turn_lock:
+        res, rev, accepted_ok = await asyncio.to_thread(_ghost_accept_sync, suggestion_id, route)
+        if not accepted_ok:
+            status_code = 503 if "unavailable" in str(res.get("error") or "").lower() else 400
+            return JSONResponse(res, status_code=status_code)
+
+        convo = (
+            _conversations[conversation_id]
+            if (conversation_id and conversation_id in _conversations)
+            else _ensure_active_convo()
+        )
+        convo.setdefault("changes", [])
+
+        added_changes: list[dict[str, Any]] = []
+        summary = str(res.get("summary") or res.get("message") or "").strip()
+        res_refs = [
+            str(r)
+            for r in (res.get("refs") or res.get("moved_refs") or res.get("placed_refs") or [])
+            if r
+        ]
+        if _has_revert_data(rev):
+            decomposed = _decompose_revert_into_changes("ghost_tab_accept", rev)
+            if decomposed:
+                for ch in decomposed:
+                    ch["badge"] = "Ghost"
+                    if summary and len(decomposed) == 1:
+                        ch["label"] = f"Ghost Tab: {summary}"
+                added_changes = decomposed
+            else:
+                added_changes = [
+                    _make_change_record(
+                        "ghost_tab_accept",
+                        {"suggestion_id": suggestion_id, "summary": summary, "refs": res_refs},
+                        rev,
+                    )
+                ]
+        else:
+            added_changes = [
+                _make_change_record(
+                    "ghost_tab_accept",
+                    {"suggestion_id": suggestion_id, "summary": summary, "refs": res_refs},
+                    rev,
+                )
+            ]
+
+        ghost_msg_id = f"ghost_{uuid.uuid4().hex[:8]}"
+        for ch in added_changes:
+            ch["msg_id"] = ghost_msg_id
+            convo["changes"].append(ch)
+        convo["updated_at"] = time.time()
+        _save_history()
+        _invalidate_board_entities_cache()
+
+        pub = [_public_change(ch) for ch in convo["changes"]]
+        _broadcast_event({"type": "changes_updated", "local_id": convo["local_id"], "changes": pub})
+        _broadcast_event({"type": "ghost_cleared", "suggestion_id": suggestion_id})
+
+        return JSONResponse(
+            {
+                **res,
+                "ok": True,
+                "change_ids": [c["id"] for c in added_changes],
+                "changes": pub,
+            }
+        )
+
+
+def _ghost_dismiss_sync(suggestion_id: str | None) -> dict[str, Any]:
+    try:
+        import tools.ghost_tab as ghost_tab
+    except Exception:
+        return {"ok": True, "dismissed": True, "reason": "ghost_tab_unavailable"}
+    fn = getattr(ghost_tab, "dismiss_ghost_suggestion", None)
+    if not callable(fn):
+        return {"ok": True, "dismissed": True, "reason": "ghost_tab_unavailable"}
+    try:
+        raw = _call_with_supported_kwargs(fn, {"suggestion_id": suggestion_id})
+        res = _coerce_ghost_result(raw)
+        res.setdefault("ok", True)
+        res.setdefault("dismissed", True)
+        return res
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+async def ghost_dismiss_endpoint(request: Request) -> JSONResponse:
+    """Dismiss active Ghost Tab suggestion and clear its canvas overlay."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+
+    suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    res = await asyncio.to_thread(_ghost_dismiss_sync, suggestion_id)
+    _broadcast_event({"type": "ghost_cleared", "suggestion_id": suggestion_id})
+    return JSONResponse(res, status_code=200 if res.get("ok", True) else 500)
+
+
 app = Starlette(
     lifespan=_lifespan,
     middleware=[Middleware(LocalSecurityMiddleware)],
@@ -3394,6 +3990,10 @@ app = Starlette(
         Route("/plan/preview", plan_preview_image_endpoint, methods=["GET"]),
         Route("/chat", chat, methods=["POST"]),
         Route("/chat/cancel", cancel_chat, methods=["POST"]),
+        Route("/cmdk", cmdk_endpoint, methods=["POST"]),
+        Route("/ghost/predict", ghost_predict_endpoint, methods=["POST"]),
+        Route("/ghost/accept", ghost_accept_endpoint, methods=["POST"]),
+        Route("/ghost/dismiss", ghost_dismiss_endpoint, methods=["POST"]),
     ],
 )
 

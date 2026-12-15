@@ -354,10 +354,10 @@ def inspect_context(
     include_zones: bool = False,
     limit: int = 40,
 ) -> str:
-    """Inspect a local subcircuit (by references) or spatial region (by focus_ref or center_uv).
+    """Single-call subcircuit bundle (pads, nets, DRC floors, nearby obstacles/zones/vias) or spatial region query.
 
     Args:
-        references: Subcircuit refs for pad/track/via/neighbor context (uses subcircuit solver).
+        references: Subcircuit refs — returns all pads, connected nets, and neighbors in 1 call (prefer over serial find_footprints).
         focus_ref: Single center ref for spatial region query. center_uv: Normalized [u, v] in 0..100.
     """
     if references:
@@ -620,12 +620,14 @@ def autoroute(
     pad_subsets: dict[str, list[str]] | None = None,
     custom_soft_penalty_zones: list[dict[str, Any]] | None = None,
     layer_costs: list[float] | None = None,
-    refill_zones: bool = True,
+    refill_zones: bool | None = None,
 ) -> str:
     """Run Rust A* autorouter for single-ended nets or coupled differential pairs (never pass GND pours).
 
     Pass `diff_pairs` (net patterns like ['*USB*']) for differential pairs, or `net_names` for standard nets.
+    With `fast=True`, `refill_zones` defaults to False so intermediate waves skip redundant zone refills.
     """
+    eff_refill = (not bool(fast)) if refill_zones is None else bool(refill_zones)
     if diff_pairs:
         kwargs: dict[str, Any] = {
             "net_patterns": diff_pairs,
@@ -633,7 +635,7 @@ def autoroute(
             "rip_existing": rip_existing,
             "emi_avoidance": emi_avoidance,
             "fast": fast,
-            "refill_zones": refill_zones,
+            "refill_zones": eff_refill,
         }
         if track_width_mm is not None:
             kwargs["track_width_mm"] = track_width_mm
@@ -665,6 +667,7 @@ def autoroute(
         "custom_soft_penalty_zones": custom_soft_penalty_zones,
         "pad_subsets": pad_subsets,
         "negotiate": negotiate,
+        "refill_zones": eff_refill,
     }
     if track_width_mm is not None:
         kwargs["track_width_mm"] = track_width_mm

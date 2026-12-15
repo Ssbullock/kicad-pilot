@@ -21,6 +21,7 @@ import inspect
 import json
 import os
 import sys
+import threading
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
@@ -44,10 +45,27 @@ from tools.snapshots import (
 
 PROVIDER_CONFIG_FILENAME = ".provider_config.json"
 DEFAULT_MAX_TURNS = 20
+FAST_MODE_MAX_TURNS = 6
 DEFAULT_CONNECT_TIMEOUT_S = 15
 DEFAULT_READ_TIMEOUT_S = 180
 MAX_TOOL_RESULT_CHARS = 60_000
 MAX_HISTORY_MESSAGES = 20
+
+# Surgical 10-tool allowlist for Cmd+K / fast_mode (< 2,500 schema tokens total)
+FAST_MODE_TOOL_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "inspect_context",
+        "find_footprints",
+        "move_footprints",
+        "place_parts",
+        "optimize_placement",
+        "autoroute",
+        "route_manual",
+        "edit_tracks",
+        "delete_tracks_and_vias",
+        "highlight_in_kicad",
+    }
+)
 
 METADATA_ONLY_MUTATING_TOOLS = frozenset(
     {
@@ -596,12 +614,16 @@ def build_tool_schemas(
     *,
     plan_mode: bool | None = None,
     wire_format: str = "canonical",
+    tool_allowlist: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build lean tool schemas filtered for Plan Mode and formatted for the target provider.
+    """Build lean tool schemas filtered for Plan Mode / allowlist and formatted for the target provider.
 
     `wire_format`: `"canonical" | "anthropic" | "openai" | "openai_compatible" | "gemini"`.
     """
     fns = list(tools_list) if tools_list is not None else _load_default_tools()
+    if tool_allowlist is not None:
+        allow_set = set(tool_allowlist)
+        fns = [fn for fn in fns if fn.__name__ in allow_set]
     in_plan = is_plan_mode_active() if plan_mode is None else bool(plan_mode)
 
     canonical: list[dict[str, Any]] = []
@@ -696,6 +718,30 @@ def _writes_schematic_now(fn: Callable[..., Any], kwargs: dict[str, Any]) -> boo
     return True
 
 
+_STDOUT_REDIRECT_LOCK = threading.Lock()
+_STDOUT_REDIRECT_DEPTH = 0
+_STDOUT_REDIRECT_ORIG: Any = None
+
+
+@contextlib.contextmanager
+def _redirect_stdout_safe():
+    """Thread-safe refcounted `sys.stdout -> sys.stderr` redirect for concurrent read-only tool calls."""
+    global _STDOUT_REDIRECT_DEPTH, _STDOUT_REDIRECT_ORIG
+    with _STDOUT_REDIRECT_LOCK:
+        if _STDOUT_REDIRECT_DEPTH == 0:
+            _STDOUT_REDIRECT_ORIG = sys.stdout
+            sys.stdout = sys.stderr
+        _STDOUT_REDIRECT_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _STDOUT_REDIRECT_LOCK:
+            _STDOUT_REDIRECT_DEPTH -= 1
+            if _STDOUT_REDIRECT_DEPTH == 0 and _STDOUT_REDIRECT_ORIG is not None:
+                sys.stdout = _STDOUT_REDIRECT_ORIG
+                _STDOUT_REDIRECT_ORIG = None
+
+
 def _execute_tool_sync(
     fn_name: str,
     fn: Callable[..., Any],
@@ -738,7 +784,7 @@ def _execute_tool_sync(
 
     is_err = False
     try:
-        with contextlib.redirect_stdout(sys.stderr):
+        with _redirect_stdout_safe():
             raw_result = fn(**call_kwargs)
     except SchematicGuardError as exc:
         raw_result = json.dumps(guard_error_payload(exc), indent=2)
@@ -1172,9 +1218,16 @@ class AgentRunner:
         is_cancelled: Callable[[], bool] | None = None,
         on_board_change: Callable[[str, dict[str, Any], dict[str, Any]], list[dict[str, Any]] | None] | None = None,
         max_turns: int | None = None,
+        fast_mode: bool = False,
+        tool_allowlist: set[str] | frozenset[str] | None = None,
     ) -> AsyncIterator[str]:
         cancel_fn = is_cancelled or (lambda: False)
-        turns_limit = max(1, int(max_turns if max_turns is not None else self.max_turns))
+        if max_turns is not None:
+            turns_limit = max(1, int(max_turns))
+        elif fast_mode:
+            turns_limit = max(1, min(int(self.max_turns), FAST_MODE_MAX_TURNS))
+        else:
+            turns_limit = max(1, int(self.max_turns))
 
         raw_cfg = _load_raw_provider_config(self.data_dir)
         provider = raw_cfg["provider"]
@@ -1189,10 +1242,21 @@ class AgentRunner:
             return
 
         all_fns = list(self._tools_override) if self._tools_override is not None else _load_default_tools()
-        tool_map: dict[str, Callable[..., Any]] = {fn.__name__: fn for fn in all_fns}
+        eff_allowlist: set[str] | frozenset[str] | None = (
+            set(tool_allowlist)
+            if tool_allowlist is not None
+            else (FAST_MODE_TOOL_ALLOWLIST if fast_mode else None)
+        )
+        active_fns = [fn for fn in all_fns if eff_allowlist is None or fn.__name__ in eff_allowlist]
+        tool_map: dict[str, Callable[..., Any]] = {fn.__name__: fn for fn in active_fns}
 
         plan_active = is_plan_mode_active()
-        tool_schemas = build_tool_schemas(all_fns, plan_mode=plan_active, wire_format=provider)
+        tool_schemas = build_tool_schemas(
+            active_fns,
+            plan_mode=plan_active,
+            wire_format=provider,
+            tool_allowlist=eff_allowlist,
+        )
         messages = _build_prior_history(convo, assistant_msg, prompt, provider)
 
         assistant_msg.setdefault("text", "")
@@ -1266,48 +1330,79 @@ class AgentRunner:
                 messages.append(resp.raw_assistant_message)
 
             tool_results_for_turn: list[tuple[ToolCall, str, bool]] = []
-            for tc in resp.tool_calls:
+            # When the LLM requests multiple purely read-only tools in one turn, dispatch them
+            # concurrently via asyncio.gather instead of awaiting them serially (2-4x faster discovery!).
+            all_read_only = len(resp.tool_calls) > 1 and all(
+                not is_tool_mutating(tc.name, tool_map.get(tc.name)) for tc in resp.tool_calls
+            )
+
+            if all_read_only:
+                if cancel_fn():
+                    return
+                labels_batch: list[str] = []
+                for tc in resp.tool_calls:
+                    label = self.tool_verb_label(tc.name, tc.arguments) if self.tool_verb_label else tc.name
+                    labels_batch.append(label)
+                    assistant_msg["steps"].append(label)
+                    yield f"data: {json.dumps({'type': 'activity', 'current': label, 'steps': list(assistant_msg['steps'])})}\n\n"
+
+                async def _run_ro(tc_: ToolCall) -> tuple[str, dict[str, Any], bool]:
+                    fn_ = tool_map.get(tc_.name)
+                    if fn_ is None:
+                        return json.dumps({"status": "error", "error": f"Unknown tool: {tc_.name}"}), {}, True
+                    return await asyncio.to_thread(_execute_tool_sync, tc_.name, fn_, tc_.arguments)
+
+                batch_outcomes = await asyncio.gather(*(_run_ro(tc) for tc in resp.tool_calls))
                 if cancel_fn():
                     return
 
-                label = self.tool_verb_label(tc.name, tc.arguments) if self.tool_verb_label else tc.name
-                assistant_msg["steps"].append(label)
-                yield f"data: {json.dumps({'type': 'activity', 'current': label, 'steps': list(assistant_msg['steps'])})}\n\n"
+                for tc, label, (res_str, rev, is_err) in zip(resp.tool_calls, labels_batch, batch_outcomes):
+                    step_status = "error" if is_err else "done"
+                    yield f"data: {json.dumps({'type': 'step', 'tool': tc.name, 'label': label, 'status': step_status, 'steps': list(assistant_msg['steps'])})}\n\n"
+                    tool_results_for_turn.append((tc, res_str, is_err))
+            else:
+                for tc in resp.tool_calls:
+                    if cancel_fn():
+                        return
 
-                fn = tool_map.get(tc.name)
-                if fn is None:
-                    res_str = json.dumps({"status": "error", "error": f"Unknown tool: {tc.name}"})
-                    rev: dict[str, Any] = {}
-                    is_err = True
-                else:
-                    res_str, rev, is_err = await asyncio.to_thread(_execute_tool_sync, tc.name, fn, tc.arguments)
+                    label = self.tool_verb_label(tc.name, tc.arguments) if self.tool_verb_label else tc.name
+                    assistant_msg["steps"].append(label)
+                    yield f"data: {json.dumps({'type': 'activity', 'current': label, 'steps': list(assistant_msg['steps'])})}\n\n"
 
-                step_status = "error" if is_err else "done"
-                yield f"data: {json.dumps({'type': 'step', 'tool': tc.name, 'label': label, 'status': step_status, 'steps': list(assistant_msg['steps'])})}\n\n"
-
-                if has_revert_data(rev) or tc.name in METADATA_ONLY_MUTATING_TOOLS:
-                    if on_board_change is not None:
-                        pub_changes = on_board_change(tc.name, tc.arguments, rev)
-                        if pub_changes is not None:
-                            yield f"data: {json.dumps({'type': 'changes_updated', 'local_id': convo.get('local_id'), 'changes': pub_changes})}\n\n"
+                    fn = tool_map.get(tc.name)
+                    if fn is None:
+                        res_str = json.dumps({"status": "error", "error": f"Unknown tool: {tc.name}"})
+                        rev: dict[str, Any] = {}
+                        is_err = True
                     else:
-                        ch = {
-                            "id": str(uuid.uuid4())[:8],
-                            "msg_id": assistant_msg.get("id"),
-                            "tool": tc.name,
-                            "badge": "Edit",
-                            "label": label,
-                            "refs": list((rev.get("fp_restore") or {}).keys()),
-                            "nets": [],
-                            "status": "pending",
-                            "revert": rev,
-                            "can_revert": has_revert_data(rev),
-                        }
-                        convo["changes"].append(ch)
-                        pub_all = [{k: v for k, v in c.items() if k != "revert"} for c in convo["changes"]]
-                        yield f"data: {json.dumps({'type': 'changes_updated', 'local_id': convo.get('local_id'), 'changes': pub_all})}\n\n"
+                        res_str, rev, is_err = await asyncio.to_thread(_execute_tool_sync, tc.name, fn, tc.arguments)
 
-                tool_results_for_turn.append((tc, res_str, is_err))
+                    step_status = "error" if is_err else "done"
+                    yield f"data: {json.dumps({'type': 'step', 'tool': tc.name, 'label': label, 'status': step_status, 'steps': list(assistant_msg['steps'])})}\n\n"
+
+                    if has_revert_data(rev) or tc.name in METADATA_ONLY_MUTATING_TOOLS:
+                        if on_board_change is not None:
+                            pub_changes = on_board_change(tc.name, tc.arguments, rev)
+                            if pub_changes is not None:
+                                yield f"data: {json.dumps({'type': 'changes_updated', 'local_id': convo.get('local_id'), 'changes': pub_changes})}\n\n"
+                        else:
+                            ch = {
+                                "id": str(uuid.uuid4())[:8],
+                                "msg_id": assistant_msg.get("id"),
+                                "tool": tc.name,
+                                "badge": "Edit",
+                                "label": label,
+                                "refs": list((rev.get("fp_restore") or {}).keys()),
+                                "nets": [],
+                                "status": "pending",
+                                "revert": rev,
+                                "can_revert": has_revert_data(rev),
+                            }
+                            convo["changes"].append(ch)
+                            pub_all = [{k: v for k, v in c.items() if k != "revert"} for c in convo["changes"]]
+                            yield f"data: {json.dumps({'type': 'changes_updated', 'local_id': convo.get('local_id'), 'changes': pub_all})}\n\n"
+
+                    tool_results_for_turn.append((tc, res_str, is_err))
 
             if provider == "anthropic":
                 messages.append(
@@ -1363,15 +1458,22 @@ async def stream_direct_api(
     data_dir: Path | str | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     on_board_change: Callable[[str, dict[str, Any], dict[str, Any]], list[dict[str, Any]] | None] | None = None,
-    max_turns: int = DEFAULT_MAX_TURNS,
+    max_turns: int | None = None,
     tool_verb_label: Callable[[str, dict[str, Any]], str] | None = None,
     tools: list[Callable[..., Any]] | None = None,
+    fast_mode: bool = False,
+    tool_allowlist: set[str] | frozenset[str] | None = None,
 ) -> AsyncIterator[str]:
     """Convenience entry point used by `server.py` to stream a Direct API (BYOK) turn."""
+    eff_max_turns = (
+        max(1, int(max_turns))
+        if max_turns is not None
+        else (FAST_MODE_MAX_TURNS if fast_mode else DEFAULT_MAX_TURNS)
+    )
     runner = AgentRunner(
         data_dir=data_dir,
         tools=tools,
-        max_turns=max_turns,
+        max_turns=eff_max_turns,
         tool_verb_label=tool_verb_label,
     )
     async for chunk in runner.stream(
@@ -1382,6 +1484,8 @@ async def stream_direct_api(
         system_prompt=system_prompt,
         is_cancelled=is_cancelled,
         on_board_change=on_board_change,
-        max_turns=max_turns,
+        max_turns=eff_max_turns,
+        fast_mode=fast_mode,
+        tool_allowlist=tool_allowlist,
     ):
         yield chunk

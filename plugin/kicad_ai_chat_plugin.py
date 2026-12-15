@@ -40,6 +40,7 @@ SERVER_URL = os.environ.get("KICAD_PILOT_URL", "http://127.0.0.1:8765")
 SERVER_LOG_PATH = os.path.join(os.path.expanduser("~"), ".kicad-pilot", "server.log")
 PCB_PANE_NAME = "KiCadAIChatPane"
 SCH_PANE_NAME = "KiCadAIChatSchPane"
+GHOST_TAB_ENABLED = os.environ.get("KICAD_PILOT_GHOST_TAB", "1").strip().lower() not in ("0", "false", "no")
 
 _MISSING_WEBVIEW_MSG = (
     "KiCad's Python environment is missing wx.html2 (WebView), which is required for the docked AI Chat panel.\n\n"
@@ -441,6 +442,51 @@ def _post_json(endpoint: str, payload: dict, timeout: float = 0.45, blocking: bo
         threading.Thread(target=_send, daemon=True).start()
 
 
+def _post_json_response(endpoint: str, payload: dict, timeout: float = 2.0) -> dict | None:
+    """Synchronous JSON POST returning parsed dict (ALWAYS call from a background thread)."""
+    try:
+        body = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        tok = _read_session_token()
+        if tok:
+            headers[TOKEN_HEADER] = tok
+        req = urllib.request.Request(
+            f"{SERVER_URL}{endpoint}",
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return None
+
+
+def _get_live_selected_refs() -> list[str]:
+    """Read currently selected footprint refs from live KiCad PCB without raising."""
+    refs: set[str] = set()
+    try:
+        board = _safe_get_board()
+        if board is None:
+            return []
+        for fp in board.GetFootprints():
+            fref = fp.GetReference() or ""
+            if not fref:
+                continue
+            if fp.IsSelected():
+                refs.add(fref)
+                continue
+            for pad in fp.Pads():
+                if pad.IsSelected():
+                    refs.add(fref)
+                    break
+    except Exception:
+        pass
+    return sorted(refs)
+
+
 class _SafeCallbackTimer(wx.Timer):
     """Ownerless wx.Timer subclass that NEVER sends events to a C++ wxEvtHandler pointer.
 
@@ -641,6 +687,352 @@ def _create_webview(parent: wx.Window):
     return _wx_html2.WebView.New(parent)
 
 
+_active_cmdk_dialog = None
+
+
+class CmdKDialog(wx.Dialog):
+    """Lightweight Cursor-style floating Cmd+K inline command bar centered near top of PCB Editor."""
+
+    def __init__(self, parent: wx.Window | None, selected_refs: list[str] | None = None) -> None:
+        style = wx.CAPTION | wx.CLOSE_BOX | wx.STAY_ON_TOP | wx.RESIZE_BORDER
+        super().__init__(parent, title="KiCad Pilot — Cmd+K", style=style, size=(540, 148))
+        self._closed = False
+        self._running = False
+        self._selected_refs = list(selected_refs) if selected_refs is not None else _get_live_selected_refs()
+        self._change_ids: list[str] = []
+        self._summary_buf: list[str] = []
+        self._dark = _is_dark_mode(parent)
+
+        bg = wx.Colour(27, 29, 34) if self._dark else wx.Colour(246, 248, 250)
+        inp_bg = wx.Colour(17, 19, 23) if self._dark else wx.Colour(255, 255, 255)
+        fg = wx.Colour(232, 234, 237) if self._dark else wx.Colour(31, 35, 40)
+        muted = wx.Colour(154, 160, 166) if self._dark else wx.Colour(87, 96, 106)
+        badge_bg = wx.Colour(38, 52, 74) if self._dark else wx.Colour(221, 234, 254)
+        badge_fg = wx.Colour(147, 197, 253) if self._dark else wx.Colour(29, 78, 216)
+
+        self.SetBackgroundColour(bg)
+        root = wx.BoxSizer(wx.VERTICAL)
+
+        hdr = wx.BoxSizer(wx.HORIZONTAL)
+        title_lbl = wx.StaticText(self, label="⌘K Inline Edit")
+        title_lbl.SetForegroundColour(fg)
+        try:
+            f = title_lbl.GetFont()
+            f.MakeBold()
+            title_lbl.SetFont(f)
+        except Exception:
+            pass
+        hdr.Add(title_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+
+        badge_text = self._format_selection_badge(self._selected_refs)
+        self._badge = wx.StaticText(self, label=f" {badge_text} ")
+        self._badge.SetBackgroundColour(badge_bg)
+        self._badge.SetForegroundColour(badge_fg)
+        hdr.Add(self._badge, 0, wx.ALIGN_CENTER_VERTICAL)
+        hdr.AddStretchSpacer(1)
+        root.Add(hdr, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 10)
+
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        self._input = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
+        self._input.SetBackgroundColour(inp_bg)
+        self._input.SetForegroundColour(fg)
+        try:
+            self._input.SetHint("Ask KiCad Pilot to edit selection... (Enter to run, Esc to close)")
+        except Exception:
+            pass
+        row.Add(self._input, 1, wx.EXPAND | wx.RIGHT, 6)
+
+        self._run_btn = wx.Button(self, label="Run", size=(64, -1))
+        row.Add(self._run_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+        root.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 10)
+
+        foot = wx.BoxSizer(wx.HORIZONTAL)
+        self._status = wx.StaticText(self, label="Ready — Enter to run on selection, Esc to close")
+        self._status.SetForegroundColour(muted)
+        foot.Add(self._status, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+
+        self._accept_btn = wx.Button(self, label="Accept", size=(70, -1))
+        self._reject_btn = wx.Button(self, label="Reject", size=(70, -1))
+        self._accept_btn.Hide()
+        self._reject_btn.Hide()
+        foot.Add(self._accept_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        foot.Add(self._reject_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+        root.Add(foot, 0, wx.EXPAND | wx.ALL, 10)
+
+        self.SetSizer(root)
+        self.SetMinSize((420, 138))
+        self._position_near_top(parent)
+
+        self._input.Bind(wx.EVT_TEXT_ENTER, self._on_submit)
+        self._run_btn.Bind(wx.EVT_BUTTON, self._on_submit)
+        self._accept_btn.Bind(wx.EVT_BUTTON, self._on_accept)
+        self._reject_btn.Bind(wx.EVT_BUTTON, self._on_reject)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
+
+        try:
+            self._input.SetFocus()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _format_selection_badge(refs: list[str]) -> str:
+        if not refs:
+            return "Board-wide"
+        shown = ", ".join(refs[:6])
+        if len(refs) > 6:
+            shown += f" +{len(refs) - 6}"
+        return f"Selected: {shown}"
+
+    def _position_near_top(self, parent: wx.Window | None) -> None:
+        try:
+            if _is_wx_alive(parent):
+                px, py = parent.GetScreenPosition()
+                pw, _ = parent.GetSize()
+                dw, _ = self.GetSize()
+                tx = max(20, px + (pw - dw) // 2)
+                ty = max(20, py + 72)
+                self.SetPosition((tx, ty))
+            else:
+                self.CentreOnScreen()
+        except Exception:
+            pass
+
+    def refresh_selection(self, refs: list[str] | None = None) -> None:
+        if self._closed or not _is_wx_alive(self):
+            return
+        self._selected_refs = list(refs) if refs is not None else _get_live_selected_refs()
+        try:
+            self._badge.SetLabel(f" {self._format_selection_badge(self._selected_refs)} ")
+            self.Layout()
+            self._input.SetFocus()
+        except Exception:
+            pass
+
+    def _set_status(self, text: str) -> None:
+        if self._closed or not _is_wx_alive(self):
+            return
+        try:
+            compact = " ".join(str(text or "").split())
+            if len(compact) > 95:
+                compact = compact[:92] + "..."
+            self._status.SetLabel(compact)
+            self.Layout()
+        except Exception:
+            pass
+
+    def _on_char_hook(self, evt) -> None:
+        try:
+            if evt.GetKeyCode() == wx.WXK_ESCAPE:
+                self.Close()
+                return
+        except Exception:
+            pass
+        evt.Skip()
+
+    def _on_close(self, evt) -> None:
+        self._closed = True
+        try:
+            self.Destroy()
+        except Exception:
+            pass
+
+    def _on_destroy(self, evt) -> None:
+        global _active_cmdk_dialog
+        if evt.GetEventObject() is self:
+            self._closed = True
+            if _active_cmdk_dialog is self:
+                _active_cmdk_dialog = None
+        evt.Skip()
+
+    def _on_submit(self, _evt) -> None:
+        if self._running or self._closed:
+            return
+        prompt_text = (self._input.GetValue() or "").strip()
+        if not prompt_text:
+            return
+        self._running = True
+        self._change_ids = []
+        self._summary_buf = []
+        try:
+            self._run_btn.Disable()
+            self._accept_btn.Hide()
+            self._reject_btn.Hide()
+            self._set_status("Running Cmd+K...")
+        except Exception:
+            pass
+        threading.Thread(target=self._run_cmdk_worker, args=(prompt_text,), daemon=True).start()
+
+    def _run_cmdk_worker(self, prompt_text: str) -> None:
+        try:
+            if not _ensure_server_running():
+                wx.CallAfter(self._on_stream_event, {"type": "error", "text": "KiCad Pilot server not reachable."})
+                return
+            payload = {
+                "prompt": prompt_text,
+                "selected_refs": self._selected_refs if self._selected_refs else None,
+            }
+            body = json.dumps(payload).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            tok = _read_session_token()
+            if tok:
+                headers[TOKEN_HEADER] = tok
+            req = urllib.request.Request(
+                f"{SERVER_URL}/cmdk",
+                data=body,
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                for raw_line in resp:
+                    if self._closed or _app_exiting:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:].strip())
+                    except Exception:
+                        continue
+                    wx.CallAfter(self._on_stream_event, ev)
+        except Exception as exc:
+            wx.CallAfter(self._on_stream_event, {"type": "error", "text": f"Cmd+K failed: {exc}"})
+        finally:
+            wx.CallAfter(self._finish_run)
+
+    def _on_stream_event(self, ev: dict) -> None:
+        if self._closed or not _is_wx_alive(self) or not isinstance(ev, dict):
+            return
+        etype = ev.get("type")
+        if etype == "cmdk_context":
+            refs = ev.get("selected_refs")
+            if isinstance(refs, list):
+                self._selected_refs = refs
+                try:
+                    self._badge.SetLabel(f" {self._format_selection_badge(refs)} ")
+                except Exception:
+                    pass
+        elif etype == "activity":
+            self._set_status(ev.get("current") or "Working...")
+        elif etype == "step":
+            self._set_status(ev.get("label") or ev.get("tool") or "Applying edit...")
+        elif etype == "token":
+            txt = str(ev.get("text") or "")
+            if txt:
+                self._summary_buf.append(txt)
+                self._set_status("".join(self._summary_buf))
+        elif etype == "change" and isinstance(ev.get("change"), dict):
+            cid = str(ev["change"].get("id") or "")
+            if cid and cid not in self._change_ids:
+                self._change_ids.append(cid)
+        elif etype == "changes_updated" and isinstance(ev.get("changes"), list):
+            pending_ids = [
+                str(c.get("id") or "")
+                for c in ev["changes"]
+                if isinstance(c, dict) and c.get("status", "pending") == "pending" and c.get("id")
+            ]
+            if pending_ids:
+                self._change_ids = pending_ids[-6:]
+        elif etype == "error":
+            self._set_status(f"Error: {ev.get('text') or 'Cmd+K failed'}")
+        elif etype == "done":
+            cids = ev.get("change_ids")
+            if isinstance(cids, list) and cids:
+                self._change_ids = [str(c) for c in cids if c]
+            summ = str(ev.get("summary") or "").strip() or "".join(self._summary_buf).strip()
+            el = ev.get("elapsed")
+            el_s = f" ({el}s)" if el is not None else ""
+            if summ:
+                self._set_status(f"Done{el_s}: {summ}")
+            elif self._change_ids:
+                self._set_status(f"Done{el_s} — {len(self._change_ids)} pending change(s). Accept or Reject.")
+            else:
+                self._set_status(f"Done{el_s}")
+            if self._change_ids:
+                try:
+                    self._accept_btn.Enable()
+                    self._reject_btn.Enable()
+                    self._accept_btn.Show()
+                    self._reject_btn.Show()
+                    self.Layout()
+                except Exception:
+                    pass
+
+    def _finish_run(self) -> None:
+        self._running = False
+        if self._closed or not _is_wx_alive(self):
+            return
+        try:
+            self._run_btn.Enable()
+            self.Layout()
+        except Exception:
+            pass
+
+    def _apply_review_action(self, endpoint: str, done_label: str) -> None:
+        ids = list(self._change_ids)
+        if not ids:
+            self.Close()
+            return
+        try:
+            self._accept_btn.Disable()
+            self._reject_btn.Disable()
+            self._set_status(f"{done_label}...")
+        except Exception:
+            pass
+
+        def _worker():
+            for cid in ids:
+                _post_json_response(endpoint, {"id": cid}, timeout=5.0)
+            wx.CallAfter(self._after_review_action, done_label)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _after_review_action(self, done_label: str) -> None:
+        if self._closed or not _is_wx_alive(self):
+            return
+        self._change_ids = []
+        try:
+            self._accept_btn.Hide()
+            self._reject_btn.Hide()
+            self._set_status(done_label)
+            self._input.SetValue("")
+            self._input.SetFocus()
+            self.Layout()
+        except Exception:
+            pass
+
+    def _on_accept(self, _evt) -> None:
+        self._apply_review_action("/changes/approve", "Accepted")
+
+    def _on_reject(self, _evt) -> None:
+        self._apply_review_action("/changes/reject", "Rejected")
+
+
+def _open_cmdk_dialog(parent: wx.Window | None = None, selected_refs: list[str] | None = None) -> None:
+    """Open or focus the floating Cmd+K inline command bar over KiCad PCB Editor."""
+    global _active_cmdk_dialog
+    if _app_exiting:
+        return
+    if parent is None:
+        parent = _find_frame_by_kind("pcb")
+    if _is_wx_alive(_active_cmdk_dialog):
+        try:
+            _active_cmdk_dialog.refresh_selection(selected_refs)
+            _active_cmdk_dialog.Show()
+            _active_cmdk_dialog.Raise()
+            return
+        except Exception:
+            _active_cmdk_dialog = None
+    try:
+        dlg = CmdKDialog(parent if _is_wx_alive(parent) else None, selected_refs=selected_refs)
+        _active_cmdk_dialog = dlg
+        dlg.Show()
+        dlg.Raise()
+    except Exception:
+        pass
+
+
 class AIChatWebPanel(wx.Panel):
     """Native WebView panel synced to KiCad's theme, board mentions, lifecycle, and live selection."""
 
@@ -654,6 +1046,11 @@ class AIChatWebPanel(wx.Panel):
         self._pre_close_mtime_ns: int = 0
         self._closing_ts: float = 0.0
         self._lifecycle_notified_close = False
+        self._ghost_enabled: bool = GHOST_TAB_ENABLED
+        self._active_ghost: dict | None = None
+        self._ghost_pending_refs: list[str] | None = None
+        self._ghost_pending_at: float = 0.0
+        self._ghost_req_seq: int = 0
 
         owner = wx.GetTopLevelParent(parent) or parent
         self._owner_frame = owner
@@ -671,14 +1068,22 @@ class AIChatWebPanel(wx.Panel):
         self.Bind(wx.EVT_SYS_COLOUR_CHANGED, self._on_theme_changed)
         self.Bind(wx.EVT_SIZE, self._on_size)
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
+        try:
+            self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        except Exception:
+            pass
 
-        # Hook owner frame's EVT_CLOSE (always calling evt.Skip()) to snapshot disk mtime BEFORE
-        # KiCad's Save / Discard Changes / Cancel dialog runs.
+        # Hook owner frame's EVT_CLOSE & EVT_CHAR_HOOK (always calling evt.Skip() unless handled).
         if _is_wx_alive(owner):
             try:
                 owner.Bind(wx.EVT_CLOSE, self._on_owner_frame_close)
             except Exception:
                 pass
+            if self._editor == "pcb":
+                try:
+                    owner.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+                except Exception:
+                    pass
 
         # Ownerless crash-safe 300ms timer (NEVER dereferences a freed wxPanel / PcbFrame!)
         self._sel_timer = _SafeCallbackTimer(self._poll_selection)
@@ -711,6 +1116,11 @@ class AIChatWebPanel(wx.Panel):
                 self._owner_frame.Unbind(wx.EVT_CLOSE, handler=self._on_owner_frame_close)
             except Exception:
                 pass
+            if self._editor == "pcb":
+                try:
+                    self._owner_frame.Unbind(wx.EVT_CHAR_HOOK, handler=self._on_char_hook)
+                except Exception:
+                    pass
         if not self._destroyed:
             self._destroyed = True
             self._loaded = False
@@ -871,6 +1281,136 @@ class AIChatWebPanel(wx.Panel):
         if self._closing_ts and (time.time() - self._closing_ts) < 1.2:
             return
         self._push_selection(force=False)
+        # Debounced Ghost Tab prediction trigger (uses existing ownerless timer — zero extra timers!)
+        if (
+            self._ghost_pending_refs is not None
+            and self._ghost_pending_at > 0.0
+            and (time.time() - self._ghost_pending_at) >= 0.35
+        ):
+            pending = self._ghost_pending_refs
+            self._ghost_pending_refs = None
+            self._ghost_pending_at = 0.0
+            self._poll_ghost_tab_if_enabled(pending)
+
+    def _is_focus_in_text_or_webview(self) -> bool:
+        try:
+            focused = wx.Window.FindFocus()
+            if not _is_wx_alive(focused):
+                return False
+            if isinstance(focused, (wx.TextCtrl, wx.ComboBox)):
+                return True
+            if _HAS_WEBVIEW and _wx_html2 is not None and isinstance(focused, _wx_html2.WebView):
+                return True
+            w = focused
+            while _is_wx_alive(w):
+                if w is self._web:
+                    return True
+                w = w.GetParent()
+        except Exception:
+            pass
+        return False
+
+    def _on_char_hook(self, evt) -> None:
+        """Handle Cmd+K / Ctrl+K floating bar and Tab / Esc Ghost Tab accelerators safely."""
+        try:
+            if self._destroyed or _app_exiting or not _is_wx_alive(self._owner_frame):
+                evt.Skip()
+                return
+            if hasattr(self._owner_frame, "IsActive") and not self._owner_frame.IsActive():
+                evt.Skip()
+                return
+            code = evt.GetKeyCode()
+            # Cmd+K (macOS) / Ctrl+K (Windows/Linux) -> open floating Cmd+K bar over PCB Editor
+            if (
+                self._editor == "pcb"
+                and evt.CmdDown()
+                and not evt.AltDown()
+                and not evt.ShiftDown()
+                and code in (ord("K"), ord("k"))
+                and not self._is_focus_in_text_or_webview()
+                and not _ui_is_busy()
+            ):
+                wx.CallAfter(_open_cmdk_dialog, self._owner_frame, None)
+                return
+
+            # Ghost Tab Accept (Tab) / Dismiss (Esc) when a ghost suggestion is active on canvas
+            if (
+                self._editor == "pcb"
+                and self._active_ghost
+                and not self._is_focus_in_text_or_webview()
+                and not _ui_is_busy()
+            ):
+                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.AltDown() and not evt.ShiftDown():
+                    self._accept_active_ghost()
+                    return
+                if code == wx.WXK_ESCAPE and not evt.CmdDown() and not evt.AltDown() and not evt.ShiftDown():
+                    self._dismiss_active_ghost()
+                    return
+        except Exception:
+            pass
+        evt.Skip()
+
+    def _poll_ghost_tab_if_enabled(self, selected_refs: list[str]) -> None:
+        """Off-thread debounced Ghost Tab prediction poll via POST /ghost/predict."""
+        if self._destroyed or _app_exiting or not self._ghost_enabled or self._editor != "pcb":
+            return
+        self._ghost_req_seq += 1
+        seq = self._ghost_req_seq
+        if not selected_refs:
+            if self._active_ghost:
+                self._dismiss_active_ghost()
+            return
+
+        def _worker():
+            data = _post_json_response(
+                "/ghost/predict",
+                {"selected_refs": selected_refs, "draw_overlay": True},
+                timeout=1.5,
+            )
+            if self._destroyed or _app_exiting or seq != self._ghost_req_seq:
+                return
+            if isinstance(data, dict) and data.get("has_suggestion"):
+                self._active_ghost = data
+                wx.CallAfter(self._push_ghost_to_webview, data)
+            else:
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _push_ghost_to_webview(self, data: dict | None) -> None:
+        if self._destroyed or not self._loaded or not _is_wx_alive(self._web):
+            return
+        try:
+            self._web.RunScript(
+                f"window.setGhostSuggestion && window.setGhostSuggestion({json.dumps(data)});"
+            )
+        except Exception:
+            pass
+
+    def _accept_active_ghost(self) -> None:
+        ghost = self._active_ghost
+        self._active_ghost = None
+        if not isinstance(ghost, dict):
+            return
+        sid = ghost.get("suggestion_id") or ghost.get("id")
+        wx.CallAfter(self._push_ghost_to_webview, None)
+
+        def _worker():
+            _post_json_response("/ghost/accept", {"suggestion_id": sid, "route": True}, timeout=10.0)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _dismiss_active_ghost(self) -> None:
+        ghost = self._active_ghost
+        self._active_ghost = None
+        sid = (ghost.get("suggestion_id") or ghost.get("id")) if isinstance(ghost, dict) else None
+        wx.CallAfter(self._push_ghost_to_webview, None)
+
+        def _worker():
+            _post_json_response("/ghost/dismiss", {"suggestion_id": sid}, timeout=2.0)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _read_schematic_ui_selection(self):
         """Inspect SchematicFrame status bar / inspector widgets for selected symbol refs & net names."""
@@ -987,6 +1527,9 @@ class AIChatWebPanel(wx.Panel):
                     f"window.setSelectedItems && window.setSelectedItems({json.dumps(payload)});"
                 )
             _post_json("/selection", payload, timeout=0.5, blocking=False)
+            if self._editor == "pcb" and self._ghost_enabled:
+                self._ghost_pending_refs = list(refs)
+                self._ghost_pending_at = time.time()
         except Exception:
             pass
 
@@ -1273,8 +1816,23 @@ class AIChatSchematicDockPlugin(pcbnew.ActionPlugin):
         _dock_in_frame(sch_frame, SCH_PANE_NAME, editor="schematic", toggle=True)
 
 
+class AIChatCmdKPlugin(pcbnew.ActionPlugin):
+    """Tool helper for launching the floating Cmd+K inline command bar across macOS, Windows, and Linux."""
+
+    def defaults(self) -> None:
+        self.name = "AI Chat: Cmd+K Inline Edit"
+        self.category = "AI Chat"
+        self.description = "Open the fast selection-scoped Cmd+K inline command bar over KiCad PCB Editor"
+        self.show_toolbar_button = False
+
+    def Run(self) -> None:
+        pcb_frame = _find_frame_by_kind("pcb")
+        _open_cmdk_dialog(pcb_frame if _is_wx_alive(pcb_frame) else None, _get_live_selected_refs())
+
+
 AIChatDockPlugin().register()
 AIChatSchematicDockPlugin().register()
+AIChatCmdKPlugin().register()
 try:
     wx.CallAfter(_start_schematic_auto_docker)
 except Exception:

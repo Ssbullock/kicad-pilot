@@ -1814,6 +1814,236 @@
     .review-tray { margin: 0 6px 5px 6px; }
     .agent-trigger-tier { display: none; }
   }
+
+  /* Cmd+K topbar trigger & Ghost Tab toggle pill */
+  .cmdk-btn, .ghost-toggle-pill {
+    background: var(--surface);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    height: 26px;
+    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .cmdk-btn:hover, .ghost-toggle-pill:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+  .ghost-toggle-pill.active {
+    background: rgba(99, 102, 241, 0.16);
+    border-color: rgba(99, 102, 241, 0.45);
+    color: #a5b4fc;
+  }
+  body.light .ghost-toggle-pill.active {
+    background: #eef2ff;
+    border-color: #a5b4fc;
+    color: #4338ca;
+  }
+
+  /* Floating Ghost Tab Suggestion Banner (right above composer) */
+  .ghost-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    padding: 6px 9px;
+    border-radius: 10px;
+    border: 1px solid rgba(99, 102, 241, 0.42);
+    background: rgba(99, 102, 241, 0.12);
+    color: var(--text);
+    font-size: 11.5px;
+    line-height: 1.35;
+  }
+  body.light .ghost-banner {
+    background: #eef2ff;
+    border-color: #a5b4fc;
+  }
+  .ghost-banner.visible { display: flex; }
+  .ghost-banner-text {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .ghost-banner-tag {
+    font-weight: 700;
+    color: #a5b4fc;
+    flex-shrink: 0;
+  }
+  body.light .ghost-banner-tag { color: #4338ca; }
+  .ghost-banner-summary {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ghost-banner-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .ghost-act-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ghost-act-btn:hover { background: var(--surface-hover); }
+  .ghost-act-btn.primary {
+    background: var(--accent);
+    border-color: transparent;
+    color: #ffffff;
+  }
+  .ghost-act-btn.primary:hover { background: var(--accent-hover); }
+  .ghost-kbd {
+    font-size: 9.5px;
+    opacity: 0.8;
+    padding: 0 3px;
+    border-radius: 3px;
+    background: rgba(0, 0, 0, 0.22);
+  }
+  body.light .ghost-kbd { background: rgba(0, 0, 0, 0.08); }
+
+  /* Floating Cursor-style Cmd+K Inline Command Overlay */
+  .cmdk-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.38);
+    display: none;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 44px 10px 12px 10px;
+    z-index: 95;
+  }
+  .cmdk-backdrop.visible { display: flex; }
+  .cmdk-card {
+    width: 100%;
+    max-width: 440px;
+    background: var(--popover-bg);
+    border: 1px solid var(--composer-border);
+    border-radius: 12px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.48);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .cmdk-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .cmdk-hdr-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .cmdk-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text);
+    flex-shrink: 0;
+  }
+  .cmdk-sel-pill {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--badge-bg);
+    color: var(--badge-fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 240px;
+  }
+  .cmdk-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .cmdk-input {
+    flex: 1;
+    min-width: 0;
+    padding: 7px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--composer-border);
+    background: var(--composer-bg);
+    color: var(--text);
+    font-size: 12px;
+    outline: none;
+  }
+  .cmdk-input:focus { border-color: var(--accent); }
+  .cmdk-run-btn {
+    padding: 6px 11px;
+    border-radius: 8px;
+    border: none;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .cmdk-run-btn:hover { background: var(--accent-hover); }
+  .cmdk-run-btn:disabled { opacity: 0.45; cursor: default; }
+  .cmdk-status {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.4;
+    word-break: break-word;
+    max-height: 96px;
+    overflow-y: auto;
+  }
+  .cmdk-status.error { color: #f87171; }
+  .cmdk-actions {
+    display: none;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px solid var(--border);
+  }
+  .cmdk-actions.visible { display: flex; }
+  .cmdk-accept-btn {
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: none;
+    background: #16a34a;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .cmdk-accept-btn:hover { background: #15803d; }
+  .cmdk-reject-btn {
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    background: rgba(239, 68, 68, 0.14);
+    color: #f87171;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  body.light .cmdk-reject-btn { color: #b91c1c; background: #fee2e2; border-color: #fca5a5; }
 </style>
 </head>
 <body>
@@ -1826,6 +2056,8 @@
     </button>
     <input id="convoRenameInput" class="convo-rename-input" type="text" placeholder="Conversation name..." />
     <button id="renameBtn" class="icon-btn" title="Rename conversation">✎</button>
+    <button id="cmdkBtn" class="cmdk-btn" title="Fast inline edit on selection (Cmd+K / Ctrl+K)">⌘K</button>
+    <button id="ghostTabToggle" class="ghost-toggle-pill active" title="Toggle Ghost Tab predictive suggestions (Tab to accept, Esc to dismiss)">✦ Tab</button>
     <button id="apiSettingsBtn" class="api-btn" title="Configure Direct API (BYOK) key &amp; model"><span id="apiKeyStatusDot" class="api-status-dot"></span><span>⚙ API</span></button>
     <button id="topNewBtn" class="icon-btn" title="New conversation">+</button>
 
@@ -1867,6 +2099,16 @@
     <div id="byokBanner" class="byok-banner" hidden>
       <span>Direct API (BYOK)</span>
       <button id="byokBannerBtn" type="button" class="byok-banner-btn">Add API key to start chatting (no CLI needed)</button>
+    </div>
+    <div id="ghostBanner" class="ghost-banner" role="status" aria-live="polite">
+      <div class="ghost-banner-text">
+        <span class="ghost-banner-tag">✦ Ghost Tab:</span>
+        <span id="ghostBannerSummary" class="ghost-banner-summary"></span>
+      </div>
+      <div class="ghost-banner-actions">
+        <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Accept suggestion (Tab)"><span class="ghost-kbd">Tab</span><span>Accept</span></button>
+        <button id="ghostDismissBtn" type="button" class="ghost-act-btn" title="Dismiss suggestion (Esc)"><span class="ghost-kbd">Esc</span><span>Dismiss</span></button>
+      </div>
     </div>
     <div id="composerBox" class="composer">
       <div id="selectionTray" class="selection-tray"></div>
@@ -1953,6 +2195,27 @@
     <div class="api-modal-footer">
       <button id="apiCancelBtn" type="button" class="api-btn-secondary">Cancel</button>
       <button id="apiSaveBtn" type="button" class="api-btn-primary">Save</button>
+    </div>
+  </div>
+</div>
+
+<div id="cmdkOverlay" class="cmdk-backdrop" role="dialog" aria-modal="true" aria-labelledby="cmdkTitle">
+  <div class="cmdk-card" id="cmdkCard">
+    <div class="cmdk-hdr">
+      <div class="cmdk-hdr-left">
+        <span id="cmdkTitle" class="cmdk-title">⌘K Inline Edit</span>
+        <span id="cmdkSelectionPill" class="cmdk-sel-pill">Board-wide</span>
+      </div>
+      <button id="cmdkCloseBtn" type="button" class="mini-act" title="Close (Esc)">✕</button>
+    </div>
+    <div class="cmdk-input-row">
+      <input id="cmdkInput" class="cmdk-input" type="text" placeholder="Edit selection fast... (Enter to run, Esc to close)" autocomplete="off" spellcheck="false" />
+      <button id="cmdkRunBtn" type="button" class="cmdk-run-btn">Run</button>
+    </div>
+    <div id="cmdkStatus" class="cmdk-status">Turn-0 selection context ready. Press Enter to execute.</div>
+    <div id="cmdkActions" class="cmdk-actions">
+      <button id="cmdkRejectBtn" type="button" class="cmdk-reject-btn">Reject</button>
+      <button id="cmdkAcceptBtn" type="button" class="cmdk-accept-btn">Accept</button>
     </div>
   </div>
 </div>
@@ -2065,6 +2328,15 @@ const state = {
   mentionMatches: [],
   mentionIndex: 0,
   mentionRange: null,
+  cmdkOpen: false,
+  cmdkBusy: false,
+  cmdkAbortCtrl: null,
+  cmdkChangeIds: [],
+  ghostTabEnabled: localStorage.getItem('kicad_ghost_tab_enabled') !== '0',
+  ghostSuggestion: null,
+  ghostTimer: null,
+  ghostLastPredictAt: 0,
+  ghostAbortCtrl: null,
 };
 
 function setTheme(isDark) {
@@ -2094,6 +2366,8 @@ window.setSelectedItems = function(payload) {
     state.selectedRefs = refs;
     state.selectedCopper = copper;
     renderSelectionTray();
+    syncCmdkSelectionPill();
+    scheduleGhostPredict();
   }
 };
 window.setSelectedFootprints = function(refs) {
@@ -4078,6 +4352,11 @@ function connectLiveBus() {
         renderMessages();
         return;
       }
+      if (ev.type === 'ghost_cleared') {
+        state.ghostSuggestion = null;
+        renderGhostBanner();
+        return;
+      }
       // Ignore our own turn's mirrored events (already handled via POST /chat stream)
       if (ev.sender_id && ev.sender_id === CLIENT_ID) return;
       if (ev.type === 'turn_start') {
@@ -4231,6 +4510,20 @@ promptEl.addEventListener('keydown', (e) => {
     setChatMode(state.mode === 'plan' ? 'agent' : 'plan', true);
     return;
   }
+  if (
+    e.key === 'Tab' &&
+    !e.shiftKey &&
+    !e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !promptEl.value.trim() &&
+    state.ghostSuggestion &&
+    state.ghostSuggestion.has_suggestion
+  ) {
+    e.preventDefault();
+    acceptGhostSuggestion();
+    return;
+  }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     sendPrompt();
@@ -4283,15 +4576,51 @@ document.addEventListener('click', (e) => {
   }
 });
 document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && String(e.key || '').toLowerCase() === 'k') {
+    e.preventDefault();
+    if (state.cmdkOpen) closeCmdkOverlay();
+    else openCmdkOverlay();
+    return;
+  }
+  if (e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const apiModalOpen = document.getElementById('apiSettingsModal')?.classList.contains('visible');
+    const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+    const inOtherInput = (tag === 'input' || tag === 'textarea' || tag === 'select') && document.activeElement !== promptEl;
+    if (
+      !state.cmdkOpen &&
+      !apiModalOpen &&
+      !inOtherInput &&
+      !promptEl.value.trim() &&
+      !state.mentionMatches.length &&
+      state.ghostSuggestion &&
+      state.ghostSuggestion.has_suggestion
+    ) {
+      e.preventDefault();
+      acceptGhostSuggestion();
+      return;
+    }
+  }
   if (e.key !== 'Escape') return;
+  if (state.cmdkOpen) {
+    closeCmdkOverlay();
+    return;
+  }
   const apiModal = document.getElementById('apiSettingsModal');
   if (apiModal && apiModal.classList.contains('visible')) {
     closeApiSettingsModal();
     return;
   }
   const agentOpen = document.getElementById('agentPopover').classList.contains('visible');
-  closeAllPopovers();
-  if (agentOpen) document.getElementById('agentTrigger').focus();
+  const convoOpen = document.getElementById('convoPopover').classList.contains('visible');
+  if (agentOpen || convoOpen) {
+    closeAllPopovers();
+    if (agentOpen) document.getElementById('agentTrigger').focus();
+    return;
+  }
+  if (state.ghostSuggestion && state.ghostSuggestion.has_suggestion) {
+    e.preventDefault();
+    dismissGhostSuggestion();
+  }
 });
 
 document.getElementById('apiSettingsBtn').onclick = (e) => {
@@ -4505,6 +4834,360 @@ document.getElementById('messages').addEventListener('click', (e) => {
   handleEntityChipClick(chip);
 });
 
+// ---------------------------------------------------------------------------
+// Cmd+K Fast Inline Command Bar & Ghost Tab Predictive Banner
+// ---------------------------------------------------------------------------
+
+function formatSelectionPillText(refs) {
+  if (!Array.isArray(refs) || !refs.length) return 'Board-wide';
+  const shown = refs.slice(0, 5).join(', ');
+  return refs.length > 5 ? `Selected: ${shown} +${refs.length - 5}` : `Selected: ${shown}`;
+}
+
+function syncCmdkSelectionPill() {
+  const pill = document.getElementById('cmdkSelectionPill');
+  if (!pill) return;
+  pill.textContent = formatSelectionPillText(activeSelectedRefs());
+}
+
+function setCmdkStatus(text, isError = false) {
+  const el = document.getElementById('cmdkStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.classList.toggle('error', Boolean(isError));
+}
+
+function renderCmdkActions() {
+  const act = document.getElementById('cmdkActions');
+  if (!act) return;
+  const hasIds = Array.isArray(state.cmdkChangeIds) && state.cmdkChangeIds.length > 0;
+  act.classList.toggle('visible', hasIds && !state.cmdkBusy);
+}
+
+function openCmdkOverlay() {
+  closeAllPopovers();
+  const ov = document.getElementById('cmdkOverlay');
+  const inp = document.getElementById('cmdkInput');
+  if (!ov) return;
+  state.cmdkOpen = true;
+  syncCmdkSelectionPill();
+  renderCmdkActions();
+  if (!state.cmdkBusy && !state.cmdkChangeIds.length) {
+    setCmdkStatus('Turn-0 selection context ready. Press Enter to execute.', false);
+  }
+  ov.classList.add('visible');
+  if (inp) {
+    inp.focus();
+    inp.select();
+  }
+}
+
+function closeCmdkOverlay() {
+  const ov = document.getElementById('cmdkOverlay');
+  if (ov) ov.classList.remove('visible');
+  state.cmdkOpen = false;
+  if (state.cmdkAbortCtrl) {
+    try { state.cmdkAbortCtrl.abort(); } catch (_) {}
+    state.cmdkAbortCtrl = null;
+  }
+  state.cmdkBusy = false;
+  const runBtn = document.getElementById('cmdkRunBtn');
+  if (runBtn) { runBtn.disabled = false; runBtn.textContent = 'Run'; }
+  promptEl.focus();
+}
+
+async function runCmdkPrompt() {
+  const inp = document.getElementById('cmdkInput');
+  const runBtn = document.getElementById('cmdkRunBtn');
+  if (!inp || state.cmdkBusy) return;
+  const prompt = inp.value.trim();
+  if (!prompt) return;
+
+  const refs = activeSelectedRefs();
+  state.cmdkBusy = true;
+  state.cmdkChangeIds = [];
+  state.cmdkAbortCtrl = new AbortController();
+  if (runBtn) { runBtn.disabled = true; runBtn.textContent = '...'; }
+  renderCmdkActions();
+  setCmdkStatus(refs.length ? `Editing ${refs.slice(0, 4).join(', ')}...` : 'Running Cmd+K...', false);
+
+  let summaryBuf = '';
+  try {
+    const resp = await fetch('/cmdk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: state.cmdkAbortCtrl.signal,
+      body: JSON.stringify({
+        prompt,
+        selected_refs: refs.length ? refs : null,
+        conversation_id: state.activeLocalId,
+        agent: state.selectedAgentId,
+        client_id: CLIENT_ID,
+      }),
+    });
+    if (!resp.ok) {
+      let errText = `Cmd+K failed (${resp.status})`;
+      try {
+        const j = await resp.json();
+        if (j && j.error) errText = j.error;
+      } catch (_) {}
+      setCmdkStatus(errText, true);
+      return;
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line.startsWith('data:')) continue;
+        let ev;
+        try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
+        if (ev.type === 'cmdk_context' && Array.isArray(ev.selected_refs)) {
+          const pill = document.getElementById('cmdkSelectionPill');
+          if (pill) pill.textContent = formatSelectionPillText(ev.selected_refs);
+        } else if (ev.type === 'activity' && ev.current) {
+          setCmdkStatus(ev.current, false);
+        } else if (ev.type === 'step' && (ev.label || ev.tool)) {
+          setCmdkStatus(ev.label || ev.tool, false);
+        } else if (ev.type === 'token' && ev.text) {
+          summaryBuf += ev.text;
+          setCmdkStatus(summaryBuf.trim(), false);
+        } else if (ev.type === 'change' && ev.change && ev.change.id) {
+          if (!state.cmdkChangeIds.includes(ev.change.id)) state.cmdkChangeIds.push(ev.change.id);
+          if (!state.changes.some(c => c.id === ev.change.id)) {
+            state.changes.push(ev.change);
+            renderReviewTray();
+          }
+        } else if (ev.type === 'changes_updated' && Array.isArray(ev.changes)) {
+          state.changes = ev.changes;
+          renderReviewTray();
+        } else if (ev.type === 'error') {
+          setCmdkStatus(ev.text || 'Cmd+K error', true);
+        } else if (ev.type === 'done') {
+          if (Array.isArray(ev.change_ids) && ev.change_ids.length) {
+            state.cmdkChangeIds = ev.change_ids;
+          }
+          const summ = (ev.summary || summaryBuf || '').trim();
+          const elS = ev.elapsed != null ? ` (${ev.elapsed}s)` : '';
+          if (summ) setCmdkStatus(`Done${elS}: ${summ}`, false);
+          else if (state.cmdkChangeIds.length) setCmdkStatus(`Done${elS} — ${state.cmdkChangeIds.length} pending change(s).`, false);
+          else setCmdkStatus(`Done${elS}`, false);
+          loadBoardEntities();
+        }
+      }
+    }
+  } catch (err) {
+    if (err && err.name !== 'AbortError') {
+      setCmdkStatus(`Cmd+K error: ${err}`, true);
+    }
+  } finally {
+    state.cmdkAbortCtrl = null;
+    state.cmdkBusy = false;
+    if (runBtn) { runBtn.disabled = false; runBtn.textContent = 'Run'; }
+    renderCmdkActions();
+  }
+}
+
+async function applyCmdkReview(action) {
+  const ids = (state.cmdkChangeIds || []).slice();
+  if (!ids.length) {
+    closeCmdkOverlay();
+    return;
+  }
+  const endpoint = action === 'approve' ? '/changes/approve' : '/changes/reject';
+  const acceptBtn = document.getElementById('cmdkAcceptBtn');
+  const rejectBtn = document.getElementById('cmdkRejectBtn');
+  if (acceptBtn) acceptBtn.disabled = true;
+  if (rejectBtn) rejectBtn.disabled = true;
+  try {
+    let lastChanges = null;
+    for (const cid of ids) {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: cid }),
+      });
+      const data = await resp.json();
+      if (data && Array.isArray(data.changes)) lastChanges = data.changes;
+    }
+    if (lastChanges) {
+      state.changes = lastChanges;
+      renderReviewTray();
+    }
+    state.cmdkChangeIds = [];
+    showHighlightToast(action === 'approve' ? 'Cmd+K changes accepted' : 'Cmd+K changes rejected', false);
+    closeCmdkOverlay();
+  } catch (err) {
+    setCmdkStatus(`Review action failed: ${err}`, true);
+  } finally {
+    if (acceptBtn) acceptBtn.disabled = false;
+    if (rejectBtn) rejectBtn.disabled = false;
+    renderCmdkActions();
+  }
+}
+
+function renderGhostToggle() {
+  const btn = document.getElementById('ghostTabToggle');
+  if (!btn) return;
+  btn.classList.toggle('active', Boolean(state.ghostTabEnabled));
+  btn.setAttribute('aria-pressed', state.ghostTabEnabled ? 'true' : 'false');
+}
+
+function renderGhostBanner() {
+  const el = document.getElementById('ghostBanner');
+  const sumEl = document.getElementById('ghostBannerSummary');
+  if (!el || !sumEl) return;
+  const g = state.ghostSuggestion;
+  if (!g || !g.has_suggestion || !state.ghostTabEnabled) {
+    el.classList.remove('visible');
+    sumEl.textContent = '';
+    return;
+  }
+  const summary = String(g.summary || g.description || g.label || 'Suggested placement ready');
+  sumEl.textContent = summary;
+  sumEl.title = summary;
+  el.classList.add('visible');
+}
+
+window.setGhostSuggestion = function(data) {
+  if (data && data.has_suggestion && state.ghostTabEnabled && !state.busy && !state.cmdkBusy) {
+    state.ghostSuggestion = data;
+  } else {
+    state.ghostSuggestion = null;
+  }
+  renderGhostBanner();
+};
+
+function scheduleGhostPredict() {
+  if (state.ghostTimer) {
+    clearTimeout(state.ghostTimer);
+    state.ghostTimer = null;
+  }
+  if (!state.ghostTabEnabled || state.busy || state.cmdkBusy || state.mode === 'plan') {
+    return;
+  }
+  const refs = activeSelectedRefs();
+  if (!refs.length) {
+    if (state.ghostSuggestion && state.ghostSuggestion.has_suggestion) {
+      dismissGhostSuggestion();
+    }
+    return;
+  }
+  const sinceLast = Date.now() - (state.ghostLastPredictAt || 0);
+  const delayMs = Math.max(350, 600 - sinceLast);
+  state.ghostTimer = setTimeout(() => {
+    state.ghostTimer = null;
+    predictGhostSuggestion(refs);
+  }, delayMs);
+}
+
+async function predictGhostSuggestion(refs) {
+  if (!state.ghostTabEnabled || state.busy || state.cmdkBusy || state.mode === 'plan') return;
+  if (state.ghostAbortCtrl) {
+    try { state.ghostAbortCtrl.abort(); } catch (_) {}
+  }
+  state.ghostAbortCtrl = new AbortController();
+  state.ghostLastPredictAt = Date.now();
+  try {
+    const resp = await fetch('/ghost/predict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: state.ghostAbortCtrl.signal,
+      body: JSON.stringify({ selected_refs: refs, draw_overlay: true }),
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (state.busy || state.cmdkBusy || !state.ghostTabEnabled) return;
+    state.ghostSuggestion = (data && data.has_suggestion) ? data : null;
+    renderGhostBanner();
+  } catch (_) {}
+}
+
+async function acceptGhostSuggestion() {
+  const g = state.ghostSuggestion;
+  if (!g || !g.has_suggestion) return;
+  const sid = g.suggestion_id || g.id || null;
+  state.ghostSuggestion = null;
+  renderGhostBanner();
+  try {
+    const resp = await fetch('/ghost/accept', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ suggestion_id: sid, route: true, conversation_id: state.activeLocalId }),
+    });
+    const data = await resp.json();
+    if (resp.ok && data && data.ok) {
+      if (Array.isArray(data.changes)) {
+        state.changes = data.changes;
+        renderReviewTray();
+      }
+      showHighlightToast(`✦ Ghost Tab accepted${data.summary ? ': ' + data.summary : ''}`, false);
+      loadBoardEntities();
+    } else {
+      showHighlightToast((data && data.error) || 'Could not accept Ghost Tab suggestion', true);
+    }
+  } catch (err) {
+    showHighlightToast(`Ghost Tab accept failed: ${err}`, true);
+  }
+}
+
+async function dismissGhostSuggestion() {
+  const g = state.ghostSuggestion;
+  const sid = g ? (g.suggestion_id || g.id || null) : null;
+  state.ghostSuggestion = null;
+  renderGhostBanner();
+  try {
+    await fetch('/ghost/dismiss', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ suggestion_id: sid }),
+    });
+  } catch (_) {}
+}
+
+document.getElementById('cmdkBtn').onclick = (e) => {
+  e.stopPropagation();
+  openCmdkOverlay();
+};
+document.getElementById('cmdkCloseBtn').onclick = closeCmdkOverlay;
+document.getElementById('cmdkOverlay').onclick = (e) => {
+  if (e.target && e.target.id === 'cmdkOverlay' && !state.cmdkBusy) closeCmdkOverlay();
+};
+document.getElementById('cmdkRunBtn').onclick = runCmdkPrompt;
+document.getElementById('cmdkInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    runCmdkPrompt();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeCmdkOverlay();
+  }
+});
+document.getElementById('cmdkAcceptBtn').onclick = () => applyCmdkReview('approve');
+document.getElementById('cmdkRejectBtn').onclick = () => applyCmdkReview('reject');
+
+document.getElementById('ghostTabToggle').onclick = (e) => {
+  e.stopPropagation();
+  state.ghostTabEnabled = !state.ghostTabEnabled;
+  try { localStorage.setItem('kicad_ghost_tab_enabled', state.ghostTabEnabled ? '1' : '0'); } catch (_) {}
+  renderGhostToggle();
+  if (!state.ghostTabEnabled) {
+    dismissGhostSuggestion();
+  } else {
+    scheduleGhostPredict();
+  }
+};
+document.getElementById('ghostAcceptBtn').onclick = acceptGhostSuggestion;
+document.getElementById('ghostDismissBtn').onclick = dismissGhostSuggestion;
+
+renderGhostToggle();
+renderGhostBanner();
 loadAgents();
 loadProviderSettings();
 loadMentions();

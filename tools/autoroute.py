@@ -1998,6 +1998,8 @@ _ORIG_SUBPROCESS_RUN = subprocess.run
 def build_soft_penalty_zones_from_body_infos(
     body_infos: list[dict[str, Any]],
     copper_layers: list[str] | None = None,
+    *,
+    tiers: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert footprint body metadata into native Rust SoftPenaltyZone dicts.
 
@@ -2013,6 +2015,8 @@ def build_soft_penalty_zones_from_body_infos(
         ref = str(info.get("ref") or "")
         tier = _classify_body(info)
         if tier is None:
+            continue
+        if tiers is not None and tier not in tiers:
             continue
         bbox = info.get("bbox")
         if not bbox or len(bbox) != 4:
@@ -2229,6 +2233,8 @@ def route_nets_via_session(
     layer_costs: list[float] | None = None,
     pad_subsets: dict[str, list[str]] | None = None,
     negotiate: bool = True,
+    stage2_soft_penalty_zones: list[dict[str, Any]] | None = None,
+    stage2_retry_failed: bool = False,
     reuse_session: bool = True,
 ) -> dict[str, Any]:
     """Route nets in-process using Ssbullock/KiCadRoutingTools' persistent Rust `RouterSession`.
@@ -2296,6 +2302,59 @@ def route_nets_via_session(
             neckdown=True,
             **extra_rn_kwargs,
         )
+        # Fast in-process Stage-2 retry inside the same RouterSession for ONLY remaining failed net(s):
+        # relaxes soft IC/passive body penalties (keeping magnetic/inductor penalties!) + negotiate=True
+        # so a single soft-penalty-blocked net resolves in ~0.2-0.5s instead of spawning route.py (9s).
+        stage1_failed = list(res.get("failed") or [])
+        if stage1_failed and (stage2_retry_failed or stage2_soft_penalty_zones is not None):
+            s2_zones = list(stage2_soft_penalty_zones) if stage2_soft_penalty_zones is not None else []
+            s2_worth_trying = (
+                len(s2_zones) < len(soft_penalty_zones or [])
+                or (not negotiate and "negotiate" in rn_params)
+                or stage2_retry_failed
+            )
+            if s2_worth_trying:
+                if hasattr(session, "set_soft_penalty_zones"):
+                    session.set_soft_penalty_zones(s2_zones)
+                s2_extra = dict(extra_rn_kwargs)
+                if "negotiate" in rn_params:
+                    s2_extra["negotiate"] = True
+                res2 = session.route_nets(
+                    stage1_failed,
+                    rip_existing=False,
+                    net_widths=net_widths,
+                    soft_penalty_zones=s2_zones,
+                    per_net_soft_penalty_zones=per_net_soft_penalty_zones,
+                    bundle_buses=bundle_buses,
+                    via_cost=via_cost,
+                    cleanup=cleanup,
+                    neckdown=True,
+                    **s2_extra,
+                )
+                s1_routed = list(res.get("routed") or [])
+                s2_routed = list(res2.get("routed") or [])
+                s2_failed = list(res2.get("failed") or [])
+                s2_recovered = [n for n in s2_routed if n not in s1_routed]
+                merged_routed = list(s1_routed)
+                for rn in s2_routed:
+                    if rn not in merged_routed:
+                        merged_routed.append(rn)
+                merged_diags = dict(res.get("diagnostics") or {})
+                for rn in s2_routed:
+                    merged_diags.pop(rn, None)
+                merged_diags.update(res2.get("diagnostics") or {})
+                res = dict(res)
+                res["routed"] = merged_routed
+                res["failed"] = s2_failed
+                res["segments"] = list(res.get("segments") or []) + list(res2.get("segments") or [])
+                res["vias"] = list(res.get("vias") or []) + list(res2.get("vias") or [])
+                res["diagnostics"] = merged_diags
+                res["elapsed_ms"] = round(
+                    float(res.get("elapsed_ms") or 0.0) + float(res2.get("elapsed_ms") or 0.0), 2
+                )
+                res["ok"] = len(s2_failed) == 0
+                res["stage2_retried_nets"] = stage1_failed
+                res["stage2_recovered_nets"] = s2_recovered
     finally:
         if reuse_session and cache_key is not None:
             if pre_snap is None or not _restore_session_nets(session, pre_snap):
@@ -2468,6 +2527,8 @@ def autoroute_nets(
     custom_soft_penalty_zones: list[dict[str, Any]] | None = None,
     pad_subsets: dict[str, list[str]] | None = None,
     negotiate: bool = True,
+    refill_zones: bool | None = None,
+    verify_drc: bool | None = None,
     verbose: bool = False,
 ) -> str:
     """Obstacle-aware Rust A* autorouting for one or more nets, injected LIVE into KiCad (never saves to disk).
@@ -2691,8 +2752,10 @@ def autoroute_nets(
         has_zones = bool(board.get_zones())
     except Exception:
         has_zones = False
+    should_refill_zones = (not bool(fast)) if refill_zones is None else bool(refill_zones)
+    run_copper_gate = True if verify_drc is None else bool(verify_drc)
     zones_fresh = (not has_zones) or (bool(fp0) and _ROUTE_CACHE["last_refill_fp"] == fp0)
-    need_islands = has_zones and not fast
+    need_islands = has_zones and should_refill_zones and not fast
 
     eff_layers = list(layers) if layers else _auto_signal_layers(board)
     poured_plane_layers = _detect_poured_plane_layers(board)
@@ -2807,34 +2870,39 @@ def autoroute_nets(
         _tick("snapshot", t0)
 
         t0 = time.perf_counter()
-        cached_gate = _gate_cache_get(fp0, fast, zones_fresh, need_islands)
-        if cached_gate is not None:
-            gate_cache_hit = True
-            in_shorts = cached_gate["shorts"]
-            in_crossings = cached_gate["crossings"]
-            in_clearances = cached_gate["clearances"]
-            in_unconn_by_net = dict(cached_gate["unconn_by_net"])
-            in_zone_islands = cached_gate.get("zone_islands") or {}
+        if not run_copper_gate:
+            in_shorts = in_crossings = in_clearances = 0
+            in_unconn_by_net = {}
         else:
-            in_shorts, in_crossings, in_clearances, in_unconn_by_net, _ = _snapshot_copper_gate(
-                in_pcb, ignore_zone_items=fast
-            )
-            if need_islands:
-                try:
-                    from tools.zones_and_3d import summarize_zone_islands
-                    in_zone_islands, _, _ = summarize_zone_islands(in_pcb)
-                except Exception:
-                    in_zone_islands = {}
-            _gate_cache_put(
-                fp0, fast, zones_fresh, in_shorts, in_crossings, in_clearances, in_unconn_by_net,
-                in_zone_islands if need_islands else None,
-            )
+            cached_gate = _gate_cache_get(fp0, fast, zones_fresh, need_islands)
+            if cached_gate is not None:
+                gate_cache_hit = True
+                in_shorts = cached_gate["shorts"]
+                in_crossings = cached_gate["crossings"]
+                in_clearances = cached_gate["clearances"]
+                in_unconn_by_net = dict(cached_gate["unconn_by_net"])
+                in_zone_islands = cached_gate.get("zone_islands") or {}
+            else:
+                in_shorts, in_crossings, in_clearances, in_unconn_by_net, _ = _snapshot_copper_gate(
+                    in_pcb, ignore_zone_items=fast
+                )
+                if need_islands:
+                    try:
+                        from tools.zones_and_3d import summarize_zone_islands
+                        in_zone_islands, _, _ = summarize_zone_islands(in_pcb)
+                    except Exception:
+                        in_zone_islands = {}
+                _gate_cache_put(
+                    fp0, fast, zones_fresh, in_shorts, in_crossings, in_clearances, in_unconn_by_net,
+                    in_zone_islands if need_islands else None,
+                )
         _tick("drc_pre", t0)
 
         route_engine = "route_py"
         session_frontier_diags: dict[str, Any] = {}
         session_soft_zones_count = 0
         session_fallback_error: str | None = None
+        session_stage2_recovered: list[str] = []
         use_in_process = (
             bool(in_process)
             if in_process is not None
@@ -2861,6 +2929,11 @@ def autoroute_nets(
                     if (body_keepouts and body_infos)
                     else []
                 )
+                stage2_soft_zones = (
+                    build_soft_penalty_zones_from_body_infos(body_infos, eff_layers, tiers=("magnetic",))
+                    if (body_keepouts and body_infos)
+                    else []
+                )
                 eff_per_net_zones: dict[str, list[dict[str, Any]]] = {
                     k: list(v) for k, v in per_net_emi_zones.items()
                 }
@@ -2877,6 +2950,7 @@ def autoroute_nets(
                             eff_per_net_zones.setdefault(tn, []).append(cz)
                     else:
                         soft_zones.append(cz)
+                        stage2_soft_zones.append(cz)
                 session_soft_zones_count = len(soft_zones)
                 pw_map = {
                     str(n): float(w)
@@ -2903,10 +2977,17 @@ def autoroute_nets(
                     layer_costs=eff_layer_costs,
                     pad_subsets=pad_subsets,
                     negotiate=negotiate,
+                    stage2_soft_penalty_zones=stage2_soft_zones,
+                    stage2_retry_failed=True,
                 )
                 session_routed_nets = list(s_res.get("routed") or [])
                 session_failed = list(s_res.get("failed") or [])
                 session_frontier_diags = dict(s_res.get("diagnostics") or {})
+                session_stage2_recovered = list(s_res.get("stage2_recovered_nets") or [])
+                if session_stage2_recovered:
+                    for rnet in session_stage2_recovered:
+                        if rnet not in keepout_relaxed_nets:
+                            keepout_relaxed_nets.append(rnet)
 
                 routed_set_lower = {n.lower() for n in session_routed_nets}
                 # Start from before_segs/before_vias (stripping ripped nets if rip_existing)
@@ -3087,9 +3168,16 @@ def autoroute_nets(
 
             t0 = time.perf_counter()
             # Hard wall-clock budget across primary + retries so a physically blocked net never stalls 3x120s!
-            max_route_wall_s = 55.0 if len(allowed_nets) >= 8 else 38.0
+            # In fast wave mode, tighten fallback cap from 38s -> 14s so blocked nets return promptly.
+            if fast:
+                max_route_wall_s = 14.0
+            else:
+                max_route_wall_s = 55.0 if len(allowed_nets) >= 8 else 38.0
             route_deadline = t0 + max_route_wall_s
             timed_out_budget = False
+            primary_min_t = 10.0 if fast else 18.0
+            retry_min_t = 6.0 if fast else 10.0
+            retry_rem_min = 6.0 if fast else 10.0
 
             def _run_krt(run_cmd: list[str], run_env: dict[str, str], min_timeout_s: float = 12.0) -> subprocess.CompletedProcess:
                 nonlocal timed_out_budget
@@ -3097,6 +3185,7 @@ def autoroute_nets(
                 if rem < 4.0:
                     timed_out_budget = True
                     return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="wall_budget_exhausted")
+                eff_timeout = min(max_route_wall_s, max(min_timeout_s, rem))
                 try:
                     return subprocess.run(
                         run_cmd,
@@ -3104,18 +3193,18 @@ def autoroute_nets(
                         env=run_env,
                         capture_output=True,
                         text=True,
-                        timeout=max(min_timeout_s, rem),
+                        timeout=eff_timeout,
                     )
                 except subprocess.TimeoutExpired:
                     timed_out_budget = True
                     return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="router_timeout")
 
-            proc = _run_krt(cmd, route_env, min_timeout_s=18.0)
+            proc = _run_krt(cmd, route_env, min_timeout_s=primary_min_t)
             # If fine-pitch/rotated pads choked on the smoothing guardband or oversized track width, retry cleanly
-            # ONLY if we still have >= 10s left in our wall-clock budget.
+            # ONLY if we still have >= retry_rem_min left in our wall-clock budget.
             min_board_w = float(proj_rules["rules"]["min_track_width_mm"])
             had_failure = '"failed": 0' not in (proc.stdout or "")
-            if out_pcb.exists() and had_failure and not timed_out_budget and (route_deadline - time.perf_counter()) >= 10.0:
+            if out_pcb.exists() and had_failure and not timed_out_budget and (route_deadline - time.perf_counter()) >= retry_rem_min:
                 retry_cmd = list(cmd)
                 changed_retry = False
                 if not respect_explicit_width and min_pad_pitch is not None and min_pad_pitch <= 0.85 and eff_width > min_board_w + 0.01:
@@ -3139,7 +3228,7 @@ def autoroute_nets(
                     route_clearance = round(eff_clearance, 4)
                     changed_retry = True
                 if changed_retry:
-                    proc = _run_krt(retry_cmd, route_env, min_timeout_s=10.0)
+                    proc = _run_krt(retry_cmd, route_env, min_timeout_s=retry_min_t)
             if not out_pcb.exists():
                 _tick("route", t0)
                 unr_diag = _diagnose_unrouted_endpoints(
@@ -3168,7 +3257,7 @@ def autoroute_nets(
             # starting from the first pass's output so successful copper is kept) with magnetics-only keepouts,
             # ONLY if >= 10s remain in our wall-clock budget.
             first_failed = _router_failed_nets(route_summary)
-            if route_in_pcb != in_pcb and first_failed and not timed_out_budget and (route_deadline - time.perf_counter()) >= 10.0:
+            if route_in_pcb != in_pcb and first_failed and not timed_out_budget and (route_deadline - time.perf_counter()) >= retry_rem_min:
                 relaxed = [k for k in keepouts if k.get("tier") == "magnetic"]
                 try:
                     out_txt = out_pcb.read_text(encoding="utf-8", errors="replace")
@@ -3181,7 +3270,7 @@ def autoroute_nets(
                     rcmd[c_idx] = str(route_clearance)
                     w_idx = rcmd.index("--track-width") + 1
                     rcmd[w_idx] = str(round(eff_width, 4))
-                    rproc = _run_krt(rcmd, route_env, min_timeout_s=10.0)
+                    rproc = _run_krt(rcmd, route_env, min_timeout_s=retry_min_t)
                     if relax_out.exists():
                         r_summary = _parse_router_summary(rproc.stdout or "")
                         still_failed = set(_router_failed_nets(r_summary))
@@ -3241,7 +3330,7 @@ def autoroute_nets(
         _tick("inject", t0)
         copper_changed = bool(segs_added or vias_added or removed)
         zones_refilled_post = False
-        if has_zones and not fast and copper_changed:
+        if has_zones and should_refill_zones and copper_changed:
             t0 = time.perf_counter()
             try:
                 board.refill_zones()
@@ -3257,7 +3346,11 @@ def autoroute_nets(
     partial_rolled_back: list[str] = []
     fp_after = fp0
     post_unconn_by_net: dict[str, int] | None = None
-    if copper_changed:
+    if copper_changed and not run_copper_gate:
+        fp_after = _live_copper_fingerprint(board)
+        if zones_refilled_post:
+            _ROUTE_CACHE["last_refill_fp"] = fp_after or None
+    elif copper_changed:
         t0 = time.perf_counter()
         fp1 = _live_copper_fingerprint(board)
         if zones_refilled_post:
@@ -3385,14 +3478,14 @@ def autoroute_nets(
         if need_rollback:
             # Atomic rollback of allowed_nets copper to exact pre-route state
             _restore_net_subset(allowed_lower, f"KiCad Pilot: rollback colliding autoroute on {', '.join(net_names[:3])}")
-            if has_zones and not fast:
+            if has_zones and should_refill_zones:
                 try:
                     board.refill_zones()
                 except Exception:
                     pass
             fp_rb = _live_copper_fingerprint(board)
             if fp_rb and fp_rb == fp0:
-                if has_zones and not fast:
+                if has_zones and should_refill_zones:
                     _ROUTE_CACHE["last_refill_fp"] = fp_rb
                 _gate_cache_put(
                     fp_rb, fast, (not has_zones) or _ROUTE_CACHE["last_refill_fp"] == fp_rb, in_shorts, in_crossings,
@@ -3518,6 +3611,8 @@ def autoroute_nets(
                         layer_costs=layer_costs,
                         custom_soft_penalty_zones=custom_soft_penalty_zones,
                         negotiate=negotiate,
+                        refill_zones=refill_zones,
+                        verify_drc=verify_drc,
                     )
                 )
                 extra_copper_changed = True
@@ -3566,7 +3661,7 @@ def autoroute_nets(
                             board.remove_items(cur_rm)
                         if restore_items:
                             board.create_items(restore_items)
-                    if has_zones and not fast:
+                    if has_zones and should_refill_zones:
                         try:
                             board.refill_zones()
                         except Exception:
@@ -3722,6 +3817,8 @@ def autoroute_nets(
                             layer_costs=layer_costs,
                             custom_soft_penalty_zones=custom_soft_penalty_zones,
                             negotiate=negotiate,
+                            refill_zones=refill_zones,
+                            verify_drc=verify_drc,
                         )
                     )
                     if esc_res.get("status") == "ok":
@@ -3798,11 +3895,13 @@ def autoroute_nets(
         "body_keepouts": body_ko_out,
         "fast_mode": bool(fast),
         "zones_refilled": bool(zones_refilled_pre or zones_refilled_post),
-        "zone_refill_skipped_unchanged": bool(has_zones and not fast and not zones_refilled_pre),
+        "zone_refill_skipped_unchanged": bool(has_zones and should_refill_zones and not zones_refilled_pre),
         "gate_cache_hit": gate_cache_hit,
         "elapsed_s": _elapsed(),
         "undoable": True,
     }
+    if session_stage2_recovered:
+        payload["stage2_recovered_nets"] = session_stage2_recovered
     if proc.returncode != 0 or verbose:
         payload["returncode"] = proc.returncode
     if removed > 0 or verbose:
@@ -3894,7 +3993,7 @@ def autoroute_diff_pairs(
     emi_avoidance: bool = True,
     in_process: bool | None = None,
     fast: bool = False,
-    refill_zones: bool = True,
+    refill_zones: bool | None = None,
     verbose: bool = False,
 ) -> str:
     """Route coupled differential pairs via Rust Dubins pose router (`route_diff.py`) LIVE into KiCad (never saves to disk).
@@ -4007,7 +4106,7 @@ def autoroute_diff_pairs(
     session_fallback_error: str | None = None
     dp_session_failed_pairs: list[str] = []
     dp_session_diags: dict[str, Any] = {}
-    should_refill_zones = bool(refill_zones) and not bool(fast)
+    should_refill_zones = (not bool(fast)) if refill_zones is None else bool(refill_zones)
     t0 = time.perf_counter()
     with temp_board_snapshot(board) as in_pcb:
         out_pcb = in_pcb.parent / f"diff_{in_pcb.name}"
@@ -4182,8 +4281,12 @@ def autoroute_diff_pairs(
                 )
 
             t0 = time.perf_counter()
-            dp_deadline = t0 + 45.0
+            dp_max_wall_s = 14.0 if fast else 45.0
+            dp_deadline = t0 + dp_max_wall_s
             dp_timed_out = False
+            dp_primary_min_t = 10.0 if fast else 18.0
+            dp_retry_min_t = 6.0 if fast else 10.0
+            dp_retry_rem_min = 6.0 if fast else 10.0
 
             def _run_dp(run_cmd: list[str], run_env: dict[str, str], min_t: float = 12.0) -> subprocess.CompletedProcess:
                 nonlocal dp_timed_out
@@ -4191,24 +4294,25 @@ def autoroute_diff_pairs(
                 if rem < 4.0:
                     dp_timed_out = True
                     return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="wall_budget_exhausted")
+                eff_t = min(dp_max_wall_s, max(min_t, rem))
                 try:
                     return subprocess.run(
-                        run_cmd, cwd=str(KRT_ROOT), env=run_env, capture_output=True, text=True, timeout=max(min_t, rem)
+                        run_cmd, cwd=str(KRT_ROOT), env=run_env, capture_output=True, text=True, timeout=eff_t
                     )
                 except subprocess.TimeoutExpired:
                     dp_timed_out = True
                     return subprocess.CompletedProcess(run_cmd, returncode=124, stdout="", stderr="router_timeout")
 
-            proc = _run_dp(cmd, route_env, min_t=18.0)
+            proc = _run_dp(cmd, route_env, min_t=dp_primary_min_t)
             # If route.py's improvement_gate reverted all copper (0 added) on a valid reroute, retry once with gate off
-            if out_pcb.exists() and not dp_timed_out and '"improvement_gate": "reverted"' in (proc.stdout or "") and (dp_deadline - time.perf_counter()) >= 10.0:
+            if out_pcb.exists() and not dp_timed_out and '"improvement_gate": "reverted"' in (proc.stdout or "") and (dp_deadline - time.perf_counter()) >= dp_retry_rem_min:
                 retry_env = route_env.copy()
                 retry_env["KICAD_IMPROVEMENT_GATE"] = "0"
-                proc = _run_dp(cmd, retry_env, min_t=10.0)
+                proc = _run_dp(cmd, retry_env, min_t=dp_retry_min_t)
             # If full body avoidance caused a failure, retry with magnetics-only keepouts (the pair must NEVER run
             # under a switching inductor / switcher on any layer); no keepouts at all only if none are magnetic.
             has_any_failure = _any_failure(proc.stdout or "")
-            if route_in_pcb != staged_in_pcb and not dp_timed_out and (not out_pcb.exists() or has_any_failure) and (dp_deadline - time.perf_counter()) >= 10.0:
+            if route_in_pcb != staged_in_pcb and not dp_timed_out and (not out_pcb.exists() or has_any_failure) and (dp_deadline - time.perf_counter()) >= dp_retry_rem_min:
                 relaxed = [k for k in keepouts if k.get("tier") == "magnetic"]
                 relaxed_pcb = in_pcb.parent / f"body_relaxed_{in_pcb.name}"
                 relaxed_src = (
@@ -4218,16 +4322,16 @@ def autoroute_diff_pairs(
                 )
                 fallback_cmd = list(cmd)
                 fallback_cmd[2] = str(relaxed_src)
-                proc = _run_dp(fallback_cmd, route_env, min_t=10.0)
+                proc = _run_dp(fallback_cmd, route_env, min_t=dp_retry_min_t)
                 has_any_failure = _any_failure(proc.stdout or "")
                 cmd = fallback_cmd
                 keepouts_relaxed = True
             # If fine-pitch/rotated pads choked on the +0.015 mm smoothing guardband, retry once at exact eff_clearance
-            if out_pcb.exists() and not dp_timed_out and route_clearance > eff_clearance and has_any_failure and (dp_deadline - time.perf_counter()) >= 10.0:
+            if out_pcb.exists() and not dp_timed_out and route_clearance > eff_clearance and has_any_failure and (dp_deadline - time.perf_counter()) >= dp_retry_rem_min:
                 exact_cmd = list(cmd)
                 c_idx = exact_cmd.index("--clearance") + 1
                 exact_cmd[c_idx] = str(round(eff_clearance, 4))
-                proc = _run_dp(exact_cmd, route_env, min_t=10.0)
+                proc = _run_dp(exact_cmd, route_env, min_t=dp_retry_min_t)
             _tick("route", t0)
             if not out_pcb.exists():
                 dp_unr_diag: list[dict[str, Any]] = []
@@ -5477,7 +5581,7 @@ def move_group_and_reroute(
                     via_size_mm=via_size_mm,
                     via_drill_mm=via_drill_mm,
                     via_cost=15000,
-                    refill_zones=refill_zones,
+                    refill_zones=False,
                 )
             )
             stage3_reports.append({"mode": "diff_pair", "pair": [p_net, n_net], "width_mm": w, "result": rep})
@@ -5504,6 +5608,7 @@ def move_group_and_reroute(
                     bus=True,
                     via_cost=12000,
                     fast=not refill_zones,
+                    refill_zones=False,
                 )
             )
             stage3_reports.append({"mode": "diff_pair_bus_fallback", "nets": fallback_bus_nets, "result": fb_rep})
@@ -5543,6 +5648,7 @@ def move_group_and_reroute(
                             rip_existing=False,
                             via_cost=40000,
                             fast=not refill_zones,
+                            refill_zones=False,
                         )
                     )
                     planar_failed = (
@@ -5572,6 +5678,7 @@ def move_group_and_reroute(
                             rip_existing=False,
                             via_cost=40000,
                             fast=not refill_zones,
+                            refill_zones=False,
                         )
                     )
                     stage3_reports.append(
@@ -5601,6 +5708,7 @@ def move_group_and_reroute(
                         power_nets=wider_nets or None,
                         power_widths_mm=wider_widths or None,
                         fast=not refill_zones,
+                        refill_zones=False,
                     )
                 )
                 stage3_reports.append(

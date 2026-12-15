@@ -3999,6 +3999,273 @@ async def ghost_dismiss_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(res, status_code=200 if res.get("ok", True) else 500)
 
 
+_tab_preview_before_snaps: dict[str, Any] = {}
+
+
+def _record_tab_changes(
+    convo: dict[str, Any],
+    *,
+    action_key: str,
+    badge: str,
+    label_prefix: str,
+    suggestion_id: str | None,
+    res: dict[str, Any],
+    rev: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    convo.setdefault("changes", [])
+    added_changes: list[dict[str, Any]] = []
+    summary = str(res.get("summary") or res.get("message") or "").strip()
+    res_refs = [
+        str(r)
+        for r in (res.get("refs") or res.get("parts") or res.get("moved_refs") or [])
+        if r
+    ]
+    if _has_revert_data(rev):
+        decomposed = _decompose_revert_into_changes(action_key, rev)
+        if decomposed:
+            for ch in decomposed:
+                ch["badge"] = badge
+                if summary and len(decomposed) == 1:
+                    ch["label"] = f"{label_prefix}: {summary}"
+            added_changes = decomposed
+        else:
+            ch = _make_change_record(
+                action_key,
+                {"suggestion_id": suggestion_id, "summary": summary, "refs": res_refs},
+                rev,
+            )
+            ch["badge"] = badge
+            added_changes = [ch]
+    if added_changes:
+        msg_id = f"tab_{uuid.uuid4().hex[:8]}"
+        for ch in added_changes:
+            ch["msg_id"] = msg_id
+            convo["changes"].append(ch)
+        convo["updated_at"] = time.time()
+        _save_history()
+        _invalidate_board_entities_cache()
+    pub = [_public_change(ch) for ch in convo["changes"]]
+    if added_changes:
+        _broadcast_event({"type": "changes_updated", "local_id": convo["local_id"], "changes": pub})
+    return added_changes, pub
+
+
+def _tab_stage_call_sync(
+    fn_name: str,
+    suggestion_id: str | None,
+    *,
+    capture_before: bool = False,
+    capture_after: bool = False,
+    prior_before_snap: Any = None,
+) -> tuple[dict[str, Any], Any, dict[str, Any], bool]:
+    try:
+        import tools.ghost_tab as ghost_tab
+    except Exception:
+        return {"ok": False, "error": "Tab Assist module unavailable."}, None, {}, False
+    fn = getattr(ghost_tab, fn_name, None)
+    if not callable(fn):
+        return {"ok": False, "error": f"Tab Assist handler '{fn_name}' unavailable."}, None, {}, False
+
+    before_snap = prior_before_snap
+    if capture_before and before_snap is None:
+        try:
+            before_snap = _capture_board_snapshot()
+        except Exception:
+            before_snap = None
+
+    try:
+        raw = _call_with_supported_kwargs(fn, {"suggestion_id": suggestion_id})
+        res = _coerce_ghost_result(raw)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}, before_snap, {}, False
+
+    rev: dict[str, Any] = {}
+    if capture_after and before_snap is not None:
+        try:
+            after_snap = _capture_board_snapshot()
+            rev = _compute_revert_payload(before_snap, after_snap)
+        except Exception:
+            rev = {}
+
+    ok = bool(res.get("ok", True))
+    res["ok"] = ok
+    return res, before_snap, rev, ok
+
+
+async def tab_preview_endpoint(request: Request) -> JSONResponse:
+    """Stage 1 (1st Tab): Move real footprints into preview positions & highlight them in KiCad."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+    suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+
+    _broadcast_event({"type": "tab_status", "busy": True, "action": "preview", "message": "Previewing placement…"})
+    async with _turn_lock:
+        res, before_snap, _, ok = await asyncio.to_thread(
+            _tab_stage_call_sync,
+            "preview_tab_suggestion",
+            suggestion_id,
+            capture_before=True,
+            capture_after=False,
+        )
+        sid = str(res.get("suggestion_id") or suggestion_id or "")
+        if ok and sid and before_snap is not None:
+            _tab_preview_before_snaps[sid] = before_snap
+            while len(_tab_preview_before_snaps) > 16:
+                _tab_preview_before_snaps.pop(next(iter(_tab_preview_before_snaps)), None)
+        if ok:
+            sugg = {
+                "has_suggestion": True,
+                "suggestion_id": sid,
+                "stage": res.get("stage", "previewed"),
+                "kind": res.get("kind"),
+                "summary": res.get("summary"),
+                "anchor_ref": res.get("anchor_ref"),
+                "parts": res.get("parts") or [],
+                "local_nets": res.get("local_nets") or [],
+            }
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "preview", "suggestion": sugg})
+            return JSONResponse(res)
+        _broadcast_event({"type": "tab_status", "busy": False, "action": "preview", "error": res.get("error")})
+        return JSONResponse(res, status_code=400)
+
+
+async def tab_place_endpoint(request: Request) -> JSONResponse:
+    """Stage 2 (2nd Tab): Confirm footprint placement (records Review Change) and ready Stage 3 routing."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+    suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    conversation_id = str(body.get("conversation_id") or "").strip() or None
+
+    _broadcast_event({"type": "tab_status", "busy": True, "action": "place", "message": "Placing footprints…"})
+    async with _turn_lock:
+        prior_snap = _tab_preview_before_snaps.pop(suggestion_id, None) if suggestion_id else None
+        res, _, rev, ok = await asyncio.to_thread(
+            _tab_stage_call_sync,
+            "place_tab_suggestion",
+            suggestion_id,
+            capture_before=(prior_snap is None),
+            capture_after=True,
+            prior_before_snap=prior_snap,
+        )
+        if not ok:
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "place", "error": res.get("error")})
+            return JSONResponse(res, status_code=400)
+
+        convo = (
+            _conversations[conversation_id]
+            if (conversation_id and conversation_id in _conversations)
+            else _ensure_active_convo()
+        )
+        added_changes, pub = _record_tab_changes(
+            convo,
+            action_key="move_footprints",
+            badge="Place",
+            label_prefix="Tab Place",
+            suggestion_id=suggestion_id,
+            res=res,
+            rev=rev,
+        )
+        sid = str(res.get("suggestion_id") or suggestion_id or "")
+        next_stage = str(res.get("stage") or "done")
+        next_sugg = (
+            {
+                "has_suggestion": True,
+                "suggestion_id": sid,
+                "stage": "placed",
+                "kind": res.get("kind"),
+                "summary": res.get("summary"),
+                "anchor_ref": res.get("anchor_ref"),
+                "parts": res.get("parts") or [],
+                "local_nets": res.get("local_nets") or [],
+            }
+            if next_stage == "placed"
+            else None
+        )
+        _broadcast_event({"type": "tab_status", "busy": False, "action": "place", "suggestion": next_sugg})
+        return JSONResponse(
+            {
+                **res,
+                "ok": True,
+                "change_ids": [c["id"] for c in added_changes],
+                "changes": pub,
+            }
+        )
+
+
+async def tab_route_endpoint(request: Request) -> JSONResponse:
+    """Stage 3 (3rd Tab): Route placed cluster via obstacle-aware Rust A* `autoroute_nets`."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+    suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    conversation_id = str(body.get("conversation_id") or "").strip() or None
+
+    _broadcast_event({"type": "tab_status", "busy": True, "action": "route", "message": "Routing cluster nets…"})
+    async with _turn_lock:
+        res, _, rev, ok = await asyncio.to_thread(
+            _tab_stage_call_sync,
+            "route_tab_suggestion",
+            suggestion_id,
+            capture_before=True,
+            capture_after=True,
+        )
+        if not ok:
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "route", "error": res.get("error")})
+            return JSONResponse(res, status_code=400)
+
+        convo = (
+            _conversations[conversation_id]
+            if (conversation_id and conversation_id in _conversations)
+            else _ensure_active_convo()
+        )
+        added_changes, pub = _record_tab_changes(
+            convo,
+            action_key="autoroute_nets",
+            badge="Route",
+            label_prefix="Tab Route",
+            suggestion_id=suggestion_id,
+            res=res,
+            rev=rev,
+        )
+        _broadcast_event({"type": "tab_status", "busy": False, "action": "route", "suggestion": None})
+        return JSONResponse(
+            {
+                **res,
+                "ok": True,
+                "change_ids": [c["id"] for c in added_changes],
+                "changes": pub,
+            }
+        )
+
+
+async def tab_cancel_endpoint(request: Request) -> JSONResponse:
+    """Cancel/dismiss active Tab suggestion (reverts unconfirmed previewed footprints back to original poses)."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+    suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    if suggestion_id:
+        _tab_preview_before_snaps.pop(suggestion_id, None)
+    res = await asyncio.to_thread(_ghost_dismiss_sync, suggestion_id)
+    _broadcast_event({"type": "tab_status", "busy": False, "action": "cancel", "suggestion": None})
+    _broadcast_event({"type": "ghost_cleared", "suggestion_id": suggestion_id})
+    return JSONResponse(res, status_code=200 if res.get("ok", True) else 500)
+
+
 app = Starlette(
     lifespan=_lifespan,
     middleware=[Middleware(LocalSecurityMiddleware)],
@@ -4049,6 +4316,10 @@ app = Starlette(
         Route("/ghost/predict", ghost_predict_endpoint, methods=["POST"]),
         Route("/ghost/accept", ghost_accept_endpoint, methods=["POST"]),
         Route("/ghost/dismiss", ghost_dismiss_endpoint, methods=["POST"]),
+        Route("/tab/preview", tab_preview_endpoint, methods=["POST"]),
+        Route("/tab/place", tab_place_endpoint, methods=["POST"]),
+        Route("/tab/route", tab_route_endpoint, methods=["POST"]),
+        Route("/tab/cancel", tab_cancel_endpoint, methods=["POST"]),
     ],
 )
 

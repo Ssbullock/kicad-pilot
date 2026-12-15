@@ -1847,7 +1847,7 @@
     color: #4338ca;
   }
 
-  /* Floating Ghost Tab Suggestion Banner (right above composer) */
+  /* Floating Tab Assist Banner (right above composer) */
   .ghost-banner {
     display: none;
     align-items: center;
@@ -1861,12 +1861,55 @@
     color: var(--text);
     font-size: 11.5px;
     line-height: 1.35;
+    transition: border-color 0.15s ease, background 0.15s ease;
   }
   body.light .ghost-banner {
     background: #eef2ff;
     border-color: #a5b4fc;
   }
   .ghost-banner.visible { display: flex; }
+  .ghost-banner.stage-previewed {
+    border-color: rgba(56, 189, 248, 0.55);
+    background: rgba(56, 189, 248, 0.12);
+  }
+  body.light .ghost-banner.stage-previewed {
+    background: #e0f2fe;
+    border-color: #38bdf8;
+  }
+  .ghost-banner.stage-placed {
+    border-color: rgba(34, 197, 94, 0.55);
+    background: rgba(34, 197, 94, 0.12);
+  }
+  body.light .ghost-banner.stage-placed {
+    background: #dcfce7;
+    border-color: #4ade80;
+  }
+  .ghost-banner.processing {
+    border-color: rgba(99, 102, 241, 0.75);
+    animation: kp-tab-pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes kp-tab-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.0); }
+    50% { box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.24); }
+  }
+  .kp-tab-spinner {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 2px solid rgba(165, 180, 252, 0.35);
+    border-top-color: #818cf8;
+    animation: kp-tab-spin 0.75s linear infinite;
+    flex-shrink: 0;
+    display: none;
+  }
+  body.light .kp-tab-spinner {
+    border-color: rgba(67, 56, 202, 0.25);
+    border-top-color: #4338ca;
+  }
+  .ghost-banner.processing .kp-tab-spinner { display: inline-block; }
+  @keyframes kp-tab-spin {
+    to { transform: rotate(360deg); }
+  }
   .ghost-banner-text {
     display: flex;
     align-items: center;
@@ -1880,6 +1923,10 @@
     flex-shrink: 0;
   }
   body.light .ghost-banner-tag { color: #4338ca; }
+  .ghost-banner.stage-previewed .ghost-banner-tag { color: #38bdf8; }
+  body.light .ghost-banner.stage-previewed .ghost-banner-tag { color: #0369a1; }
+  .ghost-banner.stage-placed .ghost-banner-tag { color: #4ade80; }
+  body.light .ghost-banner.stage-placed .ghost-banner-tag { color: #15803d; }
   .ghost-banner-summary {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2057,7 +2104,7 @@
     <input id="convoRenameInput" class="convo-rename-input" type="text" placeholder="Conversation name..." />
     <button id="renameBtn" class="icon-btn" title="Rename conversation">✎</button>
     <button id="cmdkBtn" class="cmdk-btn" title="Fast inline edit on selection (Cmd+K / Ctrl+K)">⌘K</button>
-    <button id="ghostTabToggle" class="ghost-toggle-pill active" title="Toggle Ghost Tab predictive suggestions (Tab to accept, Esc to dismiss)">✦ Tab</button>
+    <button id="ghostTabToggle" class="ghost-toggle-pill active" title="Toggle Tab Assist (Tab: Preview → Place → Route, Esc: Cancel)">✦ Tab</button>
     <button id="apiSettingsBtn" class="api-btn" title="Configure Direct API (BYOK) key &amp; model"><span id="apiKeyStatusDot" class="api-status-dot"></span><span>⚙ API</span></button>
     <button id="topNewBtn" class="icon-btn" title="New conversation">+</button>
 
@@ -2102,12 +2149,13 @@
     </div>
     <div id="ghostBanner" class="ghost-banner" role="status" aria-live="polite">
       <div class="ghost-banner-text">
-        <span class="ghost-banner-tag">✦ Ghost Tab:</span>
+        <span id="tabSpinner" class="kp-tab-spinner" aria-hidden="true"></span>
+        <span id="ghostBannerTag" class="ghost-banner-tag">✦ Tab</span>
         <span id="ghostBannerSummary" class="ghost-banner-summary"></span>
       </div>
-      <div class="ghost-banner-actions">
-        <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Accept suggestion (Tab)"><span class="ghost-kbd">Tab</span><span>Accept</span></button>
-        <button id="ghostDismissBtn" type="button" class="ghost-act-btn" title="Dismiss suggestion (Esc)"><span class="ghost-kbd">Esc</span><span>Dismiss</span></button>
+      <div id="ghostBannerActions" class="ghost-banner-actions">
+        <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Next Tab step (Preview → Place → Route)"><span class="ghost-kbd">Tab</span><span id="ghostAcceptLabel">Preview</span></button>
+        <button id="ghostDismissBtn" type="button" class="ghost-act-btn" title="Cancel / dismiss (Esc)"><span class="ghost-kbd">Esc</span><span id="ghostDismissLabel">Dismiss</span></button>
       </div>
     </div>
     <div id="composerBox" class="composer">
@@ -4352,7 +4400,22 @@ function connectLiveBus() {
         renderMessages();
         return;
       }
+      if (ev.type === 'tab_status') {
+        if (ev.busy) {
+          startTabProcessing(ev.message || 'Working…');
+        } else {
+          stopTabProcessing();
+          if (ev.suggestion && ev.suggestion.has_suggestion) {
+            state.ghostSuggestion = ev.suggestion;
+          } else if (ev.suggestion === null) {
+            state.ghostSuggestion = null;
+          }
+          renderGhostBanner();
+        }
+        return;
+      }
       if (ev.type === 'ghost_cleared') {
+        stopTabProcessing();
         state.ghostSuggestion = null;
         renderGhostBanner();
         return;
@@ -5039,23 +5102,99 @@ function renderGhostToggle() {
   btn.setAttribute('aria-pressed', state.ghostTabEnabled ? 'true' : 'false');
 }
 
+function startTabProcessing(message) {
+  state.tabProcessing = true;
+  state.tabProcessingMsg = String(message || 'Working…');
+  state.tabProcessingStart = Date.now();
+  if (state.tabProcessingTimer) clearInterval(state.tabProcessingTimer);
+  state.tabProcessingTimer = setInterval(() => {
+    if (!state.tabProcessing) return;
+    renderGhostBanner();
+  }, 150);
+  renderGhostBanner();
+}
+
+function stopTabProcessing() {
+  state.tabProcessing = false;
+  state.tabProcessingMsg = '';
+  if (state.tabProcessingTimer) {
+    clearInterval(state.tabProcessingTimer);
+    state.tabProcessingTimer = null;
+  }
+}
+
 function renderGhostBanner() {
   const el = document.getElementById('ghostBanner');
+  const tagEl = document.getElementById('ghostBannerTag');
   const sumEl = document.getElementById('ghostBannerSummary');
+  const accBtn = document.getElementById('ghostAcceptBtn');
+  const accLbl = document.getElementById('ghostAcceptLabel');
+  const disBtn = document.getElementById('ghostDismissBtn');
+  const disLbl = document.getElementById('ghostDismissLabel');
   if (!el || !sumEl) return;
+
+  el.classList.remove('processing', 'stage-previewed', 'stage-placed');
+
+  if (state.tabProcessing) {
+    const secs = state.tabProcessingStart ? ((Date.now() - state.tabProcessingStart) / 1000).toFixed(1) : '0.0';
+    const msg = `${state.tabProcessingMsg || 'Working…'} (${secs}s)`;
+    if (tagEl) tagEl.textContent = 'Tab';
+    sumEl.textContent = msg;
+    sumEl.title = msg;
+    if (accBtn) accBtn.disabled = true;
+    if (disBtn) disBtn.disabled = true;
+    el.classList.add('visible', 'processing');
+    return;
+  }
+
   const g = state.ghostSuggestion;
   if (!g || !g.has_suggestion || !state.ghostTabEnabled) {
     el.classList.remove('visible');
     sumEl.textContent = '';
     return;
   }
-  const summary = String(g.summary || g.description || g.label || 'Suggested placement ready');
+
+  const stage = g.stage || 'ready';
+  const partsCount = Array.isArray(g.parts) ? g.parts.length : 0;
+  const netsCount = Array.isArray(g.local_nets) ? g.local_nets.length : (g.routes_count || 0);
+  const anchor = g.anchor_ref || '';
+  if (accBtn) accBtn.disabled = false;
+  if (disBtn) disBtn.disabled = false;
+
+  let summary = String(g.summary || g.description || g.label || 'Placement ready');
+  if (stage === 'previewed') {
+    el.classList.add('stage-previewed');
+    if (tagEl) tagEl.textContent = '✦ Preview';
+    summary = partsCount
+      ? `Highlighting ${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''} in KiCad`
+      : summary;
+    if (accLbl) accLbl.textContent = 'Place';
+    if (disLbl) disLbl.textContent = 'Cancel';
+  } else if (stage === 'placed') {
+    el.classList.add('stage-placed');
+    if (tagEl) tagEl.textContent = '✓ Placed';
+    summary = netsCount
+      ? `Placed ${partsCount || ''} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''} — route ${netsCount} ${netsCount === 1 ? 'net' : 'nets'}`.replace(/\s+/g, ' ').trim()
+      : `Placed${anchor ? ' around ' + anchor : ''} — ready to route`;
+    if (accLbl) accLbl.textContent = 'Route';
+    if (disLbl) disLbl.textContent = 'Done';
+  } else {
+    if (tagEl) tagEl.textContent = '✦ Tab';
+    if (accLbl) accLbl.textContent = 'Preview';
+    if (disLbl) disLbl.textContent = 'Dismiss';
+  }
+
   sumEl.textContent = summary;
   sumEl.title = summary;
   el.classList.add('visible');
 }
 
 window.setGhostSuggestion = function(data) {
+  if (data && data.processing) {
+    startTabProcessing(data.message || 'Working…');
+    return;
+  }
+  stopTabProcessing();
   if (data && data.has_suggestion && state.ghostTabEnabled && !state.busy && !state.cmdkBusy) {
     state.ghostSuggestion = data;
   } else {
@@ -5069,7 +5208,7 @@ function scheduleGhostPredict() {
     clearTimeout(state.ghostTimer);
     state.ghostTimer = null;
   }
-  if (!state.ghostTabEnabled || state.busy || state.cmdkBusy || state.mode === 'plan') {
+  if (!state.ghostTabEnabled || state.busy || state.cmdkBusy || state.tabProcessing || state.mode === 'plan') {
     return;
   }
   const refs = activeSelectedRefs();
@@ -5088,7 +5227,7 @@ function scheduleGhostPredict() {
 }
 
 async function predictGhostSuggestion(refs) {
-  if (!state.ghostTabEnabled || state.busy || state.cmdkBusy || state.mode === 'plan') return;
+  if (!state.ghostTabEnabled || state.busy || state.cmdkBusy || state.tabProcessing || state.mode === 'plan') return;
   if (state.ghostAbortCtrl) {
     try { state.ghostAbortCtrl.abort(); } catch (_) {}
   }
@@ -5099,11 +5238,11 @@ async function predictGhostSuggestion(refs) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: state.ghostAbortCtrl.signal,
-      body: JSON.stringify({ selected_refs: refs, draw_overlay: true }),
+      body: JSON.stringify({ selected_refs: refs, draw_overlay: false }),
     });
     if (!resp.ok) return;
     const data = await resp.json();
-    if (state.busy || state.cmdkBusy || !state.ghostTabEnabled) return;
+    if (state.busy || state.cmdkBusy || state.tabProcessing || !state.ghostTabEnabled) return;
     state.ghostSuggestion = (data && data.has_suggestion) ? data : null;
     renderGhostBanner();
   } catch (_) {}
@@ -5111,43 +5250,111 @@ async function predictGhostSuggestion(refs) {
 
 async function acceptGhostSuggestion() {
   const g = state.ghostSuggestion;
-  if (!g || !g.has_suggestion) return;
+  if (!g || !g.has_suggestion || state.tabProcessing) return;
   const sid = g.suggestion_id || g.id || null;
-  state.ghostSuggestion = null;
-  renderGhostBanner();
+  const stage = g.stage || 'ready';
+  const anchor = g.anchor_ref || '';
+  const partsN = Array.isArray(g.parts) ? g.parts.length : 0;
+  const netsN = Array.isArray(g.local_nets) ? g.local_nets.length : 0;
+
+  let endpoint = '/tab/preview';
+  let statusMsg = `Previewing ${partsN || ''} parts${anchor ? ' around ' + anchor : ''}…`.replace(/\s+/g, ' ');
+  if (stage === 'previewed') {
+    endpoint = '/tab/place';
+    statusMsg = `Placing ${partsN || ''} parts${anchor ? ' around ' + anchor : ''}…`.replace(/\s+/g, ' ');
+  } else if (stage === 'placed') {
+    endpoint = '/tab/route';
+    statusMsg = `Routing ${netsN || ''} ${netsN === 1 ? 'net' : 'nets'}${anchor ? ' around ' + anchor : ''}…`.replace(/\s+/g, ' ');
+  }
+
+  startTabProcessing(statusMsg);
   try {
-    const resp = await fetch('/ghost/accept', {
+    const resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ suggestion_id: sid, route: true, conversation_id: state.activeLocalId }),
+      body: JSON.stringify({ suggestion_id: sid, conversation_id: state.activeLocalId }),
     });
     const data = await resp.json();
-    if (resp.ok && data && data.ok) {
-      if (Array.isArray(data.changes)) {
-        state.changes = data.changes;
-        renderReviewTray();
+    stopTabProcessing();
+    if (!resp.ok || !data || !data.ok) {
+      showHighlightToast((data && data.error) || 'Tab action failed', true);
+      state.ghostSuggestion = null;
+      renderGhostBanner();
+      return;
+    }
+
+    if (Array.isArray(data.changes)) {
+      state.changes = data.changes;
+      renderReviewTray();
+    }
+
+    if (endpoint === '/tab/preview') {
+      state.ghostSuggestion = {
+        ...g,
+        has_suggestion: true,
+        suggestion_id: data.suggestion_id || sid,
+        stage: data.stage || 'previewed',
+        parts: data.parts || g.parts || [],
+        local_nets: data.local_nets || g.local_nets || [],
+      };
+      renderGhostBanner();
+      showHighlightToast(`Previewing ${data.moved || partsN} highlighted parts — Tab to place, Esc to cancel`, false);
+    } else if (endpoint === '/tab/place') {
+      if (data.stage === 'placed') {
+        state.ghostSuggestion = {
+          ...g,
+          has_suggestion: true,
+          suggestion_id: data.suggestion_id || sid,
+          stage: 'placed',
+          parts: data.parts || g.parts || [],
+          local_nets: data.local_nets || [],
+        };
+        renderGhostBanner();
+        showHighlightToast(`Placed ${data.moved || partsN} parts — Tab to route ${(data.local_nets || []).length} nets`, false);
+      } else {
+        state.ghostSuggestion = null;
+        renderGhostBanner();
+        showHighlightToast(`Placed ${data.moved || partsN} parts`, false);
       }
-      showHighlightToast(`✦ Ghost Tab accepted${data.summary ? ': ' + data.summary : ''}`, false);
       loadBoardEntities();
     } else {
-      showHighlightToast((data && data.error) || 'Could not accept Ghost Tab suggestion', true);
+      state.ghostSuggestion = null;
+      renderGhostBanner();
+      const rn = Array.isArray(data.routed_nets) ? data.routed_nets.length : (data.routed || 0);
+      const fn = Array.isArray(data.failed_nets) ? data.failed_nets.length : 0;
+      const tr = data.tracks_created || 0;
+      if (rn > 0 && fn === 0) {
+        showHighlightToast(`✓ Routed ${rn} ${rn === 1 ? 'net' : 'nets'} (${tr} segments)`, false);
+      } else if (rn > 0) {
+        showHighlightToast(`Routed ${rn} nets (${fn} unrouted — no shorts)`, false);
+      } else {
+        showHighlightToast(data.route_error || 'No cluster nets could be routed cleanly', true);
+      }
+      loadBoardEntities();
     }
   } catch (err) {
-    showHighlightToast(`Ghost Tab accept failed: ${err}`, true);
+    stopTabProcessing();
+    renderGhostBanner();
+    showHighlightToast(`Tab action failed: ${err}`, true);
   }
 }
 
 async function dismissGhostSuggestion() {
+  if (state.tabProcessing) return;
   const g = state.ghostSuggestion;
+  const wasPreviewed = Boolean(g && g.stage === 'previewed');
   const sid = g ? (g.suggestion_id || g.id || null) : null;
   state.ghostSuggestion = null;
   renderGhostBanner();
   try {
-    await fetch('/ghost/dismiss', {
+    await fetch('/tab/cancel', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ suggestion_id: sid }),
     });
+    if (wasPreviewed) {
+      showHighlightToast('Preview cancelled — footprints restored', false);
+    }
   } catch (_) {}
 }
 

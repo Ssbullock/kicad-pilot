@@ -1729,12 +1729,18 @@ def _strip_footprints_from_pcb_text(pcb_text: str, refs_to_strip: set[str]) -> s
     return "".join(out)
 
 
-def _scan_offboard_pads(board: Any, target_patterns: list[str] | None = None) -> tuple[set[str], list[str]]:
+def _scan_offboard_pads(
+    board: Any,
+    target_patterns: list[str] | None = None,
+    pad_subsets: dict[str, list[str]] | None = None,
+) -> tuple[set[str], list[str]]:
     """Inspect pads outside Edge.Cuts.
 
     Returns `(deferred_offboard_tps, non_tp_offboard_hits)` where single-pad `TP*` footprints
     outside Edge.Cuts are treated as intentionally deferred test points (stripped before routing
     so power/signal routing is never blocked while test points wait for `place_test_points`).
+    When `pad_subsets` restricts a net to specific `REF.PAD` endpoints, off-board pads outside
+    that subset are ignored so local cluster routing works on partially placed boards.
     """
     deferred_tps: set[str] = set()
     offboard_hits: list[str] = []
@@ -1747,6 +1753,11 @@ def _scan_offboard_pads(board: Any, target_patterns: list[str] | None = None) ->
         return deferred_tps, offboard_hits
     ex0, ey0, ex1, ey1 = edge_bb
     pats = [str(n) for n in (target_patterns or []) if n]
+    subset_map: dict[str, set[str]] = {}
+    if pad_subsets:
+        for k, vals in pad_subsets.items():
+            if vals:
+                subset_map[str(k).strip().lower()] = {str(v).strip().lower() for v in vals if str(v).strip()}
 
     def _matches_target(net_name: str) -> bool:
         if not net_name or not pats:
@@ -1775,6 +1786,9 @@ def _scan_offboard_pads(board: Any, target_patterns: list[str] | None = None) ->
             else:
                 pn = p.net.name if p.net and p.net.name else ""
                 if _matches_target(pn):
+                    sub = subset_map.get(pn.strip().lower())
+                    if sub is not None and f"{fref}.{p.number}".lower() not in sub:
+                        continue
                     offboard_hits.append(f"{fref}.{p.number}[{pn}]@({px:.1f},{py:.1f})")
     return deferred_tps, offboard_hits
 
@@ -2600,7 +2614,7 @@ def autoroute_nets(
     # while collecting intentionally deferred off-board TP* test points to strip from route.py input.
     deferred_offboard_tps: set[str] = set()
     try:
-        deferred_offboard_tps, offboard_hits = _scan_offboard_pads(board, net_names)
+        deferred_offboard_tps, offboard_hits = _scan_offboard_pads(board, net_names, pad_subsets=pad_subsets)
         if offboard_hits:
             return json.dumps(
                 {

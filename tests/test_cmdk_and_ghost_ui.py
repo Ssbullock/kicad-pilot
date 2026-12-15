@@ -514,8 +514,10 @@ def test_plugin_ast_cmdk_dialog_and_ghost_tab_wiring() -> None:
     for expected in (
         "/cmdk",
         "/ghost/predict",
-        "/ghost/accept",
-        "/ghost/dismiss",
+        "/tab/preview",
+        "/tab/place",
+        "/tab/route",
+        "/tab/cancel",
         "_poll_ghost_tab_if_enabled",
         "EVT_CHAR_HOOK",
         "Ask KiCad Pilot to edit selection... (Enter to run, Esc to close)",
@@ -546,8 +548,11 @@ def test_ui_html_script_valid_js_and_cmdk_ghost_controls() -> None:
         "kicad_ghost_tab_enabled",
         "'/cmdk'",
         "'/ghost/predict'",
-        "'/ghost/accept'",
-        "'/ghost/dismiss'",
+        "'/tab/preview'",
+        "'/tab/place'",
+        "'/tab/route'",
+        "'/tab/cancel'",
+        "kp-tab-spinner",
     ):
         assert marker in html, f"Missing UI marker in ui.html: {marker}"
 

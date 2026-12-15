@@ -1099,6 +1099,7 @@ class AIChatWebPanel(wx.Panel):
         self._lifecycle_notified_close = False
         self._ghost_enabled: bool = GHOST_TAB_ENABLED
         self._active_ghost: dict | None = None
+        self._tab_busy: bool = False
         self._ghost_pending_refs: list[str] | None = None
         self._ghost_pending_at: float = 0.0
         self._ghost_req_seq: int = 0
@@ -1401,9 +1402,16 @@ class AIChatWebPanel(wx.Panel):
             pass
         evt.Skip()
 
+    def _set_kicad_status(self, text: str) -> None:
+        try:
+            if not self._destroyed and _is_wx_alive(self._owner_frame) and hasattr(self._owner_frame, "SetStatusText"):
+                self._owner_frame.SetStatusText(text)
+        except Exception:
+            pass
+
     def _poll_ghost_tab_if_enabled(self, selected_refs: list[str]) -> None:
-        """Off-thread debounced Ghost Tab prediction poll via POST /ghost/predict."""
-        if self._destroyed or _app_exiting or not self._ghost_enabled or self._editor != "pcb":
+        """Off-thread debounced Tab Assist prediction poll via POST /ghost/predict (zero canvas clutter)."""
+        if self._destroyed or _app_exiting or not self._ghost_enabled or self._editor != "pcb" or self._tab_busy:
             return
         self._ghost_req_seq += 1
         seq = self._ghost_req_seq
@@ -1415,10 +1423,10 @@ class AIChatWebPanel(wx.Panel):
         def _worker():
             data = _post_json_response(
                 "/ghost/predict",
-                {"selected_refs": selected_refs, "draw_overlay": True},
+                {"selected_refs": selected_refs, "draw_overlay": False},
                 timeout=1.5,
             )
-            if self._destroyed or _app_exiting or seq != self._ghost_req_seq:
+            if self._destroyed or _app_exiting or self._tab_busy or seq != self._ghost_req_seq:
                 return
             if isinstance(data, dict) and data.get("has_suggestion"):
                 self._active_ghost = data
@@ -1440,26 +1448,91 @@ class AIChatWebPanel(wx.Panel):
             pass
 
     def _accept_active_ghost(self) -> None:
+        """Advance 3-stage Tab Assist: Tab 1 -> Preview (highlighted footprints), Tab 2 -> Place, Tab 3 -> Route."""
+        if self._tab_busy:
+            return
         ghost = self._active_ghost
-        self._active_ghost = None
         if not isinstance(ghost, dict):
             return
         sid = ghost.get("suggestion_id") or ghost.get("id")
-        wx.CallAfter(self._push_ghost_to_webview, None)
+        stage = str(ghost.get("stage") or "ready")
+        anchor = str(ghost.get("anchor_ref") or "")
+        parts_n = len(ghost.get("parts") or [])
+        nets_n = len(ghost.get("local_nets") or [])
+
+        if stage == "previewed":
+            endpoint = "/tab/place"
+            busy_msg = f"Placing {parts_n or ''} parts{(' around ' + anchor) if anchor else ''}…"
+            timeout_s = 6.0
+        elif stage == "placed":
+            endpoint = "/tab/route"
+            busy_msg = f"Routing {nets_n or ''} nets{(' around ' + anchor) if anchor else ''}…"
+            timeout_s = 15.0
+        else:
+            endpoint = "/tab/preview"
+            busy_msg = f"Previewing {parts_n or ''} parts{(' around ' + anchor) if anchor else ''}…"
+            timeout_s = 4.0
+
+        self._tab_busy = True
+        wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
+        wx.CallAfter(self._push_ghost_to_webview, {"processing": True, "message": busy_msg})
 
         def _worker():
-            _post_json_response("/ghost/accept", {"suggestion_id": sid, "route": True}, timeout=10.0)
+            try:
+                data = _post_json_response(endpoint, {"suggestion_id": sid}, timeout=timeout_s)
+            finally:
+                self._tab_busy = False
+            if self._destroyed or _app_exiting:
+                return
+            if not isinstance(data, dict) or not data.get("ok"):
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+                wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Tab action failed")
+                return
+
+            if endpoint == "/tab/preview":
+                nxt = {
+                    **ghost,
+                    "has_suggestion": True,
+                    "suggestion_id": data.get("suggestion_id") or sid,
+                    "stage": data.get("stage") or "previewed",
+                    "parts": data.get("parts") or ghost.get("parts") or [],
+                    "local_nets": data.get("local_nets") or ghost.get("local_nets") or [],
+                }
+                self._active_ghost = nxt
+                wx.CallAfter(self._push_ghost_to_webview, nxt)
+                wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Previewing highlighted footprints — Tab to place, Esc to cancel")
+            elif endpoint == "/tab/place" and data.get("stage") == "placed":
+                nxt = {
+                    **ghost,
+                    "has_suggestion": True,
+                    "suggestion_id": data.get("suggestion_id") or sid,
+                    "stage": "placed",
+                    "parts": data.get("parts") or ghost.get("parts") or [],
+                    "local_nets": data.get("local_nets") or [],
+                }
+                self._active_ghost = nxt
+                wx.CallAfter(self._push_ghost_to_webview, nxt)
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: Placed {data.get('moved', parts_n)} parts — Tab to route")
+            else:
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+                rn = len(data.get("routed_nets") or []) if endpoint == "/tab/route" else 0
+                status = f"KiCad Pilot: Routed {rn} nets" if endpoint == "/tab/route" else "KiCad Pilot: Placement complete"
+                wx.CallAfter(self._set_kicad_status, status)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _dismiss_active_ghost(self) -> None:
+        if self._tab_busy:
+            return
         ghost = self._active_ghost
         self._active_ghost = None
         sid = (ghost.get("suggestion_id") or ghost.get("id")) if isinstance(ghost, dict) else None
         wx.CallAfter(self._push_ghost_to_webview, None)
 
         def _worker():
-            _post_json_response("/ghost/dismiss", {"suggestion_id": sid}, timeout=2.0)
+            _post_json_response("/tab/cancel", {"suggestion_id": sid}, timeout=2.0)
 
         threading.Thread(target=_worker, daemon=True).start()
 

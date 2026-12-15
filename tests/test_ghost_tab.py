@@ -553,8 +553,8 @@ def test_accept_ghost_suggestion_on_mock_board_moves_parts_and_clears_overlay() 
         assert abs(to_mm(fp.position.y) - m["y_mm"]) < 0.01
 
 
-def test_accept_passive_routes_fallback_to_route_segments_batch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When autoroute_nets fails (e.g. no KRT binary), accept_ghost_suggestion falls back to route_segments_batch."""
+def test_accept_passive_routes_never_falls_back_to_shorting_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When autoroute_nets fails, Tab Assist must NEVER lay down raw Manhattan segments that short pads."""
     import tools.autoroute as autoroute_mod
     import tools.placement as placement_mod
     import tools.routing_and_rules as rr_mod
@@ -580,14 +580,14 @@ def test_accept_passive_routes_fallback_to_route_segments_batch(monkeypatch: pyt
     monkeypatch.setattr(autoroute_mod, "autoroute_nets", _fail_autoroute)
     monkeypatch.setattr(rr_mod, "route_segments_batch", _fake_batch)
 
-    res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=True)
+    res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
     assert res["has_suggestion"] is True
 
     acc = ghost_tab.accept_ghost_suggestion(res["suggestion_id"], board=None, route=True)
     assert acc["ok"] is True
     assert acc["moved"] == 2
-    assert acc["routed"] >= 2
-    assert calls["moved"] == 2 and calls["autoroute"] == 1 and calls["batch"] >= 2
+    assert acc["routed"] == 0
+    assert calls["moved"] == 2 and calls["autoroute"] == 1 and calls["batch"] == 0
 
 
 def test_accept_channel_replication_calls_replicate_channel(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -891,3 +891,51 @@ def test_channel_value_normalization_matches_embedded_numbers() -> None:
     assert ghost_tab._norm_channel_val("PUMP_1_JST") == ghost_tab._norm_channel_val("PUMP_2_JST")
     assert ghost_tab._norm_channel_val("CH1_IN") == ghost_tab._norm_channel_val("CH4_IN")
     assert ghost_tab._norm_channel_val("AO3400A") != ghost_tab._norm_channel_val("SS34")
+
+
+def test_three_stage_tab_preview_cancel_and_place_lifecycle() -> None:
+    """Tab 1 (Preview) moves & highlights real footprints; Esc restores them; Tab 2 (Place) locks them in."""
+    board = _build_ldo_board()
+    by_ref = {fp.reference_field.text.value: fp for fp in board.get_footprints()}
+    c5_orig = (to_mm(by_ref["C5"].position.x), to_mm(by_ref["C5"].position.y))
+    c7_orig = (to_mm(by_ref["C7"].position.x), to_mm(by_ref["C7"].position.y))
+
+    # Stage 0: silent prediction (zero Eco1.User overlay clutter!)
+    pred = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    assert pred["has_suggestion"] is True
+    assert pred["stage"] == "ready"
+    assert len(board._texts) == 0
+
+    # Stage 1 (1st Tab): Preview moves real footprints & highlights them via selection
+    prev = ghost_tab.preview_tab_suggestion(pred["suggestion_id"], board=board)
+    assert prev["ok"] is True
+    assert prev["stage"] == "previewed"
+    assert prev["moved"] == 2
+    sel_refs = {fp.reference_field.text.value for fp in board.get_selection()}
+    assert sel_refs == {"C5", "C7"}
+    assert math.hypot(to_mm(by_ref["C5"].position.x) - 25.0, to_mm(by_ref["C5"].position.y) - 25.0) <= 10.0
+
+    # Polling while previewed footprints are selected MUST preserve stage='previewed' (no revert!)
+    still = ghost_tab.predict_ghost_suggestion(selected_refs=["C5", "C7"], board=board, draw_overlay=False)
+    assert still["has_suggestion"] is True and still["stage"] == "previewed"
+
+    # Esc cancels preview and snaps footprints right back to original poses!
+    canc = ghost_tab.dismiss_ghost_suggestion(pred["suggestion_id"], board=board)
+    assert canc["ok"] is True and canc["reverted_preview"] == 2
+    assert abs(to_mm(by_ref["C5"].position.x) - c5_orig[0]) < 1e-2
+    assert abs(to_mm(by_ref["C7"].position.x) - c7_orig[0]) < 1e-2
+
+    # Fresh cycle: Preview (Tab 1) -> Place (Tab 2) -> Esc keeps placed footprints intact
+    ghost_tab.reset_ghost_state()
+    pred2 = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    prev2 = ghost_tab.preview_tab_suggestion(pred2["suggestion_id"], board=board)
+    assert prev2["stage"] == "previewed"
+    pl = ghost_tab.place_tab_suggestion(pred2["suggestion_id"], board=board)
+    assert pl["ok"] is True and pl["stage"] == "placed"
+    assert set(pl["local_nets"]) == {"VIN_5V", "+3.3V"}
+    placed_c5_x = to_mm(by_ref["C5"].position.x)
+
+    # Dismissing after Place must NOT revert already-placed footprints
+    done_canc = ghost_tab.dismiss_ghost_suggestion(pred2["suggestion_id"], board=board)
+    assert done_canc["ok"] is True and done_canc["reverted_preview"] == 0
+    assert abs(to_mm(by_ref["C5"].position.x) - placed_c5_x) < 1e-2

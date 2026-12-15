@@ -2166,7 +2166,7 @@
       </div>
       <div id="ghostBannerActions" class="ghost-banner-actions">
         <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Next Tab step (Preview → Place → Route)"><span class="ghost-kbd">Tab</span><span id="ghostAcceptLabel">Preview</span></button>
-        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart fast-LLM placement (Shift+Space or Cmd/Ctrl+.)"><span class="ghost-kbd">⇧Space</span><span>⚡ Smart</span></button>
+        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart fast-LLM placement (hold Space + Tab, or Cmd/Ctrl+.)"><span class="ghost-kbd">Space+Tab</span><span>⚡ Smart</span></button>
         <button id="ghostDismissBtn" type="button" class="ghost-act-btn" title="Cancel / dismiss (Esc)"><span class="ghost-kbd">Esc</span><span id="ghostDismissLabel">Dismiss</span></button>
       </div>
     </div>
@@ -4590,14 +4590,21 @@ promptEl.addEventListener('keydown', (e) => {
     return;
   }
   if (state.ghostTabEnabled && !promptEl.value.trim()) {
+    if (e.code === 'Space' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      state.spaceDown = true;
+    }
     if (e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      acceptGhostSuggestion();
+      if (state.spaceDown) {
+        state.spaceDown = false;
+        runSmartTab();
+      } else {
+        acceptGhostSuggestion();
+      }
       return;
     }
-    const isShiftSpace = e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.code === 'Space' || e.key === ' ');
     const isCmdDot = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === '.';
-    if (isShiftSpace || isCmdDot) {
+    if (isCmdDot) {
       e.preventDefault();
       runSmartTab();
       return;
@@ -4654,7 +4661,17 @@ document.addEventListener('click', (e) => {
     closeAllPopovers();
   }
 });
+document.addEventListener('keyup', (e) => {
+  if (e.code === 'Space') state.spaceDown = false;
+});
+window.addEventListener('blur', () => { state.spaceDown = false; });
+
 document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+    const inText = (tag === 'input' || tag === 'textarea') && (document.activeElement !== promptEl || promptEl.value.trim().length > 0);
+    if (!inText && !state.cmdkOpen) state.spaceDown = true;
+  }
   if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && String(e.key || '').toLowerCase() === 'k') {
     e.preventDefault();
     if (state.cmdkOpen) closeCmdkOverlay();
@@ -4662,9 +4679,8 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   const isPlainTab = e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
-  const isSmartShiftSpace = e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.code === 'Space' || e.key === ' ');
   const isSmartCmdDot = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === '.';
-  if (isPlainTab || isSmartShiftSpace || isSmartCmdDot) {
+  if (isPlainTab || isSmartCmdDot) {
     const apiModalOpen = document.getElementById('apiSettingsModal')?.classList.contains('visible');
     const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
     const inOtherInput = (tag === 'input' || tag === 'textarea' || tag === 'select') && document.activeElement !== promptEl;
@@ -4677,8 +4693,12 @@ document.addEventListener('keydown', (e) => {
       state.ghostTabEnabled
     ) {
       e.preventDefault();
-      if (isSmartShiftSpace || isSmartCmdDot) runSmartTab();
-      else acceptGhostSuggestion();
+      if (isSmartCmdDot || state.spaceDown) {
+        state.spaceDown = false;
+        runSmartTab();
+      } else {
+        acceptGhostSuggestion();
+      }
       return;
     }
   }

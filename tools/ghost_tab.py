@@ -1051,6 +1051,71 @@ def _seg_intersects_box(
     return t0 <= t1
 
 
+def _segments_cross(
+    a1: tuple[float, float],
+    a2: tuple[float, float],
+    b1: tuple[float, float],
+    b2: tuple[float, float],
+) -> bool:
+    """True iff open/closed 2D line segments a1-a2 and b1-b2 properly cross each other."""
+    def _ccw(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    d1 = _ccw(b1, b2, a1)
+    d2 = _ccw(b1, b2, a2)
+    d3 = _ccw(a1, a2, b1)
+    d4 = _ccw(a1, a2, b2)
+    return ((d1 > 1e-6 and d2 < -1e-6) or (d1 < -1e-6 and d2 > 1e-6)) and (
+        (d3 > 1e-6 and d4 < -1e-6) or (d3 < -1e-6 and d4 > 1e-6)
+    )
+
+
+_DIFF_PAIR_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("+", "-"),
+    ("_P", "_N"),
+    ("_DP", "_DN"),
+    ("_H", "_L"),
+    ("_POS", "_NEG"),
+    ("DP", "DM"),
+    ("D+", "D-"),
+)
+
+
+def _split_diff_pairs(net_names: Iterable[str]) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Split `net_names` into `(diff_pairs, single_ended)`.
+
+    Each diff pair entry is `(glob_pattern, pos_net, neg_net)` e.g. `('/USB*', '/USB+', '/USB-')`,
+    `('USBD*', 'USBD+', 'USBD-')`, `('CAN_*', 'CAN_H', 'CAN_L')`.
+    """
+    nets = [str(n).strip() for n in net_names if str(n).strip()]
+    by_upper = {n.upper(): n for n in nets}
+    used: set[str] = set()
+    pairs: list[tuple[str, str, str]] = []
+
+    for n in sorted(nets):
+        if n in used:
+            continue
+        nu = n.upper()
+        for pos_suf, neg_suf in _DIFF_PAIR_SUFFIXES:
+            if len(nu) <= len(pos_suf) or not nu.endswith(pos_suf):
+                continue
+            base_u = nu[: -len(pos_suf)]
+            # Skip power rails like +5V / +3.3V / +12V (base must contain a letter)
+            if not any(ch.isalpha() for ch in base_u) or is_power_net(n):
+                continue
+            mate_u = base_u + neg_suf
+            mate = by_upper.get(mate_u)
+            if mate and mate != n and mate not in used:
+                base_orig = n[: len(n) - len(pos_suf)]
+                pairs.append((f"{base_orig}*", n, mate))
+                used.add(n)
+                used.add(mate)
+                break
+
+    singles = [n for n in nets if n not in used]
+    return pairs, singles
+
+
 def _seed_passive_near_anchor_pin(
     pm: dict[str, Any],
     anchor_meta: dict[str, Any],
@@ -1059,12 +1124,16 @@ def _seed_passive_near_anchor_pin(
     board_bbox: tuple[float, float, float, float] | None,
     obstacles: list[tuple[float, float, float, float, set[str]]],
     keepouts: list[dict[str, Any]],
+    dest_hint_xy: tuple[float, float] | None = None,
 ) -> tuple[float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
-    """Find a fast, collision-free, pin-facing seed pose right next to `target_pad` on `anchor_meta`.
+    """Find a fast, collision-free, space- and rotation-aware seed pose next to `anchor_meta`.
 
-    Strongly penalizes placements whose connection to `target_pad` would cross the anchor IC body
-    or other-net anchor pins (e.g. prevents +5V output caps from landing above a regulator's GND tab
-    or +12V input caps from landing across the +5V side).
+    - Scores ALL shared non-GND nets between `pm` and `anchor_meta` (critical for multi-pin ESD/diff-pair
+      packages like USBLC6 D4 where `/USB+` and `/USB-` MUST face the connector in parallel with zero twist!).
+    - Reserves realistic breakout/routing channels (`1.0-1.2 mm` min gap for multi-pin/large parts,
+      falling back to `0.55 mm` only if tightly packed).
+    - Strongly penalizes IC-body crossings, cross-pin paths, and backwards package orientations,
+      and rewards output pads facing toward downstream destinations (e.g. `R5/R6 -> U3`).
     """
     ax, ay = anchor_meta["x_mm"], anchor_meta["y_mm"]
     ab = anchor_meta["bbox"]
@@ -1078,19 +1147,37 @@ def _seed_passive_near_anchor_pin(
     half_max = 0.5 * max(pw, ph)
     half_min = 0.5 * min(pw, ph)
 
+    # All shared non-GND nets between `pm` and `anchor_meta` (for true multi-pin / diff-pair rotation alignment!)
+    anchor_pads_by_net: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ap in anchor_meta["pads"]:
+        anet = ap["net"]
+        if anet and not _is_unconnected_net(anet) and not is_gnd_net(anet):
+            anchor_pads_by_net[anet].append(ap)
+    pm_shared_nets = sorted(n for n in pm["nets"] if n in anchor_pads_by_net)
+    if shared_net and shared_net not in pm_shared_nets and shared_net in anchor_pads_by_net:
+        pm_shared_nets.insert(0, shared_net)
+    is_multi_shared = len(pm_shared_nets) >= 2
+
+    # When sharing >= 2 nets (e.g. D4 sharing /USB+ and /USB- with J2), center the target on the centroid of those anchor pins!
+    if is_multi_shared:
+        all_shared_apads = [ap for sn in pm_shared_nets for ap in anchor_pads_by_net[sn]]
+        tx = sum(ap["x_mm"] for ap in all_shared_apads) / len(all_shared_apads)
+        ty = sum(ap["y_mm"] for ap in all_shared_apads) / len(all_shared_apads)
+
     # Shrunk anchor interior box for IC-body crossing detection
     ab_w = ab[2] - ab[0]
     ab_h = ab[3] - ab[1]
     shrink_x = min(0.45, ab_w * 0.2)
     shrink_y = min(0.45, ab_h * 0.2)
     inner_ab = (ab[0] + shrink_x, ab[1] + shrink_y, ab[2] - shrink_x, ab[3] - shrink_y)
+    shared_net_set = set(pm_shared_nets) or {shared_net}
     other_anchor_pads = [
         op
         for op in anchor_meta["pads"]
-        if op["net"] != shared_net and not _is_unconnected_net(op["net"])
+        if op["net"] not in shared_net_set and not _is_unconnected_net(op["net"])
     ]
 
-    # Determine primary outward side of target_pad relative to anchor bbox
+    # Determine primary outward side of target pin(s) relative to anchor bbox
     side_dists = [
         (abs(tx - ab[0]), (-1.0, 0.0)),
         (abs(ab[2] - tx), (1.0, 0.0)),
@@ -1098,8 +1185,16 @@ def _seed_passive_near_anchor_pin(
         (abs(ab[3] - ty), (0.0, 1.0)),
     ]
     side_dists.sort(key=lambda item: item[0])
+    primary_nx, primary_ny = side_dists[0][1]
 
-    # Build candidate center coordinates right outside anchor edges facing target_pad
+    # Space-aware clearances: leave real breakout channels around multi-pin/large footprints
+    large_or_multipin = (
+        len(anchor_meta["pads"]) >= 4
+        or len(pm["pads"]) >= 4
+        or max(pw, ph) >= 5.0
+    )
+    preferred_gap = 1.05 if large_or_multipin else 0.75
+
     cand_centers: list[tuple[float, float]] = []
     seen_c: set[tuple[int, int]] = set()
 
@@ -1109,7 +1204,7 @@ def _seed_passive_near_anchor_pin(
             seen_c.add(k)
             cand_centers.append((round(x, 3), round(y, 3)))
 
-    gaps = (0.55, 1.2, 2.0, 3.0, 4.4, 6.2, 8.2)
+    gaps = (1.2, 2.0, 2.9, 4.0, 5.4, 7.0, 9.0) if large_or_multipin else (0.85, 1.5, 2.3, 3.4, 4.8, 6.6)
     tangents = (0.0, -1.4, 1.4, -2.8, 2.8, -4.6, 4.6, -6.8, 6.8)
     for _, (nx, ny) in side_dists:
         for gap in gaps:
@@ -1127,71 +1222,123 @@ def _seed_passive_near_anchor_pin(
                     for off_t in tangents:
                         _add_c(tx + off_t, by)
                 else:
-                    by = ab[3] + gap - half_dim if False else ab[3] + gap + half_dim
+                    by = ab[3] + gap + half_dim
                     for off_t in tangents:
                         _add_c(tx + off_t, by)
 
-    # Radial fallback ring around target pad
-    for r in (2.2, 3.6, 5.2, 7.2, 9.5):
+    # Radial fallback ring around target pin
+    for r in (2.4, 3.8, 5.4, 7.4, 9.6):
         for k in range(12):
             ang = k * (2.0 * math.pi / 12.0)
             _add_c(tx + r * math.cos(ang), ty + r * math.sin(ang))
 
-    best: tuple[float, float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None = None
-    for cx, cy in cand_centers:
-        for rot in (0.0, 90.0, 180.0, 270.0):
-            cand_bb = _transform_bbox(orig_bb, orig_pos, orig_rot, (cx, cy), rot)
-            if not _pose_is_clear(
-                cand_bb,
-                sides,
-                board_bbox,
-                obstacles,
-                keepouts,
-                min_gap_mm=0.45,
-                edge_margin_mm=0.5,
-            ):
-                continue
-            cand_pads = _transform_pads(pm["pads"], orig_pos, orig_rot, (cx, cy), rot)
-            # Best matching-net pad on passive
-            match_pads = [p for p in cand_pads if p["net"] == shared_net]
-            if match_pads:
-                best_mp = min(match_pads, key=lambda p: math.hypot(p["x_mm"] - tx, p["y_mm"] - ty))
-                mpx, mpy = best_mp["x_mm"], best_mp["y_mm"]
-                pad_d = math.hypot(mpx - tx, mpy - ty)
-            else:
-                mpx, mpy = cx, cy
-                pad_d = math.hypot(cx - tx, cy - ty)
-            other_dists = [
-                math.hypot(p["x_mm"] - tx, p["y_mm"] - ty)
-                for p in cand_pads
-                if p["net"] != shared_net
-            ]
-            # Reward matching pad facing INWARD toward anchor pin (closer than other pad!)
-            facing_penalty = 0.0
-            if other_dists and pad_d > min(other_dists) + 0.05:
-                facing_penalty = 2.5
+    def _search_with_gap(min_gap_mm: float) -> tuple[float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
+        best: tuple[float, float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None = None
+        for cx, cy in cand_centers:
+            for rot in (0.0, 90.0, 180.0, 270.0):
+                cand_bb = _transform_bbox(orig_bb, orig_pos, orig_rot, (cx, cy), rot)
+                if not _pose_is_clear(
+                    cand_bb,
+                    sides,
+                    board_bbox,
+                    obstacles,
+                    keepouts,
+                    min_gap_mm=min_gap_mm,
+                    edge_margin_mm=0.55,
+                ):
+                    continue
+                cand_pads = _transform_pads(pm["pads"], orig_pos, orig_rot, (cx, cy), rot)
 
-            # Strongly penalize straight paths crossing the anchor IC body or other-net pins!
-            crossing_penalty = 0.0
-            if _seg_intersects_box(mpx, mpy, tx, ty, inner_ab):
-                crossing_penalty += 15.0
-            for op in other_anchor_pads:
-                if _pt_seg_dist(op["x_mm"], op["y_mm"], mpx, mpy, tx, ty) <= op["radius_mm"] + 0.5:
-                    crossing_penalty += 6.0
+                # Score ALL shared nets between `pm` and `anchor_meta`
+                airwires: list[tuple[tuple[float, float], tuple[float, float]]] = []
+                total_pad_d = 0.0
+                inward_dists: list[float] = []
+                for sn in pm_shared_nets:
+                    spads = [p for p in cand_pads if p["net"] == sn]
+                    apads = anchor_pads_by_net.get(sn) or []
+                    if not spads or not apads:
+                        continue
+                    best_pair = min(
+                        ((p, ap, math.hypot(p["x_mm"] - ap["x_mm"], p["y_mm"] - ap["y_mm"])) for p in spads for ap in apads),
+                        key=lambda item: item[2],
+                    )
+                    bp, bap, bd = best_pair
+                    total_pad_d += bd
+                    inward_dists.append(bd)
+                    airwires.append(((bp["x_mm"], bp["y_mm"]), (bap["x_mm"], bap["y_mm"])))
 
-            center_d = math.hypot(cx - tx, cy - ty)
-            out_dot = (cx - ax) * (tx - ax) + (cy - ay) * (ty - ay)
-            side_bonus = -0.4 if out_dot > 0 else 0.4
-            score = pad_d + 0.25 * center_d + facing_penalty + crossing_penalty + side_bonus
-            if best is None or score < best[0]:
-                best = (score, cx, cy, rot, cand_bb, cand_pads)
-        # Early exit only when we have a tight, crossing-free, pin-facing placement
-        if best is not None and best[0] < 3.0:
-            break
+                avg_pad_d = (total_pad_d / len(airwires)) if airwires else math.hypot(cx - tx, cy - ty)
 
-    if best is None:
-        return None
-    return (best[1], best[2], best[3], best[4], best[5])
+                # Multi-pin diff-pair / signal crossing & facing orientation check!
+                crossing_penalty = 0.0
+                for i in range(len(airwires)):
+                    p1, p2 = airwires[i]
+                    if _seg_intersects_box(p1[0], p1[1], p2[0], p2[1], inner_ab):
+                        crossing_penalty += 15.0
+                    for op in other_anchor_pads:
+                        if _pt_seg_dist(op["x_mm"], op["y_mm"], p1[0], p1[1], p2[0], p2[1]) <= op["radius_mm"] + 0.5:
+                            crossing_penalty += 5.0
+                    for j in range(i + 1, len(airwires)):
+                        q1, q2 = airwires[j]
+                        if _segments_cross(p1, p2, q1, q2):
+                            crossing_penalty += 10.0
+
+                # Reward matching pads facing INWARD toward anchor, and output pads facing OUTWARD!
+                other_pads = [p for p in cand_pads if p["net"] not in shared_net_set and not is_gnd_net(p["net"])]
+                if not other_pads:
+                    other_pads = [p for p in cand_pads if p["net"] not in shared_net_set]
+                facing_penalty = 0.0
+                if other_pads and inward_dists:
+                    in_mean = sum(inward_dists) / len(inward_dists)
+                    out_dists = [math.hypot(p["x_mm"] - tx, p["y_mm"] - ty) for p in other_pads]
+                    out_mean = sum(out_dists) / len(out_dists)
+                    if in_mean > out_mean - 0.05:
+                        facing_penalty += 6.0 if is_multi_shared else 3.0
+                    # Bonus when input pads face anchor AND output pads align along outward primary direction!
+                    if is_multi_shared:
+                        in_pads = [p for p in cand_pads if p["net"] in shared_net_set]
+                        if in_pads:
+                            in_cx = sum(p["x_mm"] for p in in_pads) / len(in_pads)
+                            in_cy = sum(p["y_mm"] for p in in_pads) / len(in_pads)
+                            out_cx = sum(p["x_mm"] for p in other_pads) / len(other_pads)
+                            out_cy = sum(p["y_mm"] for p in other_pads) / len(other_pads)
+                            vx, vy = out_cx - in_cx, out_cy - in_cy
+                            vlen = math.hypot(vx, vy)
+                            if vlen > 0.1:
+                                dot = (vx * primary_nx + vy * primary_ny) / vlen
+                                # dot == +1 means input pins face anchor & output pins point straight outward!
+                                facing_penalty -= 2.5 * dot
+
+                # Optional destination-facing bonus (e.g. R5/R6 output pad pointing toward U3!)
+                dest_bonus = 0.0
+                if dest_hint_xy is not None and other_pads:
+                    dx_h, dy_h = dest_hint_xy
+                    d_out = min(math.hypot(p["x_mm"] - dx_h, p["y_mm"] - dy_h) for p in other_pads)
+                    d_in = min(
+                        (math.hypot(p["x_mm"] - dx_h, p["y_mm"] - dy_h) for p in cand_pads if p["net"] in shared_net_set),
+                        default=d_out,
+                    )
+                    if d_out + 0.1 < d_in:
+                        dest_bonus = -0.8
+
+                center_d = math.hypot(cx - tx, cy - ty)
+                out_dot = (cx - ax) * (tx - ax) + (cy - ay) * (ty - ay)
+                side_bonus = -0.5 if out_dot > 0 else 0.5
+                score = avg_pad_d + 0.25 * center_d + facing_penalty + crossing_penalty + side_bonus + dest_bonus
+                if best is None or score < best[0]:
+                    best = (score, cx, cy, rot, cand_bb, cand_pads)
+            # Only early-exit for simple 1-shared-net parts when already tight & crossing-free
+            if not is_multi_shared and best is not None and best[0] < 2.6:
+                break
+        if best is None:
+            return None
+        return (best[1], best[2], best[3], best[4], best[5])
+
+    # Try space-aware gap first; fall back to compact gap only if board area is tightly packed
+    res = _search_with_gap(preferred_gap)
+    if res is None and preferred_gap > 0.5:
+        res = _search_with_gap(0.45)
+    return res
 
 
 def _manhattan_preview_segments(
@@ -1513,6 +1660,21 @@ def _detect_passive_autocomplete(
         )
         dist_pin = math.hypot(pm["x_mm"] - target_pad["x_mm"], pm["y_mm"] - target_pad["y_mm"])
 
+        # Optional downstream destination hint (e.g. R5/R6 output pads pointing toward U3!)
+        dest_hint_xy: tuple[float, float] | None = None
+        for other_net in pm["nets"]:
+            if other_net == shared_net or is_gnd_net(other_net) or _is_global_power_net(other_net):
+                continue
+            for oref in net_to_refs.get(other_net, set()):
+                if oref == ref or oref == anchor_ref or oref == parent_ref or oref not in fp_meta:
+                    continue
+                om = fp_meta[oref]
+                if not om["is_offboard"]:
+                    dest_hint_xy = (om["x_mm"], om["y_mm"])
+                    break
+            if dest_hint_xy is not None:
+                break
+
         if pm["is_offboard"] or dist_pin > 4.0:
             seeded = _seed_passive_near_anchor_pin(
                 pm,
@@ -1522,6 +1684,7 @@ def _detect_passive_autocomplete(
                 board_bbox,
                 seed_obstacles,
                 keepouts,
+                dest_hint_xy=dest_hint_xy,
             )
             if seeded is None and parent_meta is not anchor_meta:
                 # Fallback to main anchor if parent's neighborhood is tightly packed
@@ -1535,6 +1698,7 @@ def _detect_passive_autocomplete(
                         board_bbox,
                         seed_obstacles,
                         keepouts,
+                        dest_hint_xy=dest_hint_xy,
                     )
             if seeded is None:
                 continue
@@ -1576,6 +1740,59 @@ def _detect_passive_autocomplete(
 
     if not working:
         return None
+
+    # Diff-pair matched series passive alignment (e.g. R5 & R6 on USBD- / USBD+ coming out of D4):
+    # align identical 2-pin pair resistors side-by-side at matching rotation facing their parent pins!
+    all_working_nets = [n for ref in working for n in fp_meta[ref]["nets"] if not is_gnd_net(n)]
+    dp_list, _ = _split_diff_pairs(all_working_nets)
+    for _pat, p_net, n_net in dp_list:
+        p_refs = [r for r in working if p_net in fp_meta[r]["nets"] and len(fp_meta[r]["pads"]) == 2]
+        n_refs = [r for r in working if n_net in fp_meta[r]["nets"] and len(fp_meta[r]["pads"]) == 2]
+        if len(p_refs) == 1 and len(n_refs) == 1 and p_refs[0] != n_refs[0]:
+            ra, rb = p_refs[0], n_refs[0]
+            wa, wb = working[ra], working[rb]
+            if wa.get("parent_ref") == wb.get("parent_ref") and _ref_prefix(ra) == _ref_prefix(rb):
+                pref = wa.get("parent_ref")
+                pmeta = working.get(pref) or fp_meta.get(pref)
+                if pmeta:
+                    pa_pads = [p for p in pmeta["pads"] if p["net"] == wa["shared_net"]]
+                    pb_pads = [p for p in pmeta["pads"] if p["net"] == wb["shared_net"]]
+                    if pa_pads and pb_pads:
+                        # Align both parts along the same axis/rotation perpendicular to the parent's paired pins
+                        pad_a, pad_b = pa_pads[0], pb_pads[0]
+                        dx_p = abs(pad_a["x_mm"] - pad_b["x_mm"])
+                        dy_p = abs(pad_a["y_mm"] - pad_b["y_mm"])
+                        if dy_p >= dx_p:
+                            # Parent pins stacked vertically -> match X and align Y to each pin!
+                            aligned_x = round(0.5 * (wa["x_mm"] + wb["x_mm"]), 3)
+                            target_rot = wa["rotation_deg"]
+                            # Check clearance before applying matched pair snap
+                            other_obs = list(fixed_obstacles) + [
+                                (m["bbox"][0], m["bbox"][1], m["bbox"][2], m["bbox"][3], set(m["sides"]))
+                                for r2, m in working.items()
+                                if r2 not in (ra, rb)
+                            ] + [(ab[0], ab[1], ab[2], ab[3], set(anchor_meta["sides"]))]
+                            pma, pmb = fp_meta[ra], fp_meta[rb]
+                            # Ensure vertical pitch avoids overlap between ra and rb
+                            ya, yb = pad_a["y_mm"], pad_b["y_mm"]
+                            bba0 = _transform_bbox(pma["bbox"], (pma["x_mm"], pma["y_mm"]), pma["rotation_deg"], (aligned_x, ya), target_rot)
+                            bbb0 = _transform_bbox(pmb["bbox"], (pmb["x_mm"], pmb["y_mm"]), pmb["rotation_deg"], (aligned_x, yb), target_rot)
+                            min_pitch = 0.5 * ((bba0[3] - bba0[1]) + (bbb0[3] - bbb0[1])) + 0.55
+                            if abs(ya - yb) < min_pitch:
+                                mid_y = 0.5 * (ya + yb)
+                                sgn = -1.0 if ya <= yb else 1.0
+                                ya = mid_y + sgn * 0.5 * min_pitch
+                                yb = mid_y - sgn * 0.5 * min_pitch
+                                bba0 = _transform_bbox(pma["bbox"], (pma["x_mm"], pma["y_mm"]), pma["rotation_deg"], (aligned_x, ya), target_rot)
+                                bbb0 = _transform_bbox(pmb["bbox"], (pmb["x_mm"], pmb["y_mm"]), pmb["rotation_deg"], (aligned_x, yb), target_rot)
+                            if (
+                                _pose_is_clear(bba0, pma["sides"], board_bbox, other_obs, keepouts, min_gap_mm=0.45)
+                                and _pose_is_clear(bbb0, pmb["sides"], board_bbox, other_obs + [(bba0[0], bba0[1], bba0[2], bba0[3], set(pma["sides"]))], keepouts, min_gap_mm=0.45)
+                            ):
+                                wa["x_mm"], wa["y_mm"], wa["rotation_deg"], wa["bbox"] = aligned_x, round(ya, 3), target_rot, bba0
+                                wa["pads"] = _transform_pads(pma["pads"], (pma["x_mm"], pma["y_mm"]), pma["rotation_deg"], (aligned_x, ya), target_rot)
+                                wb["x_mm"], wb["y_mm"], wb["rotation_deg"], wb["bbox"] = aligned_x, round(yb, 3), target_rot, bbb0
+                                wb["pads"] = _transform_pads(pmb["pads"], (pmb["x_mm"], pmb["y_mm"]), pmb["rotation_deg"], (aligned_x, yb), target_rot)
 
     # Assemble parts list for fast pure-Python cluster solver (<40ms)
     solver_parts: list[dict[str, Any]] = [
@@ -1775,6 +1992,85 @@ def _cluster_net_is_fully_routed(
     return all(_find(pi) == root0 for pi in range(1, n_pads))
 
 
+def _format_route_summary(scope_label: str, nets: list[str]) -> str:
+    dps, singles = _split_diff_pairs(nets)
+    parts: list[str] = []
+    if dps:
+        dp_w = "diff pair" if len(dps) == 1 else "diff pairs"
+        parts.append(f"{len(dps)} {dp_w}")
+    if singles:
+        n_w = "net" if len(singles) == 1 else "nets"
+        parts.append(f"{len(singles)} {n_w}")
+    count_str = " + ".join(parts) if parts else f"{len(nets)} nets"
+    preview_items = [f"{pat.rstrip('*')}±" for pat, _, _ in dps] + singles
+    preview = ", ".join(preview_items[:4])
+    if len(preview_items) > 4:
+        preview += f", +{len(preview_items) - 4}"
+    return f"Route {count_str} {scope_label} ({preview})"
+
+
+def _detect_multiselect_route_ready(
+    snap: dict[str, Any],
+    selected_refs: list[str],
+) -> dict[str, Any] | None:
+    """When the user selects >= 2 on-board components together, Tab directly routes the shared
+    unrouted nets strictly between those selected components (diff-pair aware!)."""
+    fp_meta = snap["fp_meta"]
+    tracks_by_net = snap["tracks_by_net"]
+
+    sel_onboard = [
+        r for r in selected_refs if r in fp_meta and not fp_meta[r]["is_offboard"] and not fp_meta[r]["is_mech"]
+    ]
+    if len(sel_onboard) < 2:
+        return None
+    sel_onboard.sort(
+        key=lambda r: (0 if _ANCHOR_REF_RE.match(r) else 1, -len(fp_meta[r]["pads"]), _ref_sort_key(r))
+    )
+    anchor_ref = sel_onboard[0]
+    ax, ay = fp_meta[anchor_ref]["x_mm"], fp_meta[anchor_ref]["y_mm"]
+
+    net_pads_map: dict[str, list[tuple[str, float, float, float]]] = defaultdict(list)
+    for cref in sel_onboard:
+        for p in fp_meta[cref]["pads"]:
+            pn = p["net"]
+            if _is_unconnected_net(pn) or is_gnd_net(pn):
+                continue
+            net_pads_map[pn].append((cref, p["x_mm"], p["y_mm"], p["radius_mm"]))
+
+    unrouted_nets: list[str] = []
+    for net in sorted(net_pads_map.keys()):
+        entries = net_pads_map[net]
+        refs_here = {e[0] for e in entries}
+        if len(refs_here) < 2:
+            continue
+        pads_xyr = [(e[1], e[2], e[3]) for e in entries]
+        if not _cluster_net_is_fully_routed(pads_xyr, tracks_by_net.get(net, [])):
+            unrouted_nets.append(net)
+
+    if not unrouted_nets:
+        return None
+
+    other_sel = sel_onboard[1:]
+    sel_preview = ", ".join(sel_onboard[:4])
+    if len(sel_onboard) > 4:
+        sel_preview += f", +{len(sel_onboard) - 4}"
+    summary = _format_route_summary(f"between {sel_preview}", unrouted_nets)
+
+    return {
+        "kind": "multiselect_route",
+        "title": "Route Selection",
+        "stage": "placed",
+        "summary": summary,
+        "anchor_ref": anchor_ref,
+        "anchor_xy": (ax, ay),
+        "parts": other_sel,
+        "moves": [],
+        "routes": [],
+        "local_nets": unrouted_nets,
+        "dismissal_key": _make_dismissal_key("multiselect_route", sel_onboard, (ax, ay)),
+    }
+
+
 def _detect_cluster_route_ready(
     snap: dict[str, Any],
     selected_refs: list[str],
@@ -1853,11 +2149,7 @@ def _detect_cluster_route_ready(
         return None
 
     neighbor_parts = sorted(participating_parts - {anchor_ref}, key=_ref_sort_key)
-    net_preview = ", ".join(unrouted_nets[:4])
-    if len(unrouted_nets) > 4:
-        net_preview += f", +{len(unrouted_nets) - 4}"
-    n_word = "net" if len(unrouted_nets) == 1 else "nets"
-    summary = f"Route {len(unrouted_nets)} {n_word} around {anchor_ref} ({net_preview})"
+    summary = _format_route_summary(f"around {anchor_ref}", unrouted_nets)
 
     return {
         "kind": "cluster_route_ready",
@@ -2183,10 +2475,15 @@ def predict_ghost_suggestion(
 
     snap = _extract_board_snapshot(board)
 
-    # Evaluate Detector A (Channel Replication), Detector B (Chain / Passive Placement),
-    # then Detector C (Jump Straight to Routing when cluster parts are already placed!)
+    # Evaluate Detector A (Channel Replication), Multi-Select Direct Routing (>= 2 on-board parts),
+    # Detector B (Chain / Passive Placement), then Detector C (Jump Straight to Routing!)
     chosen: dict[str, Any] | None = None
-    for detector in (_detect_channel_replication, _detect_passive_autocomplete, _detect_cluster_route_ready):
+    for detector in (
+        _detect_channel_replication,
+        _detect_multiselect_route_ready,
+        _detect_passive_autocomplete,
+        _detect_cluster_route_ready,
+    ):
         cand = detector(snap, resolved_refs)
         if cand is None:
             continue
@@ -2299,12 +2596,42 @@ def _build_cluster_pad_subsets(board: Any, cluster_refs: set[str]) -> dict[str, 
     }
 
 
+def _all_net_pads_onboard(board: Any, net_names: Iterable[str]) -> bool:
+    """True iff every non-TP pad on every net in `net_names` sits inside Edge.Cuts."""
+    try:
+        from tools.placement import _get_board_edge_bbox
+
+        eb = _get_board_edge_bbox(board)
+    except Exception:
+        eb = None
+    if eb is None:
+        return True
+    ex0, ey0, ex1, ey1 = eb
+    targets = {str(n).strip().lower() for n in net_names if str(n).strip()}
+    for fp in board.get_footprints():
+        ref = str(getattr(getattr(getattr(fp, "reference_field", None), "text", None), "value", "") or "").strip()
+        if _MECH_REF_RE.match(ref):
+            continue
+        defn = getattr(fp, "definition", None)
+        if not defn:
+            continue
+        for p in getattr(defn, "pads", None) or []:
+            pn = str(getattr(getattr(p, "net", None), "name", "") or "").strip().lower()
+            if pn not in targets:
+                continue
+            px, py = to_mm(p.position.x), to_mm(p.position.y)
+            if not (ex0 - 0.5 <= px <= ex1 + 0.5 and ey0 - 0.5 <= py <= ey1 + 0.5):
+                return False
+    return True
+
+
 def _route_local_nets_detailed(
     suggestion: dict[str, Any],
     board: Any,
     board_was_explicit: bool,
 ) -> dict[str, Any]:
-    """Route cluster nets cleanly via obstacle-aware Rust A* `autoroute_nets(..., pad_subsets=...)`.
+    """Route cluster nets cleanly: coupled diff pairs FIRST via `autoroute_diff_pairs`, then
+    single-ended nets via obstacle-aware Rust A* `autoroute_nets(..., pad_subsets=...)`.
 
     NEVER falls back to collision-ignoring raw Manhattan segments (which would short pads!).
     """
@@ -2321,62 +2648,108 @@ def _route_local_nets_detailed(
     if not local_nets:
         return {"routed_nets": [], "failed_nets": [], "tracks_created": 0, "vias_created": 0}
 
-    try:
-        from tools.autoroute import autoroute_nets
+    routed_names: list[str] = []
+    failed_list: list[str] = []
+    tracks_created = 0
+    vias_created = 0
+    errors: list[str] = []
+    engines: list[str] = []
 
-        raw = autoroute_nets(
-            local_nets,
-            fast=True,
-            in_process=True,
-            pad_subsets=pad_subsets or None,
-            allow_blocker_shove=False,
-            refill_zones=False,
-            verify_drc=False,
-        )
-        parsed = json.loads(raw)
-        if parsed.get("status") == "ok":
-            failed_list = [str(n) for n in (parsed.get("failed_nets") or parsed.get("failed") or []) if n]
-            failed_set = set(failed_list)
-            routed_list = parsed.get("routed_nets") or parsed.get("routed")
-            if isinstance(routed_list, list):
-                routed_names = [str(n) for n in routed_list if n]
-            elif isinstance(routed_list, int):
-                routed_names = [n for n in local_nets if n not in failed_set][:routed_list]
+    diff_pairs, single_nets = _split_diff_pairs(local_nets)
+
+    # 1) Route differential pairs FIRST as coupled Dubins pairs (only when all pads of the pair are on-board)
+    for dp_pat, p_net, n_net in diff_pairs:
+        if not _all_net_pads_onboard(board, (p_net, n_net)):
+            single_nets.extend([p_net, n_net])
+            continue
+        try:
+            from tools.autoroute import autoroute_diff_pairs
+
+            raw_dp = autoroute_diff_pairs(
+                [dp_pat],
+                in_process=True,
+                fast=True,
+                refill_zones=False,
+            )
+            parsed_dp = json.loads(raw_dp)
+            dp_ok = parsed_dp.get("status") == "ok" and int(parsed_dp.get("failed_count") or 0) == 0
+            if dp_ok:
+                routed_names.extend([p_net, n_net])
+                tracks_created += int(
+                    parsed_dp.get("segments_added")
+                    or parsed_dp.get("tracks_created")
+                    or parsed_dp.get("segments_created")
+                    or 0
+                )
+                vias_created += int(parsed_dp.get("vias_added") or parsed_dp.get("vias_created") or 0)
+                if parsed_dp.get("engine"):
+                    engines.append(str(parsed_dp["engine"]))
             else:
-                all_nets = [str(n) for n in (parsed.get("nets") or local_nets) if n]
-                routed_count = int(parsed.get("routed_count") or 0)
-                routed_names = [n for n in all_nets if n not in failed_set]
-                if routed_count > 0 and len(routed_names) > routed_count:
-                    routed_names = routed_names[:routed_count]
-                elif routed_count == 0 and not failed_list:
-                    routed_names = []
-            return {
-                "routed_nets": routed_names,
-                "failed_nets": failed_list,
-                "tracks_created": int(
+                # Fallback to single-ended pad-subset A* if coupled pair couldn't close
+                single_nets.extend([p_net, n_net])
+        except Exception:
+            single_nets.extend([p_net, n_net])
+
+    # 2) Route remaining single-ended nets via in-process Rust A* with cluster pad_subsets
+    if single_nets:
+        se_subsets = {n: pad_subsets[n] for n in single_nets if n in pad_subsets}
+        try:
+            from tools.autoroute import autoroute_nets
+
+            raw = autoroute_nets(
+                single_nets,
+                fast=True,
+                in_process=True,
+                pad_subsets=se_subsets or None,
+                allow_blocker_shove=False,
+                refill_zones=False,
+                verify_drc=False,
+            )
+            parsed = json.loads(raw)
+            if parsed.get("status") == "ok":
+                se_failed = [str(n) for n in (parsed.get("failed_nets") or parsed.get("failed") or []) if n]
+                failed_set = set(se_failed)
+                failed_list.extend(se_failed)
+                routed_list = parsed.get("routed_nets") or parsed.get("routed")
+                if isinstance(routed_list, list):
+                    se_routed = [str(n) for n in routed_list if n]
+                elif isinstance(routed_list, int):
+                    se_routed = [n for n in single_nets if n not in failed_set][:routed_list]
+                else:
+                    all_nets = [str(n) for n in (parsed.get("nets") or single_nets) if n]
+                    routed_count = int(parsed.get("routed_count") or 0)
+                    se_routed = [n for n in all_nets if n not in failed_set]
+                    if routed_count > 0 and len(se_routed) > routed_count:
+                        se_routed = se_routed[:routed_count]
+                    elif routed_count == 0 and not se_failed:
+                        se_routed = []
+                routed_names.extend(se_routed)
+                tracks_created += int(
                     parsed.get("segments_added")
                     or parsed.get("tracks_created")
                     or parsed.get("segments_created")
                     or 0
-                ),
-                "vias_created": int(parsed.get("vias_added") or parsed.get("vias_created") or 0),
-                "engine": str(parsed.get("engine") or ""),
-            }
-        return {
-            "routed_nets": [],
-            "failed_nets": list(local_nets),
-            "tracks_created": 0,
-            "vias_created": 0,
-            "error": str(parsed.get("error") or parsed.get("message") or "Autoroute failed"),
-        }
-    except Exception as exc:
-        return {
-            "routed_nets": [],
-            "failed_nets": list(local_nets),
-            "tracks_created": 0,
-            "vias_created": 0,
-            "error": str(exc),
-        }
+                )
+                vias_created += int(parsed.get("vias_added") or parsed.get("vias_created") or 0)
+                if parsed.get("engine"):
+                    engines.append(str(parsed["engine"]))
+            else:
+                failed_list.extend(single_nets)
+                errors.append(str(parsed.get("error") or parsed.get("message") or "Autoroute failed"))
+        except Exception as exc:
+            failed_list.extend(single_nets)
+            errors.append(str(exc))
+
+    res: dict[str, Any] = {
+        "routed_nets": routed_names,
+        "failed_nets": failed_list,
+        "tracks_created": tracks_created,
+        "vias_created": vias_created,
+        "engine": "+".join(dict.fromkeys(engines)),
+    }
+    if errors:
+        res["error"] = "; ".join(errors)
+    return res
 
 
 def _route_local_nets(

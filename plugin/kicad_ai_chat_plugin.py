@@ -1402,7 +1402,7 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(_open_cmdk_dialog, self._owner_frame, None)
                 return
 
-            # Tab Assist: ALWAYS catch plain Tab (Preview->Place->Route) and Smart Tab (Shift+Space or Cmd/Ctrl+.)
+            # Tab Assist: plain Tab (Preview->Place->Route) and Smart Tab (hold Space + Tab, or Cmd/Ctrl+.)
             # Leaves KiCad's Ctrl+Tab layer switcher completely untouched!
             if (
                 self._editor == "pcb"
@@ -1420,11 +1420,18 @@ class AIChatWebPanel(wx.Panel):
                 if code == wx.WXK_TAB and not evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown() and not is_ctrl:
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
-                    self._accept_active_ghost(live_refs)
+                    space_held = False
+                    try:
+                        space_held = bool(wx.GetKeyState(wx.WXK_SPACE))
+                    except Exception:
+                        space_held = False
+                    if space_held:
+                        self._run_smart_tab(live_refs)
+                    else:
+                        self._accept_active_ghost(live_refs)
                     return
-                is_shift_space = code == wx.WXK_SPACE and evt.ShiftDown() and not evt.CmdDown() and not evt.AltDown() and not is_ctrl
                 is_cmd_dot = code == ord(".") and evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown()
-                if is_shift_space or is_cmd_dot:
+                if is_cmd_dot:
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
                     self._run_smart_tab(live_refs)

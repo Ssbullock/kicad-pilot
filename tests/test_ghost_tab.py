@@ -1136,3 +1136,67 @@ def test_cancel_preview_then_explicit_tab_retriggers_and_long_connector_routes()
     r_j10 = ghost_tab.predict_ghost_suggestion(selected_refs=["J10"], board=b2, draw_overlay=False)
     assert r_j10["has_suggestion"] is True and r_j10["stage"] == "placed"
     assert r_j10["local_nets"] == ["UART_TX"]
+
+
+def test_multiselect_routes_selected_components_and_diff_pairs_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-selecting >= 2 on-board parts routes strictly their shared nets, using autoroute_diff_pairs for diff pairs."""
+    import tools.autoroute as autoroute_mod
+
+    pairs, singles = ghost_tab._split_diff_pairs(["/USB+", "/USB-", "USBD+", "USBD-", "CAN_H", "CAN_L", "+5V", "CC1"])
+    assert len(pairs) == 3
+    assert set(singles) == {"+5V", "CC1"}
+
+    board = _MockBoard(width_mm=80.0, height_mm=60.0)
+    j2, j2_bb = _make_fp(
+        "J2",
+        "USB-C",
+        60.0,
+        30.0,
+        [("1", -2.0, -1.0, "/USB+"), ("2", -2.0, 1.0, "/USB-"), ("3", -2.0, 2.5, "CC1"), ("4", 0.0, 0.0, "GND")],
+        w_mm=6.0,
+        h_mm=8.0,
+        locked=True,
+    )
+    d4, d4_bb = _make_fp(
+        "D4",
+        "USBLC6",
+        48.0,
+        30.0,
+        [("1", 1.5, -1.0, "/USB+"), ("2", 1.5, 1.0, "/USB-"), ("3", -1.5, 0.0, "GND")],
+        w_mm=3.6,
+        h_mm=4.2,
+    )
+    r3, r3_bb = _make_fp("R3", "5.1k", 48.0, 40.0, [("1", 0.8, 0.0, "CC1"), ("2", -0.8, 0.0, "GND")])
+    board.add_fp(j2, j2_bb)
+    board.add_fp(d4, d4_bb)
+    board.add_fp(r3, r3_bb)
+
+    # Multi-select ONLY J2 + D4 -> must route ONLY /USB+ and /USB- (NOT CC1 on unselected R3!)
+    ghost_tab.reset_ghost_state()
+    ms = ghost_tab.predict_ghost_suggestion(selected_refs=["J2", "D4"], board=board, draw_overlay=False)
+    assert ms["has_suggestion"] is True
+    assert ms["kind"] == "multiselect_route"
+    assert ms["stage"] == "placed"
+    assert set(ms["local_nets"]) == {"/USB+", "/USB-"}
+    assert "diff pair" in ms["summary"]
+
+    dp_calls: list[list[str]] = []
+    se_calls: list[list[str]] = []
+
+    def _fake_dp(pats, **kwargs):
+        dp_calls.append(list(pats))
+        return json.dumps({"status": "ok", "failed_count": 0, "segments_added": 8, "vias_added": 0})
+
+    def _fake_se(nets, **kwargs):
+        se_calls.append(list(nets))
+        return json.dumps({"status": "ok", "routed_count": len(nets), "failed_nets": [], "segments_added": 2})
+
+    monkeypatch.setattr(ghost_tab, "connect", lambda: (None, board))
+    monkeypatch.setattr(autoroute_mod, "autoroute_diff_pairs", _fake_dp)
+    monkeypatch.setattr(autoroute_mod, "autoroute_nets", _fake_se)
+
+    rt = ghost_tab.route_tab_suggestion(ms["suggestion_id"], board=None)
+    assert rt["ok"] is True
+    assert dp_calls == [["/USB*"]]
+    assert se_calls == []
+    assert set(rt["routed_nets"]) == {"/USB+", "/USB-"}

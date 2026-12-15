@@ -285,7 +285,7 @@ def test_highlight_ref_net_coord_and_errors(live_server) -> None:
         assert res["pos_mm"] == [185.2, 120.4]
         assert "U2" in res["message"] and "185.2" in res["message"]
         assert len(fake_board.selected) == 1
-        assert "pcbnew.Control.zoomFitSelection" in fake_board._kicad.actions
+        assert "common.Control.zoomFitSelection" in fake_board._kicad.actions
 
         # kind="ref" (not found)
         st, _, raw = _req(port, "POST", "/highlight", auth_post, json.dumps({"kind": "ref", "value": "U999"}))

@@ -156,6 +156,28 @@ def _create_or_load_session_token() -> str:
 
 SESSION_TOKEN = _create_or_load_session_token()
 
+_CODE_WATCH_FILES = (
+    "server.py",
+    "ui.html",
+    "agent_runner.py",
+    os.path.join("tools", "ghost_tab.py"),
+)
+
+
+def _compute_code_mtime_ns() -> int:
+    latest = 0
+    for rel in _CODE_WATCH_FILES:
+        try:
+            st = (BASE_DIR / rel).stat()
+            if st.st_mtime_ns > latest:
+                latest = int(st.st_mtime_ns)
+        except OSError:
+            continue
+    return latest
+
+
+_CODE_MTIME_NS = _compute_code_mtime_ns()
+
 
 def _cleanup_session_token_file() -> None:
     for target in (TOKEN_FILE, BASE_DIR / ".session_token"):
@@ -1216,7 +1238,25 @@ async def serve_ui(_request: Request) -> HTMLResponse:
 
 
 async def health(_request: Request) -> JSONResponse:
-    return JSONResponse({"ok": True, "ready": True})
+    resp = JSONResponse({"ok": True, "ready": True})
+    resp.headers["X-KiCad-Pilot-Code-Mtime"] = str(_CODE_MTIME_NS)
+    return resp
+
+
+async def admin_shutdown(_request: Request) -> JSONResponse:
+    """Graceful token-authenticated loopback shutdown used by the KiCad plugin to auto-reload stale servers."""
+    def _exit_soon() -> None:
+        if sys.platform.startswith("win"):
+            os._exit(0)
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+        except Exception:
+            os._exit(0)
+
+    if "pytest" not in sys.modules:
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.15, _exit_soon)
+    return JSONResponse({"ok": True, "restarting": True})
 
 
 async def get_provider_settings(_request: Request) -> JSONResponse:
@@ -1874,17 +1914,28 @@ def _pt_seg_dist_mm(px: float, py: float, x1: float, y1: float, x2: float, y2: f
 
 
 def _try_run_kicad_action(board: Any, action_name: str) -> bool:
-    """Best-effort KiCad UI action (e.g. zoomFitSelection / cross-probe); never raises."""
+    """Best-effort KiCad UI action (e.g. common.Control.zoomFitSelection / cross-probe); never raises."""
     try:
         from kipy.proto.common.commands import RunAction, RunActionResponse
 
-        kicad_client = getattr(board, "_kicad", None) or getattr(board, "_ag_kicad_client", None)
-        if kicad_client is None:
-            return False
-        cmd = RunAction()
-        cmd.action = action_name
-        resp = kicad_client.send(cmd, RunActionResponse)
-        return int(getattr(resp, "status", 0)) == 1
+        low_client = getattr(board, "_kicad", None)
+        if low_client is not None and hasattr(low_client, "send"):
+            cmd = RunAction()
+            cmd.action = action_name
+            resp = low_client.send(cmd, RunActionResponse)
+            return int(getattr(resp, "status", 0)) == 1
+        high_client = getattr(board, "_ag_kicad_client", None)
+        if high_client is not None:
+            if hasattr(high_client, "run_action"):
+                high_client.run_action(action_name)
+                return True
+            inner = getattr(high_client, "_client", None)
+            if inner is not None and hasattr(inner, "send"):
+                cmd = RunAction()
+                cmd.action = action_name
+                resp = inner.send(cmd, RunActionResponse)
+                return int(getattr(resp, "status", 0)) == 1
+        return False
     except Exception:
         return False
 
@@ -1918,7 +1969,7 @@ def _highlight_entity_sync(kind: str, value: Any) -> dict[str, Any]:
         board.clear_selection()
         board.add_to_selection([fp])
         _try_run_kicad_action(board, "pcbnew.InteractiveSelection.SelectOnSchematic")
-        _try_run_kicad_action(board, "pcbnew.Control.zoomFitSelection")
+        _try_run_kicad_action(board, "common.Control.zoomFitSelection")
         msg = (
             f"Highlighted {matched_ref} at ({pos_mm[0]:.1f}, {pos_mm[1]:.1f} mm)"
             if pos_mm is not None
@@ -1971,7 +2022,7 @@ def _highlight_entity_sync(kind: str, value: Any) -> dict[str, Any]:
         if to_select:
             board.add_to_selection(to_select)
             _try_run_kicad_action(board, "pcbnew.EditorControl.highlightNetSelection")
-            _try_run_kicad_action(board, "pcbnew.Control.zoomFitSelection")
+            _try_run_kicad_action(board, "common.Control.zoomFitSelection")
 
         n_tr, n_v = len(matched_tracks), len(matched_vias)
         if n_tr or n_v:
@@ -2042,7 +2093,7 @@ def _highlight_entity_sync(kind: str, value: Any) -> dict[str, Any]:
     board.clear_selection()
     if to_select:
         board.add_to_selection(to_select)
-        _try_run_kicad_action(board, "pcbnew.Control.zoomFitSelection")
+        _try_run_kicad_action(board, "common.Control.zoomFitSelection")
 
     if nearest_ref:
         msg = f"Highlighted {nearest_ref} near ({x_mm:.1f}, {y_mm:.1f} mm)"
@@ -2126,10 +2177,11 @@ KICAD_SYSTEM_PREAMBLE = (
     "1. DISCOVERY & CHECKPOINTS: Start subcircuit edits with `inspect_context(references=[...])` (NEVER shell out to "
     "python scripts to parse `.kicad_pcb` when MCP tools provide the data). Before risky multi-step refactors or "
     "trace rips, save a `checkpoint_board(label)` to verify with `diff_since_checkpoint` or revert via `rollback_board`.\n"
-    "2. MOVES, BATCHING & DRC CADENCE: Use `move_footprints(mode='reroute')` for routed clusters and report any "
-    "`courtyard_collisions` or `drc_delta` regressions. Batch manual stubs/vias into one `route_manual` call and "
-    "update phases via `board_plan(action='update_phase')`. Rely on built-in local collision checks during edits; "
-    "run `run_verification(scope='pcb')` once at the end of a wave or when asked.\n"
+    "2. FAST SUBCIRCUIT EXECUTION: For single-subcircuit tasks (USB, LDO, buck, sensor, channel), skip checklist/plan "
+    "calls (`update_steps`/`board_plan`), inspect once, place parts in 1 call, batch all subcircuit signal/diff-pair "
+    "nets into 1-2 `autoroute(..., fast=True)` calls, then finish with 1 `stitch_ground` + at most 1 cropped "
+    "`render_board(view='2d', box_mm=[...])` check. Use `move_footprints(mode='reroute')` for routed clusters and "
+    "batch manual stubs/vias into one `route_manual` call. Run `run_verification(scope='pcb')` once at the end.\n"
     "3. HIGHLIGHTING & ATTACHMENTS: Whenever pointing the user at parts or copper (narrow tracks, stubs, parts to "
     "move), highlight them live with `highlight_in_kicad`. Inspect attached screenshot paths with `read_file`.\n"
     "4. FULL-BOARD P&R ORDER:\n"
@@ -2143,10 +2195,12 @@ KICAD_SYSTEM_PREAMBLE = (
     "(batch 10-20 nets per `autoroute(net_names=[...], fast=True)`). Keep I2C/USB/analog away from switchers/inductors.\n"
     "   (d) Finish with `place_parts(mode='test_points')`, `polish_traces`, `manage_zones(action='refill')`, "
     "`stitch_ground`, `run_design_audit(checks=['power_rails'])`, and `manage_silkscreen`.\n"
-    "5. VISUAL & DRC SIGN-OFF: After multi-step placement/routing, call `render_board(view='2d', box_mm=[...])` "
-    "cropped to the edited region and visually verify: matched pairs aligned in signal order, tightly coupled diff "
-    "pairs, zero `hole_clearance` / `starved_thermal` / `items_not_allowed` / `unrouted` errors. Fix issues before finishing.\n"
-    "Be fast, concise, and execute directly."
+    "5. VISUAL SIGN-OFF & CONCISE REPLIES: After multi-step placement/routing, visually check one cropped "
+    "`render_board(view='2d', box_mm=[...])` for alignment, diff-pair coupling, and zero `hole_clearance` / "
+    "`starved_thermal` / `items_not_allowed` / `unrouted` errors, fixing issues before finishing. Keep your final "
+    "reply to 3-6 crisp bullets naming clickable component refs and nets, what changed, and DRC/unrouted status. "
+    "NEVER list raw `(x, y)` coordinates or internal `.renders/*.png` filenames or `file://` image links in your "
+    "response — the user is looking directly at live KiCad."
 )
 
 _MAX_CUSTOM_RULES_CHARS = 4096
@@ -3373,7 +3427,7 @@ CMDK_SYSTEM_PREAMBLE = (
     "[KiCad Pilot Cmd+K — Fast Selection-Scoped Inline Edit]\n"
     "1. Turn-0 selection pad coordinates, nets, and nearby obstacles are already provided below — skip discovery calls.\n"
     "2. Execute immediately in 1–3 tool calls; NO planning essays, NO update_steps, keep fast=True and refill_zones=False unless explicitly requested.\n"
-    "3. Reply with one crisp sentence summarizing what changed (or why blocked)."
+    "3. Reply with one crisp sentence naming refs/nets and what changed — never dump raw (x, y) coordinates or render filenames."
 )
 
 CMDK_FAST_TOOL_NAMES = frozenset(
@@ -3952,6 +4006,7 @@ app = Starlette(
         Route("/", serve_ui, methods=["GET"]),
         Route("/ui", serve_ui, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
+        Route("/admin/shutdown", admin_shutdown, methods=["POST"]),
         Route("/events", events_stream, methods=["GET"]),
         Route("/selection", update_selection, methods=["POST"]),
         Route("/attachments/upload", upload_attachment, methods=["POST"]),

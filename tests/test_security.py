@@ -141,9 +141,30 @@ def _run_with_live_server() -> None:
         st, _, _, raw = _req(port, "GET", "/ui", {"Host": host_hdr, "Accept": "application/json"})
         assert st == 401 and json.loads(raw).get("ok") is False
 
-        # 11. GET /health returns ONLY minimal liveness payload
-        st, _, _, raw = _req(port, "GET", "/health", {"Host": host_hdr})
+        # 11. GET /health returns ONLY minimal liveness payload + code mtime header for stale-server reload
+        st, hdrs, _, raw = _req(port, "GET", "/health", {"Host": host_hdr})
         assert st == 200 and json.loads(raw) == {"ok": True, "ready": True}
+        assert int(hdrs.get("x-kicad-pilot-code-mtime", "0")) > 0
+
+        # 11b. POST /admin/shutdown requires valid token & Origin
+        st, _, _, _ = _req(port, "POST", "/admin/shutdown", {"Host": host_hdr, "Content-Type": "application/json"}, "{}")
+        assert st == 401
+        st, _, _, _ = _req(
+            port,
+            "POST",
+            "/admin/shutdown",
+            {"Host": host_hdr, "Origin": "https://evil.example", "Content-Type": "application/json", server.TOKEN_HEADER: tok},
+            "{}",
+        )
+        assert st == 403
+        st, _, _, raw = _req(
+            port,
+            "POST",
+            "/admin/shutdown",
+            {"Host": host_hdr, "Content-Type": "application/json", server.TOKEN_HEADER: tok},
+            "{}",
+        )
+        assert st == 200 and json.loads(raw).get("ok") is True
 
         # 12. Authenticated GET /ui?token=<tok> -> 200, injects meta token, sets ZERO cookies (127.0.0.1 port-sharing safety)
         st, hdrs, cookies, raw = _req(port, "GET", f"/ui?token={tok}", {"Host": host_hdr})

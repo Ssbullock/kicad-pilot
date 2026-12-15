@@ -549,7 +549,7 @@ def _norm_channel_val(val: str) -> str:
     s = (val or "").strip().upper()
     if not s:
         return ""
-    return re.sub(r"(?<=[A-Z_])\d+$", "#", s)[:16]
+    return re.sub(r"(?<=[A-Z_\-])\d+(?=[_\-]|$)", "#", s)[:16]
 
 
 def _detect_repeated_channel_groups_fast(snap: dict[str, Any]) -> list[list[list[str]]]:
@@ -1190,12 +1190,20 @@ def _detect_passive_autocomplete(
         for r, m in fp_meta.items()
         if _ANCHOR_REF_RE.match(r) and not m["is_offboard"]
     ]
+    anchor_is_connector = _ref_prefix(anchor_ref) == "J"
+
+    # Iterate local signal nets FIRST so passives sharing both a local net and a power rail
+    # (e.g. flyback diode D5 on Net-(D5-A) & +12V) always bind to their local signal pin.
+    ordered_anchor_nets = sorted(
+        anchor_pads_by_net.items(),
+        key=lambda kv: (1 if (_is_global_power_net(kv[0]) or is_power_net(kv[0])) else 0, kv[0]),
+    )
 
     candidates: list[tuple[tuple[int, int, float, tuple[str, int, str]], str, str, dict[str, Any], float, bool]] = []
     seen_p: set[str] = set()
-    for net, apads in anchor_pads_by_net.items():
+    for net, apads in ordered_anchor_nets:
         refs_on_net = net_to_refs.get(net, set())
-        is_wide_rail = len(refs_on_net) > 4 and is_power_net(net)
+        is_wide_rail = (_is_global_power_net(net) or is_power_net(net)) and len(refs_on_net) >= 4
         for ref in refs_on_net:
             if ref == anchor_ref or ref in seen_p or ref not in fp_meta:
                 continue
@@ -1205,10 +1213,27 @@ def _detect_passive_autocomplete(
             if not (2 <= len(pm["pads"]) <= 3):
                 continue
 
+            is_off = pm["is_offboard"]
+            # NEVER rip up or move an on-board passive that already has copper tracks routed to it!
+            if not is_off and routed_pad_count.get(ref, 0) > 0:
+                continue
+
+            # On a board-wide shared power rail (+12V, +5V, +3.3V, VCC, ...):
+            # - Connectors (J*) only claim passives via local signal nets, never across a global rail.
+            # - ICs/regulators (U*/VR*/PS*/IC*) only claim true decoupling caps (C* tied to rail + GND),
+            #   never unrelated diodes/resistors/inductors sharing the rail elsewhere on the board.
+            if is_wide_rail:
+                if anchor_is_connector:
+                    continue
+                if _ref_prefix(ref) != "C":
+                    continue
+                other_nets = {pn for pn in pm["nets"] if pn != net and not _is_unconnected_net(pn)}
+                if not other_nets or not all(is_gnd_net(pn) for pn in other_nets):
+                    continue
+
             # Closest matching pad on anchor
             target_pad = min(apads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
             dist_pin = math.hypot(pm["x_mm"] - target_pad["x_mm"], pm["y_mm"] - target_pad["y_mm"])
-            is_off = pm["is_offboard"]
 
             # On a wide board-wide power rail, don't steal a passive that's already snapped to a DIFFERENT anchor
             if is_wide_rail and not is_off and dist_pin > 6.0:
@@ -1221,10 +1246,6 @@ def _detect_passive_autocomplete(
                     for oa in other_anchors
                 ):
                     continue
-
-            # Skip passives that are already close, on-board, and already routed
-            if not is_off and dist_pin <= 6.0 and routed_pad_count.get(ref, 0) > 0:
-                continue
 
             seen_p.add(ref)
             needs_snap = is_off or dist_pin > 6.0

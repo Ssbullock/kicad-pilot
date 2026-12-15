@@ -551,12 +551,41 @@ atexit.register(_stop_all_timers)
 atexit.register(_remove_editor_state)
 
 
-def _is_server_up() -> bool:
+_CODE_WATCH_FILES = (
+    "server.py",
+    "ui.html",
+    "agent_runner.py",
+    os.path.join("tools", "ghost_tab.py"),
+)
+
+
+def _local_code_mtime_ns(install_dir: str) -> int:
+    latest = 0
+    for rel in _CODE_WATCH_FILES:
+        mt = _stat_mtime_ns(os.path.join(install_dir, rel))
+        if mt > latest:
+            latest = mt
+    return latest
+
+
+def _server_health_info() -> tuple[bool, int]:
+    """Return `(is_up, running_code_mtime_ns)` from `GET /health`."""
     try:
         with urllib.request.urlopen(f"{SERVER_URL}/health", timeout=0.8) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return False, 0
+            hdr = resp.headers.get("X-KiCad-Pilot-Code-Mtime") or "0"
+            try:
+                return True, int(hdr.strip())
+            except ValueError:
+                return True, 0
     except Exception:
-        return False
+        return False, 0
+
+
+def _is_server_up() -> bool:
+    up, _ = _server_health_info()
+    return up
 
 
 _STRIPPED_ENV_KEYS = ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__")
@@ -572,9 +601,31 @@ def _build_server_env(base_env: dict | None = None) -> dict:
 
 def _ensure_server_running() -> bool:
     global _server_proc, INSTALL_DIR, DATA_DIR, VENV_PYTHON, SERVER_SCRIPT
-    if _is_server_up():
-        return True
     INSTALL_DIR = _resolve_install_dir()
+    up, running_mtime = _server_health_info()
+    if up:
+        local_mtime = _local_code_mtime_ns(INSTALL_DIR)
+        if not local_mtime or running_mtime >= local_mtime:
+            return True
+        # Running server is older than local code on disk -> request clean authenticated restart!
+        _post_json_response("/admin/shutdown", {}, timeout=1.0)
+        restarted_down = False
+        for _ in range(12):
+            time.sleep(0.15)
+            if not _is_server_up():
+                restarted_down = True
+                break
+        if not restarted_down:
+            if _server_proc is not None and _server_proc.poll() is None:
+                try:
+                    _server_proc.terminate()
+                    _server_proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                if _is_server_up():
+                    return True
+            else:
+                return True
     DATA_DIR = _resolve_data_dir(INSTALL_DIR)
     boot_py = _bootstrap_pcm_venv_if_needed(INSTALL_DIR)
     VENV_PYTHON = boot_py or _resolve_venv_python(INSTALL_DIR)

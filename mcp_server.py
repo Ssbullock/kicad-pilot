@@ -54,7 +54,10 @@ HARNESS_INSTRUCTIONS = (
     "remain, read `unrouted_diagnostics` or `inspect_unrouted(net_name=..., diagnose=True)` to add an escape stub "
     "via `route_manual`, shove blockers (`rip_existing=True`), or remove a blocking stitching via.\n"
     "4. OFF-BOARD & REPLICATION: Use `place_parts(mode='offboard')` for off-board parts and `replicate_channel("
-    "source_refs, target_refs)` (omit `anchor_offset_mm` to auto-stack inside `Edge.Cuts`) for repeated channels."
+    "source_refs, target_refs)` (omit `anchor_offset_mm` to auto-stack inside `Edge.Cuts`) for repeated channels.\n"
+    "5. SPEED & CONCISE REPLIES: Batch subcircuit nets into 1-2 `autoroute(..., fast=True)` calls and skip checklist "
+    "churn. Reply in 3-6 concise bullets naming refs/nets and DRC status — never dump raw `(x, y)` coordinates or "
+    "internal `.renders/*.png` filenames."
 )
 
 try:

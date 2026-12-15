@@ -794,3 +794,100 @@ def test_headless_board_e2e_ghost_overlay_dismiss_and_accept(
             reopened.close()
     finally:
         _close_all_headless()
+
+
+def test_passive_autocomplete_ignores_routed_and_global_rail_strays() -> None:
+    """Detector B never rips up already-routed passives or pulls unrelated parts across wide global rails."""
+    board = _MockBoard(width_mm=100.0, height_mm=80.0)
+
+    # Connector J3 on +12V and local Net-(D5-A)
+    j3, j3_bb = _make_fp(
+        "J3",
+        "PUMP_1_JST",
+        20.0,
+        30.0,
+        [("1", -1.2, 0.0, "+12V"), ("2", 1.2, 0.0, "Net-(D5-A)")],
+        w_mm=5.0,
+        h_mm=4.0,
+        locked=True,
+    )
+    board.add_fp(j3, j3_bb)
+
+    # Buck U1 on +12V, GND, and local SW_NODE
+    u1, u1_bb = _make_fp(
+        "U1",
+        "LM2596",
+        60.0,
+        30.0,
+        [("1", -2.5, -1.5, "+12V"), ("2", 2.5, 0.0, "SW_NODE"), ("3", -2.5, 1.5, "GND")],
+        w_mm=7.0,
+        h_mm=5.0,
+        locked=True,
+    )
+    board.add_fp(u1, u1_bb)
+
+    # Off-board flyback diode D5 belonging locally to J3 (shares +12V AND Net-(D5-A))
+    d5, d5_bb = _make_fp(
+        "D5",
+        "SS34",
+        115.0,
+        20.0,
+        [("1", -1.0, 0.0, "+12V"), ("2", 1.0, 0.0, "Net-(D5-A)")],
+        w_mm=3.0,
+        h_mm=2.0,
+    )
+    board.add_fp(d5, d5_bb)
+
+    # Off-board decoupling cap C2 (+12V to GND) -> should belong to U1, NOT J3
+    c2, c2_bb = _make_fp(
+        "C2",
+        "10uF",
+        115.0,
+        30.0,
+        [("1", -0.8, 0.0, "+12V"), ("2", 0.8, 0.0, "GND")],
+        w_mm=2.2,
+        h_mm=1.4,
+    )
+    board.add_fp(c2, c2_bb)
+
+    # Off-board input reverse-polarity diode D9 (+12V to Net-(D9-A)) -> unrelated to BOTH J3 and U1
+    d9, d9_bb = _make_fp(
+        "D9",
+        "SS34",
+        115.0,
+        40.0,
+        [("1", -1.0, 0.0, "+12V"), ("2", 1.0, 0.0, "Net-(D9-A)")],
+        w_mm=3.0,
+        h_mm=2.0,
+    )
+    board.add_fp(d9, d9_bb)
+
+    # Far (>6mm) ALREADY-ROUTED on-board decoupling cap C99 (+12V to GND) -> NEVER ripped up!
+    c99, c99_bb = _make_fp(
+        "C99",
+        "100nF",
+        85.0,
+        65.0,
+        [("1", -0.8, 0.0, "+12V"), ("2", 0.8, 0.0, "GND")],
+        w_mm=2.2,
+        h_mm=1.4,
+    )
+    board.add_fp(c99, c99_bb)
+    board.add_track(_make_track(84.2, 65.0, 80.0, 65.0, "+12V", 0.5))
+
+    # Selecting J3 must ONLY suggest its local diode D5 (never C2, D9, or routed C99)
+    res_j3 = ghost_tab.predict_ghost_suggestion(selected_refs=["J3"], board=board, draw_overlay=False)
+    assert res_j3["has_suggestion"] is True
+    assert res_j3["parts"] == ["D5"], res_j3
+
+    # Selecting U1 must suggest off-board decap C2, NEVER unrelated diode D9, D5, or already-routed C99
+    ghost_tab.reset_ghost_state()
+    res_u1 = ghost_tab.predict_ghost_suggestion(selected_refs=["U1"], board=board, draw_overlay=False)
+    assert res_u1["has_suggestion"] is True
+    assert res_u1["parts"] == ["C2"], res_u1
+
+
+def test_channel_value_normalization_matches_embedded_numbers() -> None:
+    assert ghost_tab._norm_channel_val("PUMP_1_JST") == ghost_tab._norm_channel_val("PUMP_2_JST")
+    assert ghost_tab._norm_channel_val("CH1_IN") == ghost_tab._norm_channel_val("CH4_IN")
+    assert ghost_tab._norm_channel_val("AO3400A") != ghost_tab._norm_channel_val("SS34")

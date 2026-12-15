@@ -1941,6 +1941,32 @@ def _try_run_kicad_action(board: Any, action_name: str) -> bool:
         return False
 
 
+def _zoom_selection_comfortably(board: Any, item_for_size: Any = None) -> None:
+    """Zoom to selection and back out slightly so the component is centered in its subcircuit neighborhood."""
+    if not _try_run_kicad_action(board, "common.Control.zoomFitSelection"):
+        return
+    steps = 3
+    if item_for_size is not None:
+        try:
+            bb = board.get_item_bounding_box(item_for_size)
+            if bb is not None:
+                span = max(to_mm(bb.size.x), to_mm(bb.size.y))
+                if span < 5.0:
+                    steps = 4
+                elif span < 15.0:
+                    steps = 3
+                elif span < 30.0:
+                    steps = 2
+                else:
+                    steps = 1
+        except Exception:
+            steps = 3
+    for _ in range(steps):
+        if not _try_run_kicad_action(board, "common.Control.zoomOutCenter"):
+            _try_run_kicad_action(board, "common.Control.zoomOut")
+            break
+
+
 def _highlight_entity_sync(kind: str, value: Any) -> dict[str, Any]:
     """Select and pan/zoom to a footprint ref, net, or (x, y) board coordinate in KiCad IPC."""
     try:
@@ -1970,12 +1996,8 @@ def _highlight_entity_sync(kind: str, value: Any) -> dict[str, Any]:
         board.clear_selection()
         board.add_to_selection([fp])
         _try_run_kicad_action(board, "pcbnew.InteractiveSelection.SelectOnSchematic")
-        _try_run_kicad_action(board, "common.Control.zoomFitSelection")
-        msg = (
-            f"Highlighted {matched_ref} at ({pos_mm[0]:.1f}, {pos_mm[1]:.1f} mm)"
-            if pos_mm is not None
-            else f"Highlighted {matched_ref}"
-        )
+        _zoom_selection_comfortably(board, fp)
+        msg = f"Highlighted {matched_ref}"
         return {
             "ok": True,
             "kind": "ref",
@@ -2023,7 +2045,7 @@ def _highlight_entity_sync(kind: str, value: Any) -> dict[str, Any]:
         if to_select:
             board.add_to_selection(to_select)
             _try_run_kicad_action(board, "pcbnew.EditorControl.highlightNetSelection")
-            _try_run_kicad_action(board, "common.Control.zoomFitSelection")
+            _zoom_selection_comfortably(board, None)
 
         n_tr, n_v = len(matched_tracks), len(matched_vias)
         if n_tr or n_v:
@@ -2094,7 +2116,7 @@ def _highlight_entity_sync(kind: str, value: Any) -> dict[str, Any]:
     board.clear_selection()
     if to_select:
         board.add_to_selection(to_select)
-        _try_run_kicad_action(board, "common.Control.zoomFitSelection")
+        _zoom_selection_comfortably(board, near_fps[0][2] if near_fps else None)
 
     if nearest_ref:
         msg = f"Highlighted {nearest_ref} near ({x_mm:.1f}, {y_mm:.1f} mm)"
@@ -2199,9 +2221,10 @@ KICAD_SYSTEM_PREAMBLE = (
     "5. VISUAL SIGN-OFF & CONCISE REPLIES: After multi-step placement/routing, visually check one cropped "
     "`render_board(view='2d', box_mm=[...])` for alignment, diff-pair coupling, and zero `hole_clearance` / "
     "`starved_thermal` / `items_not_allowed` / `unrouted` errors, fixing issues before finishing. Keep your final "
-    "reply to 3-6 crisp bullets naming clickable component refs and nets, what changed, and DRC/unrouted status. "
-    "NEVER list raw `(x, y)` coordinates or internal `.renders/*.png` filenames or `file://` image links in your "
-    "response — the user is looking directly at live KiCad."
+    "reply to 3-6 crisp bullets naming clickable component refs (`R6`, `D4`) and nets (`USBD+`), what changed, "
+    "and DRC/unrouted status. STRICTLY FORBIDDEN in your reply text: raw `(x, y)` coordinates, `mm` placement "
+    "positions, rotation angles unless asked, or internal `.renders/*.png` filenames / `file://` image links — "
+    "the user is looking directly at live KiCad."
 )
 
 _MAX_CUSTOM_RULES_CHARS = 4096
@@ -4296,7 +4319,7 @@ async def tab_step_endpoint(request: Request) -> JSONResponse:
         import tools.ghost_tab as ghost_tab
 
         def _decide_and_predict() -> tuple[str, str | None, dict[str, Any] | None]:
-            # Check active staged suggestion first
+            # Check active staged suggestion first — ONLY reuse it if selection still belongs to it!
             sugg = ghost_tab._ACTIVE_GHOST.get(suggestion_id) if suggestion_id else None
             sid = suggestion_id if sugg is not None else None
             if sugg is None:
@@ -4305,14 +4328,34 @@ async def tab_step_endpoint(request: Request) -> JSONResponse:
                     sid, sugg = staged
             if sugg is not None:
                 st = str(sugg.get("stage") or "ready")
-                if st == "previewed":
-                    return "place", sid, sugg
-                if st == "placed":
-                    return "route", sid, sugg
-                if st == "ready":
-                    # Confirm selection still matches this ready suggestion (or no refs provided)
-                    if not refs or set(refs) == set(sugg.get("selection_key") or ()):
+                cluster_refs = {str(sugg.get("anchor_ref") or "")} | {str(r) for r in (sugg.get("parts") or [])}
+                cluster_refs.discard("")
+                sel_set = set(refs or ())
+                if not sel_set:
+                    matches_staged = True
+                elif sugg.get("kind") == "multiselect_route":
+                    matches_staged = sel_set == cluster_refs
+                else:
+                    matches_staged = sel_set.issubset(cluster_refs)
+
+                if matches_staged:
+                    if st == "previewed":
+                        return "place", sid, sugg
+                    if st == "placed":
+                        return "route", sid, sugg
+                    if st == "ready" and (not refs or sel_set == set(sugg.get("selection_key") or ())):
                         return "preview", sid, sugg
+                else:
+                    # User switched selection to a different part/cluster -> revert unconfirmed preview & predict fresh!
+                    if st == "previewed":
+                        try:
+                            _, _b = connect()
+                            ghost_tab._restore_preview_poses(_b, sugg)
+                        except Exception:
+                            pass
+                    if sid:
+                        ghost_tab._ACTIVE_GHOST.pop(sid, None)
+                        _tab_preview_before_snaps.pop(sid, None)
 
             # Predict on-the-spot (zero debounce lag; explicit Tab press always ignores prior Esc dismissal!)
             pred = ghost_tab.predict_ghost_suggestion(
@@ -4459,6 +4502,72 @@ async def tab_step_endpoint(request: Request) -> JSONResponse:
         )
 
 
+async def tab_duplicate_endpoint(request: Request) -> JSONResponse:
+    """Explicit `Tab+D` channel duplication: detect isomorphic sibling channels & enter Stage-1 Preview."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+
+    raw_refs = body.get("selected_refs")
+    refs: list[str] | None = (
+        [str(r).strip() for r in raw_refs if str(r or "").strip()] if isinstance(raw_refs, list) else None
+    )
+    _broadcast_event({"type": "tab_status", "busy": True, "action": "duplicate", "message": "Finding sibling channels…"})
+    async with _turn_lock:
+        def _run_dup() -> tuple[dict[str, Any], Any]:
+            import tools.ghost_tab as ghost_tab
+
+            before_snap = None
+            try:
+                before_snap = _capture_board_snapshot()
+            except Exception:
+                before_snap = None
+            res = ghost_tab.duplicate_tab_suggestion(selected_refs=refs)
+            return res, before_snap
+
+        try:
+            res, before_snap = await asyncio.to_thread(_run_dup)
+        except Exception as exc:
+            err_msg = f"KiCad not connected: {exc}" if "IPC" in str(exc) else str(exc)
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "duplicate", "error": err_msg})
+            _broadcast_event({"type": "tab_toast", "message": "KiCad IPC not connected", "is_error": True})
+            return JSONResponse({"ok": False, "stage": "error", "error": err_msg}, status_code=503)
+
+        if not res.get("ok"):
+            err_msg = str(res.get("error") or "Channel duplication failed")
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "duplicate", "error": err_msg})
+            _broadcast_event({"type": "tab_toast", "message": err_msg, "is_error": True})
+            return JSONResponse(res, status_code=400)
+
+        if res.get("stage") == "noop":
+            msg = str(res.get("message") or "No repeatable sibling channel found")
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "noop", "suggestion": None})
+            _broadcast_event({"type": "tab_toast", "message": msg, "is_error": False})
+            return JSONResponse(res)
+
+        sid = str(res.get("suggestion_id") or "")
+        if sid and before_snap is not None and res.get("stage") == "previewed":
+            _tab_preview_before_snaps[sid] = before_snap
+            while len(_tab_preview_before_snaps) > 16:
+                _tab_preview_before_snaps.pop(next(iter(_tab_preview_before_snaps)), None)
+
+        sugg_pub = {
+            "has_suggestion": True,
+            "suggestion_id": sid,
+            "stage": res.get("stage", "previewed"),
+            "kind": res.get("kind", "channel_replication"),
+            "summary": res.get("summary"),
+            "anchor_ref": res.get("anchor_ref"),
+            "parts": res.get("parts") or [],
+            "local_nets": res.get("local_nets") or [],
+        }
+        _broadcast_event({"type": "tab_status", "busy": False, "action": "duplicate", "suggestion": sugg_pub})
+        return JSONResponse(res)
+
+
 async def tab_smart_endpoint(request: Request) -> JSONResponse:
     """Smart Tab (Alt+Tab / ⚡ Smart): single-shot fast LLM cluster layout + collision check -> Stage-1 Preview."""
     try:
@@ -4574,6 +4683,7 @@ app = Starlette(
         Route("/tab/place", tab_place_endpoint, methods=["POST"]),
         Route("/tab/route", tab_route_endpoint, methods=["POST"]),
         Route("/tab/step", tab_step_endpoint, methods=["POST"]),
+        Route("/tab/duplicate", tab_duplicate_endpoint, methods=["POST"]),
         Route("/tab/smart", tab_smart_endpoint, methods=["POST"]),
         Route("/tab/cancel", tab_cancel_endpoint, methods=["POST"]),
     ],

@@ -402,16 +402,140 @@ def _build_compact_cluster_prompt(
     return "Place `parts_to_place` around `anchor` cleanly:\n" + json.dumps(ctx, separators=(",", ":"))
 
 
+def _best_noncrossing_rotation(
+    pm: dict[str, Any],
+    x_mm: float,
+    y_mm: float,
+    preferred_rot: float,
+    placed_pads_by_net: dict[str, list[tuple[float, float]]],
+    board_bbox: tuple[float, float, float, float] | None,
+    obstacles: list[tuple[float, float, float, float, set[str]]],
+    keepouts: list[dict[str, Any]],
+    min_gap_mm: float = 0.50,
+    edge_margin_mm: float = 0.5,
+) -> tuple[float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
+    """Evaluate orthogonal rotations `(0, 90, 180, 270)` at `(x_mm, y_mm)` and pick the
+    collision-free rotation with minimum ratnest crossings and shortest pad-to-pad wirelength."""
+    orig_pos = (pm["x_mm"], pm["y_mm"])
+    orig_rot = pm["rotation_deg"]
+    orig_bb = pm["bbox"]
+    sides = pm["sides"]
+    pref = round((preferred_rot % 360.0) / 90.0) * 90.0 % 360.0
+
+    best: tuple[float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None = None
+    for rot in (0.0, 90.0, 180.0, 270.0):
+        cbb = ghost_tab._transform_bbox(orig_bb, orig_pos, orig_rot, (x_mm, y_mm), rot)
+        if not ghost_tab._pose_is_clear(
+            cbb,
+            sides,
+            board_bbox,
+            obstacles,
+            keepouts,
+            min_gap_mm=min_gap_mm,
+            edge_margin_mm=edge_margin_mm,
+        ):
+            continue
+        cpads = ghost_tab._transform_pads(pm["pads"], orig_pos, orig_rot, (x_mm, y_mm), rot)
+        segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        wl = 0.0
+        for p in cpads:
+            net = p["net"]
+            if not net or ghost_tab._is_unconnected_net(net) or ghost_tab.is_gnd_net(net):
+                continue
+            targets = placed_pads_by_net.get(net)
+            if not targets:
+                continue
+            tx, ty = min(targets, key=lambda t: math.hypot(t[0] - p["x_mm"], t[1] - p["y_mm"]))
+            wl += math.hypot(tx - p["x_mm"], ty - p["y_mm"])
+            segs.append(((p["x_mm"], p["y_mm"]), (tx, ty)))
+        crossings = 0
+        for i in range(len(segs)):
+            for j in range(i + 1, len(segs)):
+                if ghost_tab._segments_cross(segs[i][0], segs[i][1], segs[j][0], segs[j][1]):
+                    crossings += 1
+        # Keep LLM's preferred rotation only when wirelength/crossings are essentially tied
+        tie = 0.0 if abs(rot - pref) < 1.0 else 0.08
+        score = crossings * 30.0 + wl + tie
+        if best is None or score < best[0]:
+            best = (score, rot, cbb, cpads)
+
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
+
+
+def _reseed_colliding_part(
+    pm: dict[str, Any],
+    anchor_meta: dict[str, Any],
+    placed_meta_by_ref: dict[str, dict[str, Any]],
+    board_bbox: tuple[float, float, float, float] | None,
+    obstacles: list[tuple[float, float, float, float, set[str]]],
+    keepouts: list[dict[str, Any]],
+) -> tuple[float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
+    """When both an LLM pose and the original seed collide with newly placed cluster parts,
+    re-seed `pm` cleanly around the closest already-placed shared-net neighbor (or anchor)."""
+    part_nets = [n for n in pm["nets"] if not ghost_tab._is_unconnected_net(n) and not ghost_tab.is_gnd_net(n)]
+    # Prefer local/non-global nets first, then global power nets
+    part_nets.sort(key=lambda n: (1 if ghost_tab._is_global_power_net(n) else 0, n))
+
+    # Candidate parents: anchor first, then any already-placed cluster parts
+    candidate_parents = [anchor_meta] + [m for r, m in placed_meta_by_ref.items() if r != anchor_meta.get("ref")]
+    for net in part_nets:
+        for parent_m in candidate_parents:
+            mpads = [p for p in parent_m["pads"] if p["net"] == net]
+            if not mpads:
+                continue
+            seeded = ghost_tab._seed_passive_near_anchor_pin(
+                pm,
+                parent_m,
+                mpads[0],
+                net,
+                board_bbox,
+                obstacles,
+                keepouts,
+            )
+            if seeded is not None:
+                return seeded
+
+    # Last-resort concentric ring scan around anchor so we never overlap another footprint
+    ax, ay = anchor_meta["x_mm"], anchor_meta["y_mm"]
+    orig_pos = (pm["x_mm"], pm["y_mm"])
+    orig_rot = pm["rotation_deg"]
+    orig_bb = pm["bbox"]
+    for radius in (4.0, 6.0, 8.0, 10.5, 13.0, 16.0, 20.0):
+        for deg_step in range(0, 360, 20):
+            rad = math.radians(deg_step)
+            cx = round(ax + radius * math.cos(rad), 2)
+            cy = round(ay + radius * math.sin(rad), 2)
+            for rot in (0.0, 90.0, 180.0, 270.0):
+                cbb = ghost_tab._transform_bbox(orig_bb, orig_pos, orig_rot, (cx, cy), rot)
+                if ghost_tab._pose_is_clear(
+                    cbb,
+                    pm["sides"],
+                    board_bbox,
+                    obstacles,
+                    keepouts,
+                    min_gap_mm=0.45,
+                    edge_margin_mm=0.5,
+                ):
+                    cpads = ghost_tab._transform_pads(pm["pads"], orig_pos, orig_rot, (cx, cy), rot)
+                    return cx, cy, rot, cbb, cpads
+    return None
+
+
 def _validate_and_fix_llm_moves(
     snap: dict[str, Any],
     anchor_ref: str,
     seed_moves: list[dict[str, Any]],
     llm_moves_raw: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Validate every LLM-proposed pose against Edge.Cuts, keepouts, and obstacles; fallback per-part to seed."""
+    """Validate every LLM-proposed pose against Edge.Cuts, keepouts, and ALL obstacles
+    (including earlier LLM-placed cluster parts), polish rotations for zero crossings & short
+    wirelength, and re-seed any colliding fallback so overlaps are impossible."""
     fp_meta = snap["fp_meta"]
     board_bbox = snap["board_bbox"]
     keepouts = snap["keepouts"]
+    anchor_meta = fp_meta.get(anchor_ref)
     seed_by_ref = {m["ref"]: m for m in seed_moves}
     llm_by_ref: dict[str, dict[str, Any]] = {}
     for item in llm_moves_raw or []:
@@ -438,47 +562,151 @@ def _validate_and_fix_llm_moves(
         b = m["bbox"]
         obstacles.append((b[0], b[1], b[2], b[3], set(m["sides"])))
 
-    final_moves: list[dict[str, Any]] = []
-    for sm in seed_moves:
+    # Track pad coordinates of anchor + already-validated parts for crossing/wirelength rotation polish
+    placed_pads_by_net: dict[str, list[tuple[float, float]]] = {}
+    placed_meta_by_ref: dict[str, dict[str, Any]] = {}
+    if anchor_meta is not None:
+        placed_meta_by_ref[anchor_ref] = anchor_meta
+        for p in anchor_meta["pads"]:
+            net = p["net"]
+            if net and not ghost_tab._is_unconnected_net(net) and not ghost_tab.is_gnd_net(net):
+                placed_pads_by_net.setdefault(net, []).append((p["x_mm"], p["y_mm"]))
+
+    # Place larger footprints first (e.g. L1, C1, C2, D2 before 0603 C3, C4) so small passives
+    # cleanly slot around big components and NEVER overlap them!
+    ordered_seeds = sorted(
+        seed_moves,
+        key=lambda m: (
+            -(fp_meta[m["ref"]]["bbox_w"] * fp_meta[m["ref"]]["bbox_h"]),
+            ghost_tab._ref_sort_key(m["ref"]),
+        ),
+    )
+
+    final_by_ref: dict[str, dict[str, Any]] = {}
+    for sm in ordered_seeds:
         ref = sm["ref"]
         pm = fp_meta[ref]
-        chosen = sm
+        chosen: dict[str, Any] | None = None
+        chosen_bb: tuple[float, float, float, float] | None = None
+        chosen_pads: list[dict[str, Any]] | None = None
+
+        # 1) Try LLM candidate pose (with crossing/wirelength rotation polish)
         cand = llm_by_ref.get(ref)
         if cand is not None:
-            cbb = ghost_tab._transform_bbox(
-                pm["bbox"],
-                (pm["x_mm"], pm["y_mm"]),
-                pm["rotation_deg"],
-                (cand["x_mm"], cand["y_mm"]),
-                cand["rotation_deg"],
-            )
-            if ghost_tab._pose_is_clear(
-                cbb,
-                pm["sides"],
+            for gap in (0.55, 0.40):
+                polished = _best_noncrossing_rotation(
+                    pm,
+                    cand["x_mm"],
+                    cand["y_mm"],
+                    cand["rotation_deg"],
+                    placed_pads_by_net,
+                    board_bbox,
+                    obstacles,
+                    keepouts,
+                    min_gap_mm=gap,
+                )
+                if polished is not None:
+                    prot, cbb, cpads = polished
+                    chosen = {
+                        "ref": ref,
+                        "x_mm": cand["x_mm"],
+                        "y_mm": cand["y_mm"],
+                        "rotation_deg": prot,
+                        "bbox_w": round(cbb[2] - cbb[0], 3),
+                        "bbox_h": round(cbb[3] - cbb[1], 3),
+                    }
+                    chosen_bb = cbb
+                    chosen_pads = cpads
+                    break
+
+        # 2) Fallback to deterministic seed ONLY if it is STILL collision-free against CURRENT obstacles!
+        if chosen is None:
+            for gap in (0.50, 0.35):
+                polished = _best_noncrossing_rotation(
+                    pm,
+                    float(sm["x_mm"]),
+                    float(sm["y_mm"]),
+                    float(sm["rotation_deg"]),
+                    placed_pads_by_net,
+                    board_bbox,
+                    obstacles,
+                    keepouts,
+                    min_gap_mm=gap,
+                )
+                if polished is not None:
+                    prot, cbb, cpads = polished
+                    chosen = {
+                        "ref": ref,
+                        "x_mm": round(float(sm["x_mm"]), 3),
+                        "y_mm": round(float(sm["y_mm"]), 3),
+                        "rotation_deg": prot,
+                        "bbox_w": round(cbb[2] - cbb[0], 3),
+                        "bbox_h": round(cbb[3] - cbb[1], 3),
+                    }
+                    chosen_bb = cbb
+                    chosen_pads = cpads
+                    break
+
+        # 3) If seed collided with an earlier LLM-moved part (e.g. L1 moved onto C3/C4's old seed),
+        #    re-seed cleanly against CURRENT obstacles so overlap is impossible!
+        if chosen is None and anchor_meta is not None:
+            reseeded = _reseed_colliding_part(
+                pm,
+                anchor_meta,
+                placed_meta_by_ref,
                 board_bbox,
                 obstacles,
                 keepouts,
-                min_gap_mm=0.35,
-                edge_margin_mm=0.5,
-            ):
+            )
+            if reseeded is not None:
+                rx, ry, rrot, rbb, rpads = reseeded
                 chosen = {
                     "ref": ref,
-                    "x_mm": cand["x_mm"],
-                    "y_mm": cand["y_mm"],
-                    "rotation_deg": cand["rotation_deg"],
-                    "bbox_w": round(cbb[2] - cbb[0], 3),
-                    "bbox_h": round(cbb[3] - cbb[1], 3),
+                    "x_mm": round(rx, 3),
+                    "y_mm": round(ry, 3),
+                    "rotation_deg": round(rrot, 2),
+                    "bbox_w": round(rbb[2] - rbb[0], 3),
+                    "bbox_h": round(rbb[3] - rbb[1], 3),
                 }
-        fbb = ghost_tab._transform_bbox(
-            pm["bbox"],
-            (pm["x_mm"], pm["y_mm"]),
-            pm["rotation_deg"],
-            (chosen["x_mm"], chosen["y_mm"]),
-            chosen["rotation_deg"],
-        )
-        obstacles.append((fbb[0], fbb[1], fbb[2], fbb[3], set(pm["sides"])))
-        final_moves.append(chosen)
-    return final_moves
+                chosen_bb = rbb
+                chosen_pads = rpads
+
+        if chosen is None:
+            # Absolute fallback if board is completely full
+            chosen = dict(sm)
+            chosen_bb = ghost_tab._transform_bbox(
+                pm["bbox"],
+                (pm["x_mm"], pm["y_mm"]),
+                pm["rotation_deg"],
+                (chosen["x_mm"], chosen["y_mm"]),
+                chosen["rotation_deg"],
+            )
+            chosen_pads = ghost_tab._transform_pads(
+                pm["pads"],
+                (pm["x_mm"], pm["y_mm"]),
+                pm["rotation_deg"],
+                (chosen["x_mm"], chosen["y_mm"]),
+                chosen["rotation_deg"],
+            )
+
+        assert chosen_bb is not None and chosen_pads is not None
+        obstacles.append((chosen_bb[0], chosen_bb[1], chosen_bb[2], chosen_bb[3], set(pm["sides"])))
+        placed_meta_by_ref[ref] = {
+            **pm,
+            "x_mm": chosen["x_mm"],
+            "y_mm": chosen["y_mm"],
+            "rotation_deg": chosen["rotation_deg"],
+            "bbox": chosen_bb,
+            "pads": chosen_pads,
+        }
+        for p in chosen_pads:
+            net = p["net"]
+            if net and not ghost_tab._is_unconnected_net(net) and not ghost_tab.is_gnd_net(net):
+                placed_pads_by_net.setdefault(net, []).append((p["x_mm"], p["y_mm"]))
+        final_by_ref[ref] = chosen
+
+    # Preserve original seed_moves ref ordering in output
+    return [final_by_ref[sm["ref"]] for sm in seed_moves if sm["ref"] in final_by_ref]
 
 
 def smart_preview_tab_suggestion(

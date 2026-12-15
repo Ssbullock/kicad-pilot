@@ -556,6 +556,7 @@ _CODE_WATCH_FILES = (
     "ui.html",
     "agent_runner.py",
     os.path.join("tools", "ghost_tab.py"),
+    os.path.join("tools", "smart_tab.py"),
 )
 
 
@@ -1420,16 +1421,38 @@ class AIChatWebPanel(wx.Panel):
                 if code == wx.WXK_TAB and not evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown() and not is_ctrl:
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
+                    d_held = False
                     space_held = False
                     try:
+                        d_held = bool(wx.GetKeyState(ord("D")))
                         space_held = bool(wx.GetKeyState(wx.WXK_SPACE))
                     except Exception:
+                        d_held = False
                         space_held = False
-                    if space_held:
+                    if d_held:
+                        self._run_duplicate_tab(live_refs)
+                    elif space_held:
                         self._run_smart_tab(live_refs)
                     else:
                         self._accept_active_ghost(live_refs)
                     return
+                if (
+                    code in (ord("D"), ord("d"))
+                    and not evt.CmdDown()
+                    and not evt.ShiftDown()
+                    and not evt.AltDown()
+                    and not is_ctrl
+                ):
+                    tab_held = False
+                    try:
+                        tab_held = bool(wx.GetKeyState(wx.WXK_TAB))
+                    except Exception:
+                        tab_held = False
+                    if tab_held:
+                        self._last_char_hook_key = (code, now_ts)
+                        live_refs = _get_live_selected_refs()
+                        self._run_duplicate_tab(live_refs)
+                        return
                 is_cmd_dot = code == ord(".") and evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown()
                 if is_cmd_dot:
                     self._last_char_hook_key = (code, now_ts)
@@ -1500,9 +1523,19 @@ class AIChatWebPanel(wx.Panel):
         if self._tab_busy:
             return
         ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
+        refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
+        if ghost and refs:
+            cluster_refs = {str(ghost.get("anchor_ref") or "")} | {str(r) for r in (ghost.get("parts") or [])}
+            cluster_refs.discard("")
+            sel_set = set(refs)
+            if ghost.get("kind") == "multiselect_route":
+                matches = sel_set == cluster_refs
+            else:
+                matches = sel_set.issubset(cluster_refs)
+            if not matches:
+                ghost = None
         sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
         stage = str(ghost.get("stage") or "auto") if ghost else "auto"
-        refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
         anchor = str((ghost or {}).get("anchor_ref") or (refs[0] if refs else ""))
         parts_n = len((ghost or {}).get("parts") or [])
         nets_n = len((ghost or {}).get("local_nets") or [])
@@ -1582,6 +1615,54 @@ class AIChatWebPanel(wx.Panel):
                 rn = len(data.get("routed_nets") or [])
                 status = f"KiCad Pilot: Routed {rn} nets" if (endpoint == "/tab/route" or data.get("action") == "route") else "KiCad Pilot: Placement complete"
                 wx.CallAfter(self._set_kicad_status, status)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_duplicate_tab(self, selected_refs: list[str] | None = None) -> None:
+        """Trigger Tab+D channel duplication preview via POST /tab/duplicate."""
+        if self._tab_busy:
+            return
+        refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
+        anchor = refs[0] if refs else ""
+        busy_msg = f"Finding sibling channels{(' for ' + anchor) if anchor else ''}…"
+        self._tab_busy = True
+        wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
+        wx.CallAfter(self._push_ghost_to_webview, {"processing": True, "message": busy_msg})
+
+        def _worker():
+            try:
+                data = _post_json_response(
+                    "/tab/duplicate",
+                    {"selected_refs": refs or None},
+                    timeout=10.0,
+                )
+            finally:
+                self._tab_busy = False
+            if self._destroyed or _app_exiting:
+                return
+            if not isinstance(data, dict) or not data.get("ok"):
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+                wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Channel duplication unavailable")
+                return
+            if data.get("stage") == "noop":
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {data.get('message') or 'No repeatable sibling channel'}")
+                return
+            nxt = {
+                "has_suggestion": True,
+                "suggestion_id": data.get("suggestion_id"),
+                "stage": data.get("stage") or "previewed",
+                "kind": data.get("kind") or "channel_replication",
+                "anchor_ref": data.get("anchor_ref") or anchor,
+                "summary": data.get("summary") or "",
+                "parts": data.get("parts") or [],
+                "local_nets": data.get("local_nets") or [],
+            }
+            self._active_ghost = nxt
+            wx.CallAfter(self._push_ghost_to_webview, nxt)
+            wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Channel duplicate preview ready — Tab to place, Esc to cancel")
 
         threading.Thread(target=_worker, daemon=True).start()
 

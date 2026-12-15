@@ -1200,3 +1200,129 @@ def test_multiselect_routes_selected_components_and_diff_pairs_first(monkeypatch
     assert dp_calls == [["/USB*"]]
     assert se_calls == []
     assert set(rt["routed_nets"]) == {"/USB+", "/USB-"}
+
+
+def test_smart_tab_prevents_overlap_when_llm_moves_big_part_onto_seed_spot() -> None:
+    """Regression test: when Smart LLM moves L1 onto C3/C4's old seed position, C3/C4 are cleanly re-seeded with zero overlap."""
+    from tools import smart_tab
+
+    board = _MockBoard(width_mm=90.0, height_mm=80.0)
+    u1, u1_bb = _make_fp(
+        "U1",
+        "LM2596",
+        45.0,
+        28.0,
+        [("1", -3.0, 4.0, "+12V"), ("2", -1.0, 4.0, "SW"), ("3", 1.0, 4.0, "GND"), ("4", 3.0, 4.0, "+5V")],
+        w_mm=10.0,
+        h_mm=10.0,
+        locked=True,
+    )
+    l1, l1_bb = _make_fp("L1", "33uH", 120.0, 20.0, [("1", -4.0, 0.0, "SW"), ("2", 4.0, 0.0, "+5V")], w_mm=10.0, h_mm=10.0)
+    c3, c3_bb = _make_fp("C3", "100nF", 120.0, 35.0, [("1", -0.8, 0.0, "+12V"), ("2", 0.8, 0.0, "GND")], w_mm=2.2, h_mm=1.4)
+    c4, c4_bb = _make_fp("C4", "100nF", 120.0, 40.0, [("1", -0.8, 0.0, "+12V"), ("2", 0.8, 0.0, "GND")], w_mm=2.2, h_mm=1.4)
+    board.add_fp(u1, u1_bb)
+    board.add_fp(l1, l1_bb)
+    board.add_fp(c3, c3_bb)
+    board.add_fp(c4, c4_bb)
+
+    snap = ghost_tab._extract_board_snapshot(board)
+    seed_moves = [
+        {"ref": "C3", "x_mm": 43.0, "y_mm": 40.0, "rotation_deg": 0.0, "bbox_w": 2.2, "bbox_h": 1.4},
+        {"ref": "C4", "x_mm": 43.0, "y_mm": 42.5, "rotation_deg": 0.0, "bbox_w": 2.2, "bbox_h": 1.4},
+        {"ref": "L1", "x_mm": 52.0, "y_mm": 46.0, "rotation_deg": 0.0, "bbox_w": 10.0, "bbox_h": 10.0},
+    ]
+    # Simulate the exact LLM response that caused Screenshot 2: LLM moves L1 right onto (45, 42) overlapping C3 & C4's old seeds,
+    # and proposes invalid/colliding spots for C3 & C4!
+    llm_raw = [
+        {"ref": "L1", "x_mm": 45.0, "y_mm": 42.0, "rotation_deg": 0.0},
+        {"ref": "C3", "x_mm": 44.0, "y_mm": 41.0, "rotation_deg": 0.0},
+        {"ref": "C4", "x_mm": 44.0, "y_mm": 42.0, "rotation_deg": 0.0},
+    ]
+    final = smart_tab._validate_and_fix_llm_moves(snap, "U1", seed_moves, llm_raw)
+    assert len(final) == 3
+
+    # Verify pairwise ZERO overlap across U1, L1, C3, C4!
+    boxes: dict[str, tuple[float, float, float, float]] = {"U1": snap["fp_meta"]["U1"]["bbox"]}
+    for m in final:
+        pm = snap["fp_meta"][m["ref"]]
+        boxes[m["ref"]] = ghost_tab._transform_bbox(
+            pm["bbox"], (pm["x_mm"], pm["y_mm"]), pm["rotation_deg"], (m["x_mm"], m["y_mm"]), m["rotation_deg"]
+        )
+    names = list(boxes.keys())
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            a, b = boxes[names[i]], boxes[names[j]]
+            overlap_x = min(a[2], b[2]) - max(a[0], b[0])
+            overlap_y = min(a[3], b[3]) - max(a[1], b[1])
+            assert not (overlap_x > 0 and overlap_y > 0), f"Overlap between {names[i]} {a} and {names[j]} {b}!"
+
+
+def test_smart_tab_polishes_flipped_diode_rotation_to_zero_crossings() -> None:
+    """When LLM proposes a 180-deg backwards diode next to a 2-pin connector, Smart Tab flips it to zero crossings."""
+    from tools import smart_tab
+
+    board = _MockBoard(width_mm=80.0, height_mm=60.0)
+    j4, j4_bb = _make_fp(
+        "J4",
+        "PUMP_2",
+        20.0,
+        30.0,
+        [("1", 0.0, 2.0, "+12V"), ("2", 0.0, -2.0, "DRAIN_2")],
+        w_mm=5.0,
+        h_mm=7.0,
+        locked=True,
+    )
+    # D6 at rot=0 has pad 1 (+12V) at y=-1.8 (top) and pad 2 (DRAIN_2) at y=+1.8 (bottom) -> CROSSED relative to J4!
+    # At rot=180 pad 1 (+12V) is at y=+1.8 (bottom) and pad 2 (DRAIN_2) is at y=-1.8 (top) -> ZERO CROSSINGS!
+    d6, d6_bb = _make_fp(
+        "D6",
+        "SS34",
+        95.0,
+        30.0,
+        [("1", 0.0, -1.8, "+12V"), ("2", 0.0, 1.8, "DRAIN_2")],
+        w_mm=2.8,
+        h_mm=5.0,
+    )
+    board.add_fp(j4, j4_bb)
+    board.add_fp(d6, d6_bb)
+    snap = ghost_tab._extract_board_snapshot(board)
+    seed_moves = [{"ref": "D6", "x_mm": 27.0, "y_mm": 30.0, "rotation_deg": 0.0, "bbox_w": 2.8, "bbox_h": 5.0}]
+    llm_raw = [{"ref": "D6", "x_mm": 27.0, "y_mm": 30.0, "rotation_deg": 0.0}]  # backwards!
+    final = smart_tab._validate_and_fix_llm_moves(snap, "J4", seed_moves, llm_raw)
+    assert final[0]["rotation_deg"] == 180.0
+
+
+def test_duplicate_tab_suggestion_and_layer_aware_single_part_routing() -> None:
+    """Tab+D explicitly previews channel replication; layer-aware connectivity prevents B.Cu track false positives."""
+    board = _build_three_channel_board(route_ch1=True)
+    ghost_tab.reset_ghost_state()
+    dup = ghost_tab.duplicate_tab_suggestion(selected_refs=["J3"], board=board)
+    assert dup["ok"] is True
+    assert dup["stage"] == "previewed"
+    assert dup["kind"] == "channel_replication"
+    assert set(dup["parts"]) == {"J4", "Q2", "D6", "R8", "J5", "Q3", "D7", "R9"}
+
+    # Layer-aware connectivity: B.Cu track passing right under an F.Cu SMD pad does NOT connect it without a via!
+    pads_fcu = [(10.0, 10.0, 0.4, False, "F.Cu"), (20.0, 10.0, 0.4, False, "F.Cu")]
+    bcu_track = [{"sx": 10.0, "sy": 10.0, "ex": 20.0, "ey": 10.0, "width_mm": 0.25, "layer": "B.Cu"}]
+    fcu_track = [{"sx": 10.0, "sy": 10.0, "ex": 20.0, "ey": 10.0, "width_mm": 0.25, "layer": "F.Cu"}]
+    assert ghost_tab._cluster_net_is_fully_routed(pads_fcu, bcu_track) is False
+    assert ghost_tab._cluster_net_is_fully_routed(pads_fcu, fcu_track) is True
+    # With vias at both ends, B.Cu track DOES connect them!
+    assert ghost_tab._cluster_net_is_fully_routed(pads_fcu, bcu_track, [(10.0, 10.0, 0.35), (20.0, 10.0, 0.35)]) is True
+
+    # Selecting a single placed decap (C1 on +12V/GND) near U1 detects unrouted +12V!
+    b2 = _MockBoard(width_mm=80.0, height_mm=60.0)
+    u1, u1_bb = _make_fp("U1", "LM2596", 30.0, 30.0, [("1", -2.0, 0.0, "+12V"), ("2", 2.0, 0.0, "GND")], locked=True)
+    c1, c1_bb = _make_fp("C1", "10uF", 22.0, 30.0, [("1", 1.0, 0.0, "+12V"), ("2", -1.0, 0.0, "GND")])
+    # Add 3 more +12V parts to make +12V a wide power rail
+    for idx in range(2, 5):
+        p, pbb = _make_fp(f"C{idx}", "100nF", 50.0 + idx * 4, 20.0, [("1", 0.0, 0.0, "+12V"), ("2", 0.0, 1.5, "GND")])
+        b2.add_fp(p, pbb)
+    b2.add_fp(u1, u1_bb)
+    b2.add_fp(c1, c1_bb)
+    ghost_tab.reset_ghost_state()
+    r_c1 = ghost_tab.predict_ghost_suggestion(selected_refs=["C1"], board=b2, draw_overlay=False)
+    assert r_c1["has_suggestion"] is True
+    assert r_c1["stage"] == "placed"
+    assert "+12V" in r_c1["local_nets"]

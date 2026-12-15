@@ -489,8 +489,9 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
             "fp_obj": fp,
         }
 
-    # 4) Tracks & pad-touch index
+    # 4) Tracks, vias & pad-touch index
     tracks_by_net: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    vias_by_net: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
     try:
         tracks = list(board.get_tracks() or [])
     except Exception:
@@ -504,7 +505,12 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
             ex, ey = float(to_mm(tr.end.x)), float(to_mm(tr.end.y))
             width_mm = float(to_mm(tr.width)) if getattr(tr, "width", None) else 0.25
             lid = int(getattr(tr, "layer", BoardLayer.BL_F_Cu))
-            lname = "B.Cu" if lid == int(BoardLayer.BL_B_Cu) else "F.Cu"
+            if lid == int(BoardLayer.BL_B_Cu):
+                lname = "B.Cu"
+            elif lid == int(BoardLayer.BL_F_Cu):
+                lname = "F.Cu"
+            else:
+                lname = f"L{lid}"
             tracks_by_net[net_name].append(
                 {
                     "net": net_name,
@@ -519,16 +525,35 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
         except Exception:
             continue
 
+    try:
+        vias = list(board.get_vias() or [])
+    except Exception:
+        vias = []
+    for v in vias:
+        try:
+            net_name = str(getattr(getattr(v, "net", None), "name", "") or "").strip()
+            if not net_name:
+                continue
+            vx, vy = float(to_mm(v.position.x)), float(to_mm(v.position.y))
+            vd = float(to_mm(v.diameter)) * 0.5 if getattr(v, "diameter", None) else 0.35
+            vias_by_net[net_name].append((vx, vy, max(vd, 0.25)))
+        except Exception:
+            continue
+
     routed_pad_count: dict[str, int] = {}
     for ref, m in fp_meta.items():
         touched = 0
+        fp_layer = m["layer"]
         for p in m["pads"]:
             net = p["net"]
             if not net or net not in tracks_by_net:
                 continue
             px, py, pr = p["x_mm"], p["y_mm"], p["radius_mm"]
-            tol = pr + 0.45
+            is_pth = bool(p.get("is_pth", False))
             for tr in tracks_by_net[net]:
+                if not is_pth and tr.get("layer") and tr["layer"] != fp_layer:
+                    continue
+                tol = pr + 0.15 + 0.5 * float(tr.get("width_mm") or 0.2)
                 if _pt_seg_dist(px, py, tr["sx"], tr["sy"], tr["ex"], tr["ey"]) <= tol:
                     touched += 1
                     break
@@ -540,6 +565,7 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
         "fp_meta": fp_meta,
         "net_to_refs": net_to_refs,
         "tracks_by_net": tracks_by_net,
+        "vias_by_net": vias_by_net,
         "routed_pad_count": routed_pad_count,
     }
 
@@ -1269,10 +1295,12 @@ def _seed_passive_near_anchor_pin(
 
                 avg_pad_d = (total_pad_d / len(airwires)) if airwires else math.hypot(cx - tx, cy - ty)
 
-                # Multi-pin diff-pair / signal crossing & facing orientation check!
+                # Multi-pin diff-pair / signal crossing & straight-line alignment check!
                 crossing_penalty = 0.0
+                bend_penalty = 0.0
                 for i in range(len(airwires)):
                     p1, p2 = airwires[i]
+                    bend_penalty += 0.35 * min(abs(p1[0] - p2[0]), abs(p1[1] - p2[1]))
                     if _seg_intersects_box(p1[0], p1[1], p2[0], p2[1], inner_ab):
                         crossing_penalty += 15.0
                     for op in other_anchor_pads:
@@ -1281,7 +1309,7 @@ def _seed_passive_near_anchor_pin(
                     for j in range(i + 1, len(airwires)):
                         q1, q2 = airwires[j]
                         if _segments_cross(p1, p2, q1, q2):
-                            crossing_penalty += 10.0
+                            crossing_penalty += 25.0
 
                 # Reward matching pads facing INWARD toward anchor, and output pads facing OUTWARD!
                 other_pads = [p for p in cand_pads if p["net"] not in shared_net_set and not is_gnd_net(p["net"])]
@@ -1324,7 +1352,7 @@ def _seed_passive_near_anchor_pin(
                 center_d = math.hypot(cx - tx, cy - ty)
                 out_dot = (cx - ax) * (tx - ax) + (cy - ay) * (ty - ay)
                 side_bonus = -0.5 if out_dot > 0 else 0.5
-                score = avg_pad_d + 0.25 * center_d + facing_penalty + crossing_penalty + side_bonus + dest_bonus
+                score = avg_pad_d + 0.25 * center_d + bend_penalty + facing_penalty + crossing_penalty + side_bonus + dest_bonus
                 if best is None or score < best[0]:
                     best = (score, cx, cy, rot, cand_bb, cand_pads)
             # Only early-exit for simple 1-shared-net parts when already tight & crossing-free
@@ -1611,15 +1639,17 @@ def _detect_passive_autocomplete(
     # If every support part is ALREADY placed on-board nearby and properly oriented,
     # skip micro-nudging placement so Detector C jumps straight to Routing when unrouted nets exist!
     if not any_offboard and not any_far and not any_backtracked:
+        vias_by_net = snap.get("vias_by_net") or {}
         if any(
             not _cluster_net_is_fully_routed(
                 [
-                    (p["x_mm"], p["y_mm"], p["radius_mm"])
+                    (p["x_mm"], p["y_mm"], p["radius_mm"], bool(p.get("is_pth", False)), fp_meta[cref]["layer"])
                     for cref in ({anchor_ref} | cand_refs)
                     for p in fp_meta[cref]["pads"]
                     if p["net"] == net
                 ],
                 snap["tracks_by_net"].get(net, []),
+                vias_by_net.get(net, []),
             )
             for net in anchor_pads_by_net
             if sum(1 for cref in ({anchor_ref} | cand_refs) if net in fp_meta[cref]["nets"]) >= 2
@@ -1941,18 +1971,24 @@ def _detect_passive_autocomplete(
 
 
 def _cluster_net_is_fully_routed(
-    pads_xyr: list[tuple[float, float, float]],
+    pads_xyr: list[tuple[Any, ...]],
     tracks: list[dict[str, Any]],
+    vias: list[tuple[float, float, float]] | None = None,
 ) -> bool:
-    """Fast Union-Find connectivity check: True iff all `pads_xyr` are joined by `tracks`."""
+    """Fast layer-aware Union-Find connectivity check: True iff all pads are joined by `tracks` + `vias`.
+
+    Each entry in `pads_xyr` may be `(x, y, radius)` (legacy) or `(x, y, radius, is_pth, layer_name)`.
+    """
     n_pads = len(pads_xyr)
     if n_pads <= 1:
         return True
     if not tracks:
         return False
 
+    via_list = list(vias or ())
     n_tr = len(tracks)
-    total = n_pads + n_tr
+    n_v = len(via_list)
+    total = n_pads + n_tr + n_v
     parent = list(range(total))
 
     def _find(x: int) -> int:
@@ -1966,25 +2002,46 @@ def _cluster_net_is_fully_routed(
         if ra != rb:
             parent[ra] = rb
 
-    # Connect pads to touching tracks
-    for pi, (px, py, pr) in enumerate(pads_xyr):
-        tol = pr + 0.45
+    # Connect pads to touching tracks on a compatible copper layer
+    for pi, pentry in enumerate(pads_xyr):
+        px, py, pr = float(pentry[0]), float(pentry[1]), float(pentry[2])
+        is_pth = bool(pentry[3]) if len(pentry) >= 4 else True
+        pad_layer = str(pentry[4]) if len(pentry) >= 5 and pentry[4] else ""
         for ti, tr in enumerate(tracks):
+            tr_layer = str(tr.get("layer") or "")
+            if not is_pth and pad_layer and tr_layer and tr_layer != pad_layer:
+                continue
+            tol = pr + 0.15 + 0.5 * float(tr.get("width_mm") or 0.2)
             if _pt_seg_dist(px, py, tr["sx"], tr["sy"], tr["ex"], tr["ey"]) <= tol:
                 _union(pi, n_pads + ti)
+        # Direct pad-to-via contact (e.g. via-in-pad or close pad/via)
+        for vi, (vx, vy, vr) in enumerate(via_list):
+            if math.hypot(px - vx, py - vy) <= pr + vr + 0.12:
+                _union(pi, n_pads + n_tr + vi)
 
-    # Connect tracks that share endpoints or intersect (within 0.35 mm)
+    # Connect tracks to touching vias (bridges F.Cu <-> B.Cu / inner layers!)
+    for vi, (vx, vy, vr) in enumerate(via_list):
+        for ti, tr in enumerate(tracks):
+            tol = vr + 0.15 + 0.5 * float(tr.get("width_mm") or 0.2)
+            if _pt_seg_dist(vx, vy, tr["sx"], tr["sy"], tr["ex"], tr["ey"]) <= tol:
+                _union(n_pads + ti, n_pads + n_tr + vi)
+
+    # Connect same-layer tracks that share endpoints or intersect (within 0.22 mm)
     for i in range(n_tr):
         ti = tracks[i]
+        li = str(ti.get("layer") or "")
         for j in range(i + 1, n_tr):
             tj = tracks[j]
+            lj = str(tj.get("layer") or "")
+            if li and lj and li != lj:
+                continue
             if (
-                math.hypot(ti["sx"] - tj["sx"], ti["sy"] - tj["sy"]) <= 0.35
-                or math.hypot(ti["sx"] - tj["ex"], ti["sy"] - tj["ey"]) <= 0.35
-                or math.hypot(ti["ex"] - tj["sx"], ti["ey"] - tj["sy"]) <= 0.35
-                or math.hypot(ti["ex"] - tj["ex"], ti["ey"] - tj["ey"]) <= 0.35
-                or _pt_seg_dist(ti["sx"], ti["sy"], tj["sx"], tj["sy"], tj["ex"], tj["ey"]) <= 0.3
-                or _pt_seg_dist(ti["ex"], ti["ey"], tj["sx"], tj["sy"], tj["ex"], tj["ey"]) <= 0.3
+                math.hypot(ti["sx"] - tj["sx"], ti["sy"] - tj["sy"]) <= 0.22
+                or math.hypot(ti["sx"] - tj["ex"], ti["sy"] - tj["ey"]) <= 0.22
+                or math.hypot(ti["ex"] - tj["sx"], ti["ey"] - tj["sy"]) <= 0.22
+                or math.hypot(ti["ex"] - tj["ex"], ti["ey"] - tj["ey"]) <= 0.22
+                or _pt_seg_dist(ti["sx"], ti["sy"], tj["sx"], tj["sy"], tj["ex"], tj["ey"]) <= 0.20
+                or _pt_seg_dist(ti["ex"], ti["ey"], tj["sx"], tj["sy"], tj["ex"], tj["ey"]) <= 0.20
             ):
                 _union(n_pads + i, n_pads + j)
 
@@ -2029,13 +2086,15 @@ def _detect_multiselect_route_ready(
     anchor_ref = sel_onboard[0]
     ax, ay = fp_meta[anchor_ref]["x_mm"], fp_meta[anchor_ref]["y_mm"]
 
-    net_pads_map: dict[str, list[tuple[str, float, float, float]]] = defaultdict(list)
+    net_pads_map: dict[str, list[tuple[str, float, float, float, bool, str]]] = defaultdict(list)
+    vias_by_net = snap.get("vias_by_net") or {}
     for cref in sel_onboard:
+        flayer = fp_meta[cref]["layer"]
         for p in fp_meta[cref]["pads"]:
             pn = p["net"]
             if _is_unconnected_net(pn) or is_gnd_net(pn):
                 continue
-            net_pads_map[pn].append((cref, p["x_mm"], p["y_mm"], p["radius_mm"]))
+            net_pads_map[pn].append((cref, p["x_mm"], p["y_mm"], p["radius_mm"], bool(p.get("is_pth", False)), flayer))
 
     unrouted_nets: list[str] = []
     for net in sorted(net_pads_map.keys()):
@@ -2043,8 +2102,8 @@ def _detect_multiselect_route_ready(
         refs_here = {e[0] for e in entries}
         if len(refs_here) < 2:
             continue
-        pads_xyr = [(e[1], e[2], e[3]) for e in entries]
-        if not _cluster_net_is_fully_routed(pads_xyr, tracks_by_net.get(net, [])):
+        pads_xyr = [(e[1], e[2], e[3], e[4], e[5]) for e in entries]
+        if not _cluster_net_is_fully_routed(pads_xyr, tracks_by_net.get(net, []), vias_by_net.get(net, [])):
             unrouted_nets.append(net)
 
     if not unrouted_nets:
@@ -2110,8 +2169,13 @@ def _detect_cluster_route_ready(
                     continue
                 dist = math.hypot(nm["x_mm"] - ax, nm["y_mm"] - ay)
                 if is_wide:
-                    # Only include nearby support passives/decaps on wide power rails (within 22 mm)
-                    if dist <= 22.0 and _PASSIVE_REF_RE.match(nb):
+                    # If selecting an IC/connector, include nearby passives (<= 22mm).
+                    # If selecting a passive/diode/cap (e.g. C1 or D1 on +12V), also include
+                    # nearby IC/connector/passive neighbors (<= 25mm) so single-part Tab can route it!
+                    if _PASSIVE_REF_RE.match(ref):
+                        if dist <= 25.0:
+                            cluster_refs.add(nb)
+                    elif dist <= 22.0 and _PASSIVE_REF_RE.match(nb):
                         cluster_refs.add(nb)
                 else:
                     # Local signal nets (e.g. edge connector J10 -> MCU U3) can span the board cleanly!
@@ -2124,13 +2188,15 @@ def _detect_cluster_route_ready(
     # Identify every non-GND net shared by >= 2 cluster parts that is NOT yet fully routed
     unrouted_nets: list[str] = []
     participating_parts: set[str] = set()
-    net_pads_map: dict[str, list[tuple[str, float, float, float]]] = defaultdict(list)
+    vias_by_net = snap.get("vias_by_net") or {}
+    net_pads_map: dict[str, list[tuple[str, float, float, float, bool, str]]] = defaultdict(list)
     for cref in sorted(cluster_refs, key=_ref_sort_key):
+        flayer = fp_meta[cref]["layer"]
         for p in fp_meta[cref]["pads"]:
             pn = p["net"]
             if _is_unconnected_net(pn) or is_gnd_net(pn):
                 continue
-            net_pads_map[pn].append((cref, p["x_mm"], p["y_mm"], p["radius_mm"]))
+            net_pads_map[pn].append((cref, p["x_mm"], p["y_mm"], p["radius_mm"], bool(p.get("is_pth", False)), flayer))
 
     for net in sorted(net_pads_map.keys()):
         entries = net_pads_map[net]
@@ -2140,8 +2206,8 @@ def _detect_cluster_route_ready(
         # Only consider nets touching at least one selected footprint (or chained local net)
         if not (refs_here & set(sel_onboard)) and (_is_global_power_net(net) or is_power_net(net)):
             continue
-        pads_xyr = [(e[1], e[2], e[3]) for e in entries]
-        if not _cluster_net_is_fully_routed(pads_xyr, tracks_by_net.get(net, [])):
+        pads_xyr = [(e[1], e[2], e[3], e[4], e[5]) for e in entries]
+        if not _cluster_net_is_fully_routed(pads_xyr, tracks_by_net.get(net, []), vias_by_net.get(net, [])):
             unrouted_nets.append(net)
             participating_parts.update(refs_here)
 
@@ -2644,7 +2710,13 @@ def _route_local_nets_detailed(
     cluster_refs = {str(suggestion.get("anchor_ref") or "")} | {str(r) for r in (suggestion.get("parts") or [])}
     cluster_refs.discard("")
     pad_subsets = _build_cluster_pad_subsets(board, cluster_refs)
-    local_nets = list(pad_subsets.keys()) if pad_subsets else list(suggestion.get("local_nets") or [])
+    explicit_local = [str(n) for n in (suggestion.get("local_nets") or []) if str(n).strip()]
+    if suggestion.get("kind") in ("cluster_route_ready", "multiselect_route") and explicit_local:
+        # Route strictly the unrouted nets detected for this selection (avoid re-routing already-routed nets!)
+        local_nets = explicit_local
+        pad_subsets = {n: pad_subsets[n] for n in local_nets if n in pad_subsets}
+    else:
+        local_nets = list(pad_subsets.keys()) if pad_subsets else explicit_local
     if not local_nets:
         return {"routed_nets": [], "failed_nets": [], "tracks_created": 0, "vias_created": 0}
 
@@ -2771,6 +2843,54 @@ def _resolve_active_suggestion(suggestion_id: str | None) -> tuple[str | None, d
         return sid, _ACTIVE_GHOST.get(sid)
     sid = str(suggestion_id)
     return sid, _ACTIVE_GHOST.get(sid)
+
+
+def duplicate_tab_suggestion(
+    selected_refs: list[str] | None = None,
+    board: Any = None,
+) -> dict[str, Any]:
+    """Explicit `Tab+D` channel duplication: detect isomorphic sibling channels for `selected_refs`
+    and immediately enter Stage-1 highlighted footprint preview (`Tab -> Place -> Route`, `Esc` to cancel)."""
+    t0 = time.perf_counter()
+    if board is None:
+        _, board = connect()
+
+    # Revert any unconfirmed active preview first so snapshot reflects true board state
+    staged = _find_staged_suggestion()
+    if staged is not None:
+        st_sid, st_sugg = staged
+        if st_sugg.get("stage") == "previewed":
+            _restore_preview_poses(board, st_sugg)
+        _ACTIVE_GHOST.pop(st_sid, None)
+
+    resolved_refs = _resolve_selected_refs(board, selected_refs)
+    if not resolved_refs:
+        return {
+            "ok": True,
+            "stage": "noop",
+            "message": "Select a placed channel component to duplicate (Tab+D)",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    snap = _extract_board_snapshot(board)
+    cand = _detect_channel_replication(snap, resolved_refs)
+    if cand is None or not cand.get("moves"):
+        lbl = ", ".join(resolved_refs[:3])
+        return {
+            "ok": True,
+            "stage": "noop",
+            "message": f"{lbl}: no repeatable unplaced sibling channel found",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    sid = uuid.uuid4().hex[:10]
+    cand["suggestion_id"] = sid
+    cand["selection_key"] = tuple(sorted(set(resolved_refs)))
+    cand["stage"] = "ready"
+    _store_active_ghost(sid, cand)
+    prev = preview_tab_suggestion(suggestion_id=sid, board=board)
+    prev["action"] = "duplicate"
+    return prev
 
 
 def preview_tab_suggestion(

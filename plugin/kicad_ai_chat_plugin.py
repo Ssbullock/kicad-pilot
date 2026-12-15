@@ -1658,7 +1658,7 @@ class AIChatWebPanel(wx.Panel):
         sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
         refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
         anchor = str((ghost or {}).get("anchor_ref") or (refs[0] if refs else ""))
-        busy_msg = f"⚡ Smart placing{(' around ' + anchor) if anchor else ''}…"
+        busy_msg = f"Smart placing{(' around ' + anchor) if anchor else ''}…"
         self._tab_busy = True
         wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
         wx.CallAfter(self._push_ghost_to_webview, {"processing": True, "message": busy_msg})

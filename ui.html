@@ -1887,7 +1887,7 @@
     color: #4338ca;
   }
 
-  /* Tab Assist Card (clean 2-row Cursor/Linear-grade banner above composer) */
+  /* Tab Assist Card (clean monochrome 2-row card above composer) */
   .ghost-banner {
     display: none;
     flex-direction: column;
@@ -1896,7 +1896,6 @@
     padding: 7px 9px;
     border-radius: 10px;
     border: 1px solid var(--border);
-    border-left: 2.5px solid #6366f1;
     background: var(--surface);
     color: var(--text);
     font-size: 11.5px;
@@ -1906,24 +1905,19 @@
   body.light .ghost-banner {
     background: #f8fafc;
     border-color: #e2e8f0;
-    border-left-color: #4f46e5;
   }
   .ghost-banner.visible { display: flex; }
-  .ghost-banner.stage-previewed {
-    border-left-color: #0ea5e9;
-  }
-  .ghost-banner.stage-placed {
-    border-left-color: #10b981;
-  }
+  .ghost-banner.stage-previewed,
+  .ghost-banner.stage-placed,
   .ghost-banner.processing {
-    border-left-color: var(--accent);
+    border-color: var(--composer-border);
   }
   .kp-tab-spinner {
     width: 11px;
     height: 11px;
     border-radius: 50%;
-    border: 1.8px solid rgba(148, 163, 184, 0.35);
-    border-top-color: var(--accent);
+    border: 1.8px solid rgba(148, 163, 184, 0.28);
+    border-top-color: var(--text);
     animation: kp-tab-spin 0.72s linear infinite;
     flex-shrink: 0;
     display: none;
@@ -1947,14 +1941,14 @@
     flex: 1;
   }
   .ghost-stage-dot {
-    width: 6px;
-    height: 6px;
+    width: 5px;
+    height: 5px;
     border-radius: 50%;
-    background: #818cf8;
+    background: var(--muted);
     flex-shrink: 0;
   }
-  .ghost-banner.stage-previewed .ghost-stage-dot { background: #38bdf8; }
-  .ghost-banner.stage-placed .ghost-stage-dot { background: #34d399; }
+  .ghost-banner.stage-previewed .ghost-stage-dot { background: var(--text); opacity: 0.65; }
+  .ghost-banner.stage-placed .ghost-stage-dot { background: var(--text); opacity: 0.8; }
   .ghost-banner.processing .ghost-stage-dot { display: none; }
   .ghost-banner-tag {
     font-size: 10px;
@@ -2018,21 +2012,21 @@
   .ghost-act-btn:hover { background: var(--surface-hover); border-color: var(--composer-border); }
   .ghost-act-btn:disabled { opacity: 0.45; cursor: default; }
   .ghost-act-btn.primary {
-    background: rgba(59, 130, 246, 0.16);
-    border-color: rgba(59, 130, 246, 0.42);
-    color: #93c5fd;
+    background: var(--surface-hover);
+    border-color: var(--composer-border);
+    color: var(--text);
     font-weight: 600;
   }
   body.light .ghost-act-btn.primary {
-    background: #eff6ff;
-    border-color: #93c5fd;
-    color: #1d4ed8;
+    background: #eef2f6;
+    border-color: #cbd5e1;
+    color: #0f172a;
   }
   .ghost-act-btn.primary:hover {
-    background: rgba(59, 130, 246, 0.25);
-    border-color: rgba(59, 130, 246, 0.6);
+    background: var(--composer-bg);
+    border-color: var(--muted);
   }
-  body.light .ghost-act-btn.primary:hover { background: #dbeafe; }
+  body.light .ghost-act-btn.primary:hover { background: #e2e8f0; }
   .ghost-act-btn.smart {
     border-color: var(--border);
     background: transparent;
@@ -2053,12 +2047,8 @@
     background: rgba(128, 128, 128, 0.08);
   }
   .ghost-act-btn.primary .ghost-kbd {
-    color: inherit;
-    opacity: 0.85;
-    border-color: rgba(147, 197, 253, 0.3);
-  }
-  body.light .ghost-act-btn.primary .ghost-kbd {
-    border-color: rgba(29, 78, 216, 0.25);
+    color: var(--muted);
+    border-color: var(--border);
   }
 
   /* Floating Cursor-style Cmd+K Inline Command Overlay */
@@ -5609,7 +5599,7 @@ async function runSmartTab() {
   const sid = (g && g.has_suggestion) ? (g.suggestion_id || g.id || null) : null;
   const anchor = (g && g.anchor_ref) || refs[0] || '';
 
-  startTabProcessing(`⚡ Smart placing${anchor ? ' around ' + anchor : ''}…`);
+  startTabProcessing(`Smart placing${anchor ? ' around ' + anchor : ''}…`);
   try {
     const resp = await fetch('/tab/smart', {
       method: 'POST',
@@ -5640,7 +5630,7 @@ async function runSmartTab() {
     };
     renderGhostBanner();
     const via = data.mode === 'smart_llm' ? 'Smart LLM' : 'Smart layout';
-    showHighlightToast(`⚡ ${via} preview ready — Tab to place, Esc to cancel`, false);
+    showHighlightToast(`${via} preview ready — Tab to place, Esc to cancel`, false);
   } catch (err) {
     stopTabProcessing();
     renderGhostBanner();

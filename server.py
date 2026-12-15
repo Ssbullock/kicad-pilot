@@ -4580,7 +4580,7 @@ async def tab_duplicate_endpoint(request: Request) -> JSONResponse:
 
 
 async def tab_smart_endpoint(request: Request) -> JSONResponse:
-    """Smart Tab (Alt+Tab / ⚡ Smart): single-shot fast LLM cluster layout + collision check -> Stage-1 Preview."""
+    """Smart Tab (Shift+Tab): single-shot fast LLM cluster layout + collision check -> Stage-1 Preview."""
     try:
         body = await request.json()
     except Exception:
@@ -4595,7 +4595,7 @@ async def tab_smart_endpoint(request: Request) -> JSONResponse:
     suggestion_id = str(body.get("suggestion_id") or "").strip() or None
     preferred_provider = str(body.get("preferred_provider") or "").strip() or None
 
-    _broadcast_event({"type": "tab_status", "busy": True, "action": "smart", "message": "⚡ Smart placing cluster…"})
+    _broadcast_event({"type": "tab_status", "busy": True, "action": "smart", "message": "Smart placing cluster…"})
     async with _turn_lock:
         def _run_smart() -> tuple[dict[str, Any], Any]:
             from tools.smart_tab import smart_preview_tab_suggestion

@@ -9,5 +9,5 @@
 # (the router refuses a version mismatch). One-off override without editing this file:
 #   KRT_COMMIT=<sha> ./install.sh --with-router      ($env:KRT_COMMIT on Windows)
 KRT_REPO=https://github.com/Ssbullock/KiCadRoutingTools.git
-KRT_COMMIT=07c249df5d1c94a9036ee8da77b55abb80d374c1
-KRT_TAG=v0.27.0
+KRT_COMMIT=69cd8f37bdcf0cde55422ceed233f3a59e58b1b3
+KRT_TAG=v0.27.1

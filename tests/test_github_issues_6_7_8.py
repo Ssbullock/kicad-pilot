@@ -188,7 +188,7 @@ def test_auto_drc_mode_and_preamble_builder(tmp_path: Path, monkeypatch: pytest.
     preamble_off = server._build_system_preamble(str(tmp_path))
     assert "AUTO-DRC DISABLED" in preamble_off
     assert "Never refill zones unless asked." in preamble_off
-    assert "select_tracks" in preamble_off
+    assert "highlight_in_kicad" in preamble_off
 
     monkeypatch.setenv("KICAD_PILOT_AUTO_DRC", "1")
     assert auto_drc_mode() == "always"

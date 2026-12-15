@@ -52,6 +52,6 @@ def test_find_footprints_accepts_references_list() -> None:
 
 
 def test_system_preamble_requires_visual_self_check() -> None:
-    assert "render_board_view" in server.KICAD_SYSTEM_PREAMBLE
-    assert "autoroute_diff_pairs" in server.KICAD_SYSTEM_PREAMBLE
+    assert "render_board" in server.KICAD_SYSTEM_PREAMBLE
+    assert "autoroute(diff_pairs=" in server.KICAD_SYSTEM_PREAMBLE
     assert "hole_clearance" in server.KICAD_SYSTEM_PREAMBLE

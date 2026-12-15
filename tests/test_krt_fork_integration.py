@@ -112,3 +112,39 @@ def test_route_nets_via_session_on_real_pcb_file(tmp_path: Path) -> None:
     widths = {round(s["width_mm"], 3) for s in res2["segments"]}
     assert 0.6 in widths
     assert any(w <= 0.251 for w in widths)
+
+
+def test_grid_router_thread_pool_safety() -> None:
+    """Regression test: grid_router cdylib must never SIGSEGV across ephemeral/concurrent worker threads (mimalloc TLS bug)."""
+    import concurrent.futures
+    import threading
+
+    def _worker(idx: int) -> int:
+        import grid_router
+
+        obs = grid_router.GridObstacleMap(2)
+        obs.add_blocked_cell(idx, idx, 0)
+        obs.add_soft_penalty_zone(0, 0, 4, 4, 1, 500, 0)
+        obs.add_guide_corridor(2, 2, 0, 100)
+        _r = grid_router.GridRouter(1000, 1.5)
+        _p = grid_router.PoseRouter(1000, 1.5, 500, 3.0)
+        return idx
+
+    # Sequential ephemeral threads (exact FastMCP/anyio reproducer that crashed on Thread #2 with mimalloc)
+    errors: list[BaseException] = []
+
+    def _run_seq(i: int) -> None:
+        try:
+            _worker(i)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    for i in range(10):
+        t = threading.Thread(target=_run_seq, args=(i,))
+        t.start()
+        t.join()
+    assert not errors, f"Sequential worker thread error: {errors}"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(_worker, range(16)))
+    assert results == list(range(16))

@@ -132,9 +132,9 @@ def test_system_prompts_slimming_and_no_stale_counts() -> None:
 
     combined = len(server.KICAD_SYSTEM_PREAMBLE) + len(mcp_server.HARNESS_INSTRUCTIONS)
     assert combined <= 6000, f"Combined prompt too large: {combined} chars"
-    assert "select_tracks" in server.KICAD_SYSTEM_PREAMBLE
-    assert "render_board_view" in server.KICAD_SYSTEM_PREAMBLE
-    assert "autoroute_diff_pairs" in server.KICAD_SYSTEM_PREAMBLE
+    assert "highlight_in_kicad" in server.KICAD_SYSTEM_PREAMBLE
+    assert "render_board" in server.KICAD_SYSTEM_PREAMBLE
+    assert "autoroute(diff_pairs=" in server.KICAD_SYSTEM_PREAMBLE
     assert "hole_clearance" in server.KICAD_SYSTEM_PREAMBLE
     assert "set_net_classes" in server.KICAD_SYSTEM_PREAMBLE
 

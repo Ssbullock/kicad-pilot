@@ -1287,7 +1287,11 @@ def _detect_passive_autocomplete(
         if ref in seen_p or ref not in fp_meta:
             return False
         pm = fp_meta[ref]
-        if pm["locked"] or pm["is_mech"]:
+        if pm["is_mech"]:
+            return False
+        # Only honor lock state for parts ALREADY placed on-board; never leave an off-board
+        # ratsnest part stranded outside Edge.Cuts because of a stale lock flag.
+        if pm["locked"] and not pm["is_offboard"]:
             return False
         if not pm["is_offboard"] and routed_pad_count.get(ref, 0) > 0:
             return False
@@ -1360,7 +1364,7 @@ def _detect_passive_autocomplete(
                 area = round(pm["bbox_w"] * pm["bbox_h"], 1)
                 sort_k = (depth, 0, -area, 0 if is_off else 1, _ref_sort_key(nb))
                 candidates.append((sort_k, nb, net, cur_ref, depth + 1, dist_est, needs_snap))
-                if len(pm["pads"]) <= 4:
+                if len(pm["pads"]) <= 6:
                     bfs_queue.append((nb, depth + 1))
 
     # 1b) Power-input protection chain completion (e.g. J1 -> F1 -> D9 -> D1 TVS on +12V!)
@@ -1814,7 +1818,8 @@ def _detect_cluster_route_ready(
                     if dist <= 22.0 and _PASSIVE_REF_RE.match(nb):
                         cluster_refs.add(nb)
                 else:
-                    if dist <= 32.0:
+                    # Local signal nets (e.g. edge connector J10 -> MCU U3) can span the board cleanly!
+                    if len(refs_on_net) <= 6 or dist <= 32.0:
                         cluster_refs.add(nb)
 
     if len(cluster_refs) < 2:
@@ -2124,13 +2129,14 @@ def predict_ghost_suggestion(
     selected_refs: list[str] | None = None,
     board: Any = None,
     draw_overlay: bool = True,
+    ignore_dismissals: bool = False,
 ) -> dict[str, Any]:
     """Sub-second (<300ms) deterministic Tab Assist predictor (zero LLM calls).
 
-    Evaluates Detector A (isomorphic channel replication) and Detector B (support passive /
-    decoupling autocomplete) on the live or passed board. Preserves any active `previewed`
-    or `placed` staged workflow while its cluster parts remain selected, and automatically
-    reverts an unconfirmed `previewed` layout if the user clicks elsewhere.
+    Evaluates Detector A (isomorphic channel replication), Detector B (chain/passive placement),
+    and Detector C (jump-to-route when parts are already placed). When `ignore_dismissals=True`
+    (explicit user Tab press via `/tab/step` or `/tab/smart`), clears prior Esc dismissal so
+    cancelling a preview never blocks pressing Tab again!
     """
     global _DISMISSED_SELECTION
     t0 = time.perf_counter()
@@ -2141,6 +2147,10 @@ def predict_ghost_suggestion(
     resolved_refs = _resolve_selected_refs(board, selected_refs)
     sel_key = tuple(sorted(set(resolved_refs)))
     sel_set = set(resolved_refs)
+
+    if ignore_dismissals:
+        _DISMISSED_KEYS.clear()
+        _DISMISSED_SELECTION = None
 
     # Check if a 3-stage Preview/Place workflow is already active
     staged = _find_staged_suggestion()
@@ -2218,6 +2228,11 @@ def _apply_moves_directly(board: Any, moves: list[dict[str, Any]], commit_msg: s
             continue
         fp.position = Vector2.from_xy_mm(float(m["x_mm"]), float(m["y_mm"]))
         fp.orientation = Angle.from_degrees(float(m["rotation_deg"]))
+        if getattr(fp, "locked", False):
+            try:
+                fp.locked = False
+            except Exception:
+                pass
         updated.append(fp)
     if updated:
         with live_commit(board, commit_msg):

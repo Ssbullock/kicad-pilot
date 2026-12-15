@@ -1402,7 +1402,8 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(_open_cmdk_dialog, self._owner_frame, None)
                 return
 
-            # Tab Assist: ALWAYS catch Tab / Ctrl+Tab / Ctrl+Space on PCB canvas so Tab NEVER silently does nothing.
+            # Tab Assist: ALWAYS catch plain Tab (Preview->Place->Route) and Smart Tab (Shift+Space or Cmd/Ctrl+.)
+            # Leaves KiCad's Ctrl+Tab layer switcher completely untouched!
             if (
                 self._editor == "pcb"
                 and self._ghost_enabled
@@ -1416,15 +1417,14 @@ class AIChatWebPanel(wx.Panel):
                 # Deduplicate when both owner frame and wx.GetApp() see the same keypress
                 if code == self._last_char_hook_key[0] and (now_ts - self._last_char_hook_key[1]) < 0.06:
                     return
-                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown():
+                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown() and not is_ctrl:
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
-                    if is_ctrl:
-                        self._run_smart_tab(live_refs)
-                    else:
-                        self._accept_active_ghost(live_refs)
+                    self._accept_active_ghost(live_refs)
                     return
-                if code == wx.WXK_SPACE and is_ctrl and not evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown():
+                is_shift_space = code == wx.WXK_SPACE and evt.ShiftDown() and not evt.CmdDown() and not evt.AltDown() and not is_ctrl
+                is_cmd_dot = code == ord(".") and evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown()
+                if is_shift_space or is_cmd_dot:
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
                     self._run_smart_tab(live_refs)

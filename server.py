@@ -4314,8 +4314,12 @@ async def tab_step_endpoint(request: Request) -> JSONResponse:
                     if not refs or set(refs) == set(sugg.get("selection_key") or ()):
                         return "preview", sid, sugg
 
-            # Predict on-the-spot (zero debounce lag!)
-            pred = ghost_tab.predict_ghost_suggestion(selected_refs=refs, draw_overlay=False)
+            # Predict on-the-spot (zero debounce lag; explicit Tab press always ignores prior Esc dismissal!)
+            pred = ghost_tab.predict_ghost_suggestion(
+                selected_refs=refs,
+                draw_overlay=False,
+                ignore_dismissals=True,
+            )
             if not pred.get("has_suggestion"):
                 return "noop", None, pred
             new_sid = pred.get("suggestion_id")

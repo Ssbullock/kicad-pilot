@@ -1106,3 +1106,33 @@ def test_kipy_locked_setter_uses_bool_not_ls_unlocked() -> None:
     assert fp.locked is False
     fp.locked = True
     assert fp.locked is True
+
+
+def test_cancel_preview_then_explicit_tab_retriggers_and_long_connector_routes() -> None:
+    """Cancelling a Preview via Esc never blocks an explicit Tab re-trigger, and edge connectors route across the board."""
+    board = _build_ldo_board()
+    pred = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    prev = ghost_tab.preview_tab_suggestion(pred["suggestion_id"], board=board)
+    assert prev["stage"] == "previewed"
+    canc = ghost_tab.dismiss_ghost_suggestion(pred["suggestion_id"], board=board)
+    assert canc["reverted_preview"] == 2
+
+    # Background auto-poll stays quiet after Esc
+    quiet = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    assert quiet["has_suggestion"] is False
+    # Explicit Tab press (ignore_dismissals=True) immediately works again!
+    again = ghost_tab.predict_ghost_suggestion(
+        selected_refs=["U2"], board=board, draw_overlay=False, ignore_dismissals=True
+    )
+    assert again["has_suggestion"] is True and again["stage"] == "ready"
+
+    # Edge connector J10 far (>50mm) from MCU U3 on local signal net jumps directly to Route!
+    b2 = _MockBoard(width_mm=100.0, height_mm=100.0)
+    j10, j10_bb = _make_fp("J10", "CONN", 10.0, 90.0, [("1", 0.0, 0.0, "UART_TX"), ("2", 2.0, 0.0, "GND")], locked=True)
+    u3, u3_bb = _make_fp("U3", "ESP32", 80.0, 15.0, [("1", 0.0, 0.0, "UART_TX"), ("2", 2.0, 0.0, "GND")], locked=True)
+    b2.add_fp(j10, j10_bb)
+    b2.add_fp(u3, u3_bb)
+    ghost_tab.reset_ghost_state()
+    r_j10 = ghost_tab.predict_ghost_suggestion(selected_refs=["J10"], board=b2, draw_overlay=False)
+    assert r_j10["has_suggestion"] is True and r_j10["stage"] == "placed"
+    assert r_j10["local_nets"] == ["UART_TX"]

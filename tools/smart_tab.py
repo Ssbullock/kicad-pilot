@@ -506,8 +506,13 @@ def smart_preview_tab_suggestion(
     if selected_refs is None and existing is not None:
         selected_refs = [existing.get("anchor_ref", "")]
 
-    # Compute deterministic baseline & candidate cluster
-    pred = ghost_tab.predict_ghost_suggestion(selected_refs=selected_refs, board=board, draw_overlay=False)
+    # Compute deterministic baseline & candidate cluster (explicit user Smart Tab ignores prior Esc dismissal)
+    pred = ghost_tab.predict_ghost_suggestion(
+        selected_refs=selected_refs,
+        board=board,
+        draw_overlay=False,
+        ignore_dismissals=True,
+    )
     if not pred.get("has_suggestion"):
         return {
             "ok": False,

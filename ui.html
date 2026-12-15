@@ -2166,7 +2166,7 @@
       </div>
       <div id="ghostBannerActions" class="ghost-banner-actions">
         <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Next Tab step (Preview → Place → Route)"><span class="ghost-kbd">Tab</span><span id="ghostAcceptLabel">Preview</span></button>
-        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart fast-LLM placement (Ctrl+Tab or Ctrl+Space)"><span class="ghost-kbd">⌃Tab</span><span>⚡ Smart</span></button>
+        <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart fast-LLM placement (Shift+Space or Cmd/Ctrl+.)"><span class="ghost-kbd">⇧Space</span><span>⚡ Smart</span></button>
         <button id="ghostDismissBtn" type="button" class="ghost-act-btn" title="Cancel / dismiss (Esc)"><span class="ghost-kbd">Esc</span><span id="ghostDismissLabel">Dismiss</span></button>
       </div>
     </div>
@@ -4589,19 +4589,15 @@ promptEl.addEventListener('keydown', (e) => {
     setChatMode(state.mode === 'plan' ? 'agent' : 'plan', true);
     return;
   }
-  if (
-    state.ghostTabEnabled &&
-    !promptEl.value.trim() &&
-    !e.shiftKey &&
-    !e.metaKey &&
-    !e.altKey
-  ) {
-    if (e.key === 'Tab' && !e.ctrlKey) {
+  if (state.ghostTabEnabled && !promptEl.value.trim()) {
+    if (e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       acceptGhostSuggestion();
       return;
     }
-    if (e.ctrlKey && (e.key === 'Tab' || e.code === 'Space' || e.key === ' ')) {
+    const isShiftSpace = e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.code === 'Space' || e.key === ' ');
+    const isCmdDot = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === '.';
+    if (isShiftSpace || isCmdDot) {
       e.preventDefault();
       runSmartTab();
       return;
@@ -4665,7 +4661,10 @@ document.addEventListener('keydown', (e) => {
     else openCmdkOverlay();
     return;
   }
-  if (!e.shiftKey && !e.metaKey && !e.altKey && (e.key === 'Tab' || (e.ctrlKey && (e.code === 'Space' || e.key === ' ')))) {
+  const isPlainTab = e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
+  const isSmartShiftSpace = e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.code === 'Space' || e.key === ' ');
+  const isSmartCmdDot = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === '.';
+  if (isPlainTab || isSmartShiftSpace || isSmartCmdDot) {
     const apiModalOpen = document.getElementById('apiSettingsModal')?.classList.contains('visible');
     const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
     const inOtherInput = (tag === 'input' || tag === 'textarea' || tag === 'select') && document.activeElement !== promptEl;
@@ -4678,7 +4677,7 @@ document.addEventListener('keydown', (e) => {
       state.ghostTabEnabled
     ) {
       e.preventDefault();
-      if (e.ctrlKey) runSmartTab();
+      if (isSmartShiftSpace || isSmartCmdDot) runSmartTab();
       else acceptGhostSuggestion();
       return;
     }

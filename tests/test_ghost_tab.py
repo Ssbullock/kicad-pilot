@@ -260,12 +260,12 @@ def _build_ldo_board() -> _MockBoard:
     )
     board.add_fp(c5, c5_bb)
 
-    # Far (> 6mm) output decoupling cap C7
+    # Off-board output decoupling cap C7 (in ratsnest)
     c7, c7_bb = _make_fp(
         "C7",
         "10uF",
-        55.0,
-        45.0,
+        95.0,
+        35.0,
         [("1", -0.8, 0.0, "+3.3V"), ("2", 0.8, 0.0, "GND")],
         w_mm=2.2,
         h_mm=1.4,
@@ -401,11 +401,10 @@ def test_passive_autocomplete_rotates_nearby_backtracked_cap() -> None:
 
     res = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
     assert res["has_suggestion"] is True, res
-    assert res["kind"] == "passive_autocomplete"
-    assert res["parts"] == ["C5"]
-    # Rotated ~180 degrees so +3.3V pad faces U2!
-    c5_move = res["moves"][0]
-    assert abs(((c5_move["rotation_deg"] - 180.0 + 180.0) % 360.0) - 180.0) < 1.0 or c5_move["x_mm"] < 30.8
+    # Already-placed on-board C5 must NEVER be stolen/previewed by U2's Tab; jumps straight to routing!
+    assert res["kind"] == "cluster_route_ready"
+    assert res["moves"] == []
+    assert "+3.3V" in res["local_nets"]
 
 
 def _build_three_channel_board(*, route_ch1: bool = True) -> _MockBoard:
@@ -487,11 +486,13 @@ def test_channel_replication_detects_routed_channel_and_stacks_siblings_inside_e
     assert res["has_suggestion"] is True, res
     assert res["kind"] == "channel_replication"
     assert res["elapsed_ms"] < 200.0, f"Too slow: {res['elapsed_ms']} ms"
-    assert len(res["moves"]) == 8  # 2 sibling channels * 4 parts
-    assert set(res["parts"]) == {"J4", "Q2", "D6", "R8", "J5", "Q3", "D7", "R9"}
-    assert "2 sibling channels" in res["summary"]
-    assert "(8 parts)" in res["summary"]
-    assert res["routes_count"] >= 4
+    # Duplicates ONE sibling channel at a time (cursor-attached!)
+    assert len(res["moves"]) == 4  # 1 sibling channel * 4 parts
+    assert set(res["parts"]) == {"J4", "Q2", "D6", "R8"}
+    assert res.get("cursor_attach") is True
+    assert "1 sibling channel" in res["summary"]
+    assert "(4 parts)" in res["summary"]
+    assert res["routes_count"] >= 2
 
     # All replicated parts must fit strictly inside Edge.Cuts (0..100, 0..80) with zero overlaps
     ch1_boxes = [
@@ -652,9 +653,9 @@ def test_accept_channel_replication_calls_replicate_channel(monkeypatch: pytest.
     acc = ghost_tab.accept_ghost_suggestion(res["suggestion_id"], board=None, route=True)
     assert acc["ok"] is True
     assert acc["kind"] == "channel_replication"
-    assert acc["moved"] == 8
-    assert acc["routed"] == 6
-    assert len(rep_calls) == 2
+    assert acc["moved"] == 4
+    assert acc["routed"] == 3
+    assert len(rep_calls) == 1
 
 
 def test_active_ghost_store_is_bounded_lru_and_dense_board_stays_sub_200ms() -> None:
@@ -728,7 +729,7 @@ def test_headless_board_e2e_ghost_overlay_dismiss_and_accept(
 \t\t(pad "1" smd rect (at -0.8 0) (size 0.8 1.0) (layers "F.Cu") (net 2 "VIN_5V"))
 \t\t(pad "2" smd rect (at 0.8 0) (size 0.8 1.0) (layers "F.Cu") (net 1 "GND"))
 \t)
-\t(footprint "Capacitor_SMD:C_0805" (layer "F.Cu") (at 52 42 0)
+\t(footprint "Capacitor_SMD:C_0805" (layer "F.Cu") (at 75 30 0)
 \t\t(property "Reference" "C7" (at 0 -1.5 0) (layer "F.SilkS"))
 \t\t(property "Value" "10uF" (at 0 1.5 0) (layer "F.Fab"))
 \t\t(fp_rect (start -1.2 -0.7) (end 1.2 0.7) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
@@ -1331,7 +1332,8 @@ def test_duplicate_tab_suggestion_and_layer_aware_single_part_routing() -> None:
     assert dup["ok"] is True
     assert dup["stage"] == "previewed"
     assert dup["kind"] == "channel_replication"
-    assert set(dup["parts"]) == {"J4", "Q2", "D6", "R8", "J5", "Q3", "D7", "R9"}
+    assert set(dup["parts"]) == {"J4", "Q2", "D6", "R8"}
+    assert dup.get("cursor_attach") is True
 
     # Layer-aware connectivity: B.Cu track passing right under an F.Cu SMD pad does NOT connect it without a via!
     pads_fcu = [(10.0, 10.0, 0.4, False, "F.Cu"), (20.0, 10.0, 0.4, False, "F.Cu")]
@@ -1448,18 +1450,21 @@ def test_style_profile_presets_sliders_and_implicit_preference_learning(tmp_path
     # Default is balanced
     p0 = style_profile.load_style_profile()
     assert p0["preset"] == "balanced"
-    assert [m["id"] for m in style_profile.ordered_placement_modes(p0)] == ["electrical", "open_edge", "dfm_grid"]
-    assert [m["id"] for m in style_profile.ordered_routing_modes(p0)] == ["planar", "shortest", "wide_clear", "smart"]
+    assert [m["id"] for m in style_profile.ordered_placement_modes(p0)] == ["electrical", "open_edge", "dfm_grid", "backside"]
+    assert [m["id"] for m in style_profile.ordered_routing_modes(p0)] == ["planar", "direct", "aggressive", "smart"]
 
-    # Switching to 2L GND-Pure preset pushes via_aversion high -> planar via_cost >> shortest via_cost
+    # Switching to 2L GND-Pure preset pushes via_aversion high -> planar via_cost >> direct & aggressive via_cost
     p1 = style_profile.save_style_profile({"preset": "gnd_pure"})
     assert p1["preset"] == "gnd_pure"
     assert p1["via_aversion"] >= 85
     rp_planar = style_profile.routing_params_for_mode("planar", p1)
-    rp_short = style_profile.routing_params_for_mode("shortest", p1)
-    rp_3w = style_profile.routing_params_for_mode("wide_clear", p1)
-    assert rp_planar["via_cost"] > rp_short["via_cost"] * 3.0
-    assert rp_3w["clearance_mm"] >= 0.30
+    rp_direct = style_profile.routing_params_for_mode("direct", p1)
+    rp_agg = style_profile.routing_params_for_mode("aggressive", p1)
+    assert rp_planar["via_cost"] > rp_direct["via_cost"] * 10.0
+    assert rp_planar["layers"] == ["F.Cu"]
+    assert rp_agg["allow_blocker_shove"] is True
+    assert rp_agg["body_keepouts"] is False
+    assert rp_agg["fast"] is False
 
     # Slider clamping to [0, 100]
     p2 = style_profile.save_style_profile({"via_aversion": 500, "spacing_3w": -20, "dfm_margin": 70})
@@ -1645,3 +1650,113 @@ def test_elastic_move_detects_broken_stubs_heals_reversibly_and_commits(tmp_path
     assert done["action"] == "commit_route"
     assert done["stage"] == "done"
     assert any(math.isclose(to_mm(t.end.y), 34.0, abs_tol=0.1) for t in board.get_tracks())
+
+
+def test_ratsnest_drag_to_board_never_false_triggers_elastic_heal() -> None:
+    """Dragging an unrouted part from off-board (ratsnest) onto the board MUST NOT false-positive Elastic Heal,
+    even when its power/signal nets already have copper tracks elsewhere on the board!"""
+    board = _MockBoard(width_mm=80.0, height_mm=60.0)
+    u1, u1_bb = _make_fp("U1", "MCU", 15.0, 15.0, [("1", 1.5, 0.0, "+5V"), ("2", -1.5, 0.0, "GND")], w_mm=4.0, h_mm=4.0, locked=True)
+    c9, c9_bb = _make_fp("C9", "100nF", 110.0, 20.0, [("1", -0.8, 0.0, "+5V"), ("2", 0.8, 0.0, "GND")], w_mm=2.0, h_mm=1.2)
+    board.add_fp(u1, u1_bb)
+    board.add_fp(c9, c9_bb)
+    # Existing +5V track elsewhere on the board (far from where C9 lands)
+    board.add_track(_make_track(16.5, 15.0, 35.0, 15.0, "+5V"))
+
+    # Seed initial snapshot while C9 is off-board in ratsnest
+    ghost_tab._extract_board_snapshot(board)
+
+    # User drags C9 from ratsnest (110, 20) onto the board at (50, 40)
+    c9.position = Vector2.from_xy_mm(50.0, 40.0)
+    for pad in c9.definition.pads:
+        pad.position = Vector2.from_xy_mm(to_mm(pad.position.x) - 60.0, to_mm(pad.position.y) + 20.0)
+    board._bboxes[c9.id.value] = Box2.from_xywh(from_mm(49.0), from_mm(39.4), from_mm(2.0), from_mm(1.2))
+
+    pred = ghost_tab.predict_ghost_suggestion(selected_refs=["C9"], board=board, draw_overlay=False)
+    assert pred.get("kind") != "elastic_heal", f"False-positive Elastic Heal on ratsnest part: {pred}"
+
+
+def test_bottom_layer_backside_pareto_flips_smd_and_esc_restores_layer(tmp_path, monkeypatch) -> None:
+    """One Pareto placement option places small SMD passives on B.Cu (Bottom Layer), and Esc restores F.Cu."""
+    from tools import style_profile
+
+    monkeypatch.setenv("KICAD_PILOT_DATA_DIR", str(tmp_path))
+    board = _build_ldo_board()
+    fp_c5 = next(f for f in board.get_footprints() if f.reference_field.text.value == "C5")
+    assert int(fp_c5.layer) == int(BoardLayer.BL_F_Cu)
+
+    pred = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    assert pred["has_suggestion"] is True
+    sid = pred["suggestion_id"]
+    sugg = ghost_tab._ACTIVE_GHOST[sid]
+    modes = [c["mode"] for c in sugg["candidates"]]
+    assert "backside" in modes, f"Expected backside (B.Cu) Pareto mode in {modes}"
+
+    # Cycle Tab until we hit the `backside` candidate
+    seen_backside = False
+    for _ in range(len(modes)):
+        step = ghost_tab.cycle_tab_candidate(suggestion_id=sid, selected_refs=["U2"], board=board)
+        if step.get("candidate_mode") == "backside":
+            seen_backside = True
+            assert int(fp_c5.layer) == int(BoardLayer.BL_B_Cu)
+            break
+    assert seen_backside
+
+    # Esc must restore C5 back to F.Cu & its original off-board position!
+    ghost_tab.dismiss_ghost_suggestion(suggestion_id=sid, board=board)
+    assert int(fp_c5.layer) == int(BoardLayer.BL_F_Cu)
+
+
+def test_commit_tab_preview_honors_cursor_dragged_final_poses(tmp_path, monkeypatch) -> None:
+    """Left-Click / Enter commit with cursor-carried `final_poses` persists the exact cursor-dropped coordinates."""
+    from tools import style_profile
+
+    monkeypatch.setenv("KICAD_PILOT_DATA_DIR", str(tmp_path))
+    board = _build_ldo_board()
+    pred = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    sid = pred["suggestion_id"]
+    ghost_tab.cycle_tab_candidate(suggestion_id=sid, selected_refs=["U2"], board=board)
+
+    custom_poses = [
+        {"ref": "C5", "x_mm": 18.5, "y_mm": 27.5, "rotation_deg": 90.0},
+        {"ref": "C7", "x_mm": 32.5, "y_mm": 24.0, "rotation_deg": 270.0},
+    ]
+    res = ghost_tab.commit_tab_preview(suggestion_id=sid, board=board, final_poses=custom_poses)
+    assert res["ok"] is True
+    assert res["action"] == "commit_place"
+    fp_c5 = next(f for f in board.get_footprints() if f.reference_field.text.value == "C5")
+    assert math.isclose(to_mm(fp_c5.position.x), 18.5, abs_tol=0.05)
+    assert math.isclose(to_mm(fp_c5.position.y), 27.5, abs_tol=0.05)
+
+
+def test_route_preview_auto_escalates_from_planar_to_aggressive(tmp_path, monkeypatch) -> None:
+    """When Planar routes 0 nets, preview_route_candidate automatically escalates to Direct -> Aggressive!"""
+    from tools import style_profile
+
+    monkeypatch.setenv("KICAD_PILOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("KICAD_PILOT_HEADLESS_PCB", "/tmp/dummy_escalation.kicad_pcb")
+    board = _MockBoard(width_mm=80.0, height_mm=60.0)
+    u1, u1_bb = _make_fp("U1", "MCU", 20.0, 30.0, [("1", 2.0, 0.0, "SIG_X")], w_mm=5.0, h_mm=5.0, locked=True)
+    r1, r1_bb = _make_fp("R1", "10k", 30.0, 30.0, [("1", -0.8, 0.0, "SIG_X"), ("2", 0.8, 0.0, "GND")], w_mm=2.0, h_mm=1.2)
+    board.add_fp(u1, u1_bb)
+    board.add_fp(r1, r1_bb)
+
+    seen_params: list[dict[str, Any]] = []
+
+    def _fake_route(sugg, b, board_was_explicit, *, mode_params=None):
+        seen_params.append(dict(mode_params or {}))
+        # Fail on Planar & Direct; succeed ONLY on Aggressive (`allow_blocker_shove=True`)!
+        if mode_params and mode_params.get("allow_blocker_shove"):
+            t = _make_track(22.0, 30.0, 29.2, 30.0, "SIG_X")
+            b.create_items([t])
+            return {"routed_nets": ["SIG_X"], "failed_nets": [], "tracks_created": 1, "vias_created": 0}
+        return {"routed_nets": [], "failed_nets": ["SIG_X"], "tracks_created": 0, "vias_created": 0}
+
+    monkeypatch.setattr(ghost_tab, "_route_local_nets_detailed", _fake_route)
+
+    rp = ghost_tab.preview_route_candidate(selected_refs=["U1"], board=board)
+    assert rp["ok"] is True
+    assert rp["stage"] == "route_previewed"
+    assert rp["candidate_mode"] == "aggressive"
+    assert rp["routed"] == 1
+    assert len(seen_params) == 3  # tried planar -> direct -> aggressive automatically!

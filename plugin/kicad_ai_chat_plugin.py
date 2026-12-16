@@ -1104,9 +1104,14 @@ class AIChatWebPanel(wx.Panel):
         self._tab_busy: bool = False
         self._last_char_hook_key: tuple[int, float] = (0, 0.0)
         self._app_char_hook_bound: bool = False
+        self._app_mouse_hooks_bound: bool = False
         self._ghost_pending_refs: list[str] | None = None
         self._ghost_pending_at: float = 0.0
         self._ghost_req_seq: int = 0
+        self._cursor_attach: dict | None = None
+        self._cursor_live_poses: list[dict] | None = None
+        self._preview_started_ts: float = 0.0
+        self._last_sel_push_ts: float = 0.0
 
         owner = wx.GetTopLevelParent(parent) or parent
         self._owner_frame = owner
@@ -1121,6 +1126,10 @@ class AIChatWebPanel(wx.Panel):
         self.SetSizer(sizer)
 
         self._web.Bind(_wx_html2.EVT_WEBVIEW_LOADED, self._on_loaded)
+        try:
+            self._web.Bind(_wx_html2.EVT_WEBVIEW_TITLE_CHANGED, self._on_webview_title)
+        except Exception:
+            pass
         self.Bind(wx.EVT_SYS_COLOUR_CHANGED, self._on_theme_changed)
         self.Bind(wx.EVT_SIZE, self._on_size)
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
@@ -1145,6 +1154,9 @@ class AIChatWebPanel(wx.Panel):
                     if app_inst is not None:
                         app_inst.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
                         self._app_char_hook_bound = True
+                        app_inst.Bind(wx.EVT_LEFT_DOWN, self._on_canvas_left_down)
+                        app_inst.Bind(wx.EVT_RIGHT_DOWN, self._on_canvas_right_down)
+                        self._app_mouse_hooks_bound = True
                 except Exception:
                     pass
 
@@ -1190,6 +1202,15 @@ class AIChatWebPanel(wx.Panel):
                 app_inst = wx.GetApp()
                 if app_inst is not None:
                     app_inst.Unbind(wx.EVT_CHAR_HOOK, handler=self._on_char_hook)
+            except Exception:
+                pass
+        if self._app_mouse_hooks_bound:
+            self._app_mouse_hooks_bound = False
+            try:
+                app_inst = wx.GetApp()
+                if app_inst is not None:
+                    app_inst.Unbind(wx.EVT_LEFT_DOWN, handler=self._on_canvas_left_down)
+                    app_inst.Unbind(wx.EVT_RIGHT_DOWN, handler=self._on_canvas_right_down)
             except Exception:
                 pass
         if not self._destroyed:
@@ -1341,6 +1362,300 @@ class AIChatWebPanel(wx.Panel):
         except Exception:
             pass
 
+    def _on_webview_title(self, evt) -> None:
+        """Sync Tab preview state from ui.html (`KP_TAB:{...}`) so canvas Enter/Click/Right-Click stay 100% synced."""
+        try:
+            title = str(evt.GetString() or "")
+            if title.startswith("KP_TAB:"):
+                raw = title[len("KP_TAB:") :]
+                if raw == "null":
+                    self._stop_cursor_attach()
+                    self._active_ghost = None
+                else:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict) and obj.get("stage"):
+                        self._active_ghost = obj
+                        st = str(obj.get("stage") or "")
+                        if st == "previewed" and obj.get("moves"):
+                            self._start_cursor_attach(
+                                obj.get("moves") or [],
+                                immediate=bool(obj.get("cursor_attach", False)),
+                            )
+                        elif st == "route_previewed":
+                            self._stop_cursor_attach()
+                            self._preview_started_ts = time.monotonic()
+                        else:
+                            self._stop_cursor_attach()
+        except Exception:
+            pass
+        evt.Skip()
+
+    def _read_kicad_cursor_mm(self) -> tuple[float, float] | None:
+        """Parse live PCB cursor coordinates `(x_mm, y_mm)` from KiCad's status bar."""
+        try:
+            if not _is_wx_alive(self._owner_frame):
+                return None
+            sb = self._owner_frame.GetStatusBar() if hasattr(self._owner_frame, "GetStatusBar") else None
+            if not _is_wx_alive(sb):
+                return None
+            texts = []
+            for i in range(sb.GetFieldsCount()):
+                t = sb.GetStatusText(i) or ""
+                if t:
+                    texts.append(t)
+            blob = " | ".join(texts)
+            m = re.search(r"\bX\s+(-?\d+(?:\.\d+)?)\s+Y\s+(-?\d+(?:\.\d+)?)", blob)
+            if not m:
+                return None
+            x_val = float(m.group(1))
+            y_val = float(m.group(2))
+            if re.search(r"\b(?:in|inch|inches)\b", blob, re.IGNORECASE) and not re.search(r"\bmm\b", blob, re.IGNORECASE):
+                x_val *= 25.4
+                y_val *= 25.4
+            elif re.search(r"\bmil(?:s)?\b", blob, re.IGNORECASE) and not re.search(r"\bmm\b", blob, re.IGNORECASE):
+                x_val *= 0.0254
+                y_val *= 0.0254
+            return (x_val, y_val)
+        except Exception:
+            return None
+
+    def _is_pcb_canvas_target(self, win) -> bool:
+        """True ONLY when a mouse event landed on KiCad's PCB drawing canvas (not chat webview, toolbar, or dialog)."""
+        try:
+            if not _is_wx_alive(win) or not _is_wx_alive(self._owner_frame):
+                return False
+            if hasattr(self._owner_frame, "IsActive") and not self._owner_frame.IsActive():
+                return False
+            if isinstance(
+                win,
+                (
+                    wx.Button,
+                    wx.ToolBar,
+                    wx.TextCtrl,
+                    wx.ComboBox,
+                    wx.CheckBox,
+                    wx.Slider,
+                    wx.StatusBar,
+                    wx.TreeCtrl,
+                    wx.ListCtrl,
+                    wx.Notebook,
+                ),
+            ):
+                return False
+            # Reject anything inside our AI Chat panel or its WebView
+            w = win
+            in_owner = False
+            while _is_wx_alive(w):
+                if w is self or w is self._web:
+                    return False
+                if w is self._owner_frame:
+                    in_owner = True
+                    break
+                if isinstance(w, wx.Dialog):
+                    return False
+                w = w.GetParent()
+            if not in_owner:
+                return False
+            cls = (win.GetClassName() or "").upper() if hasattr(win, "GetClassName") else ""
+            # KiCad's GAL canvas is typically EDA_DRAW_PANEL_GAL / wxGLCanvas / wxPanel inside PcbFrame
+            if any(bad in cls for bad in ("TOOLBAR", "STATUSBAR", "MENUBAR", "WEBVIEW", "AUITAB", "TREE", "LIST", "BUTTON", "TEXT", "CHOICE", "SPIN", "SCROLL")):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _start_cursor_attach(self, moves: list[dict], *, immediate: bool = False) -> None:
+        """Attach previewed footprints to the KiCad cursor for smooth live carry + Left-Click drop."""
+        if not moves:
+            self._stop_cursor_attach()
+            return
+        base_poses: list[dict] = []
+        for m in moves:
+            if not isinstance(m, dict) or not m.get("ref"):
+                continue
+            base_poses.append(
+                {
+                    "ref": str(m["ref"]),
+                    "x_mm": float(m["x_mm"]),
+                    "y_mm": float(m["y_mm"]),
+                    "rotation_deg": float(m.get("rotation_deg", 0.0)) % 360.0,
+                    **({"layer": str(m["layer"])} if m.get("layer") else {}),
+                }
+            )
+        if not base_poses:
+            self._stop_cursor_attach()
+            return
+        cx = sum(p["x_mm"] for p in base_poses) / len(base_poses)
+        cy = sum(p["y_mm"] for p in base_poses) / len(base_poses)
+        cur = self._read_kicad_cursor_mm()
+        self._cursor_attach = {
+            "base_poses": base_poses,
+            "centroid": (cx, cy),
+            "start_cursor": cur,
+            "immediate": bool(immediate),
+            "engaged": bool(immediate and cur is not None),
+            "rot_offset_deg": 0.0,
+            "last_dx": 0.0,
+            "last_dy": 0.0,
+            "last_rot": 0.0,
+        }
+        self._cursor_live_poses = [dict(p) for p in base_poses]
+        self._preview_started_ts = time.monotonic()
+        try:
+            self._sel_timer.Start(45)
+        except Exception:
+            pass
+
+    def _stop_cursor_attach(self) -> None:
+        was_active = self._cursor_attach is not None
+        self._cursor_attach = None
+        self._cursor_live_poses = None
+        if was_active:
+            try:
+                self._sel_timer.Start(300)
+            except Exception:
+                pass
+
+    def _rotate_cursor_preview_90(self) -> None:
+        """Rotate cursor-attached preview group 90 deg CCW around its centroid (R key while carrying)."""
+        st = self._cursor_attach
+        if not st:
+            return
+        st["rot_offset_deg"] = (float(st.get("rot_offset_deg") or 0.0) + 90.0) % 360.0
+        st["engaged"] = True
+        self._tick_cursor_attach(force=True)
+
+    def _tick_cursor_attach(self, force: bool = False) -> None:
+        """Translate/rotate previewed footprints smoothly in-process to follow KiCad's live cursor."""
+        st = self._cursor_attach
+        if not st or self._tab_busy or not isinstance(self._active_ghost, dict):
+            return
+        if self._active_ghost.get("stage") != "previewed":
+            self._stop_cursor_attach()
+            return
+        cur = self._read_kicad_cursor_mm()
+        if cur is None and not force:
+            return
+        cx, cy = st["centroid"]
+        if cur is not None:
+            if st["immediate"]:
+                st["engaged"] = True
+                dx = round((cur[0] - cx) * 10.0) / 10.0
+                dy = round((cur[1] - cy) * 10.0) / 10.0
+            else:
+                sc = st.get("start_cursor")
+                if sc is None:
+                    st["start_cursor"] = cur
+                    if not force:
+                        return
+                    dx, dy = 0.0, 0.0
+                else:
+                    raw_dx = cur[0] - sc[0]
+                    raw_dy = cur[1] - sc[1]
+                    if not st["engaged"]:
+                        if (raw_dx * raw_dx + raw_dy * raw_dy) < 1.44 and not force:
+                            return
+                        st["engaged"] = True
+                    dx = round(raw_dx * 10.0) / 10.0
+                    dy = round(raw_dy * 10.0) / 10.0
+        else:
+            dx, dy = float(st.get("last_dx") or 0.0), float(st.get("last_dy") or 0.0)
+
+        rot_off = float(st.get("rot_offset_deg") or 0.0)
+        if not force and abs(dx - st["last_dx"]) < 0.05 and abs(dy - st["last_dy"]) < 0.05 and abs(rot_off - st["last_rot"]) < 0.5:
+            return
+        st["last_dx"] = dx
+        st["last_dy"] = dy
+        st["last_rot"] = rot_off
+
+        board = _safe_get_board()
+        if board is None:
+            return
+        import math as _math
+
+        rad = _math.radians(-rot_off)  # KiCad CCW rotation in screen Y-down coords
+        cos_r, sin_r = _math.cos(rad), _math.sin(rad)
+        fp_map = {}
+        try:
+            for fp in board.GetFootprints():
+                r = fp.GetReference() or ""
+                if r:
+                    fp_map[r] = fp
+        except Exception:
+            return
+
+        new_live: list[dict] = []
+        moved_any = False
+        for bp in st["base_poses"]:
+            ref = bp["ref"]
+            ox = bp["x_mm"] - cx
+            oy = bp["y_mm"] - cy
+            rx = ox * cos_r - oy * sin_r
+            ry = ox * sin_r + oy * cos_r
+            nx = round(cx + rx + dx, 3)
+            ny = round(cy + ry + dy, 3)
+            nrot = round((bp["rotation_deg"] + rot_off) % 360.0, 2)
+            rec = {"ref": ref, "x_mm": nx, "y_mm": ny, "rotation_deg": nrot}
+            if bp.get("layer"):
+                rec["layer"] = bp["layer"]
+            new_live.append(rec)
+            fp = fp_map.get(ref)
+            if fp is not None:
+                try:
+                    fp.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(nx), pcbnew.FromMM(ny)))
+                    fp.SetOrientationDegrees(nrot)
+                    moved_any = True
+                except Exception:
+                    pass
+        self._cursor_live_poses = new_live
+        if moved_any:
+            try:
+                pcbnew.Refresh()
+            except Exception:
+                pass
+
+    def _on_canvas_left_down(self, evt) -> None:
+        """Left-click on PCB canvas while previewing -> commit placement/duplicate/route right at cursor!"""
+        try:
+            if (
+                not self._destroyed
+                and not _app_exiting
+                and not self._tab_busy
+                and self._editor == "pcb"
+                and self._ghost_enabled
+                and isinstance(self._active_ghost, dict)
+                and self._active_ghost.get("stage") in ("previewed", "route_previewed")
+                and (time.monotonic() - self._preview_started_ts) > 0.18
+                and self._is_pcb_canvas_target(evt.GetEventObject())
+            ):
+                poses = list(self._cursor_live_poses) if (self._cursor_attach and self._cursor_attach.get("engaged") and self._cursor_live_poses) else None
+                self._stop_cursor_attach()
+                self._commit_tab_preview(final_poses=poses)
+                return  # Swallow click so KiCad doesn't deselect or drag underneath!
+        except Exception:
+            pass
+        evt.Skip()
+
+    def _on_canvas_right_down(self, evt) -> None:
+        """Right-click on PCB canvas while previewing -> cancel & revert (same as Esc, no context menu)."""
+        try:
+            if (
+                not self._destroyed
+                and not _app_exiting
+                and not self._tab_busy
+                and self._editor == "pcb"
+                and self._ghost_enabled
+                and isinstance(self._active_ghost, dict)
+                and self._active_ghost.get("stage") in ("previewed", "route_previewed")
+                and self._is_pcb_canvas_target(evt.GetEventObject())
+            ):
+                self._stop_cursor_attach()
+                self._dismiss_active_ghost()
+                return  # Swallow right-click so KiCad's context menu doesn't pop up!
+        except Exception:
+            pass
+        evt.Skip()
+
     def _poll_selection(self) -> None:
         if self._destroyed or not _is_wx_alive(self) or not _is_wx_alive(self._web):
             self._sel_timer.stop_safely()
@@ -1351,6 +1666,13 @@ class AIChatWebPanel(wx.Panel):
         # Briefly pause board polling while the Save / Discard modal dialog is closing the frame
         if self._closing_ts and (time.time() - self._closing_ts) < 1.2:
             return
+        if self._cursor_attach is not None:
+            self._tick_cursor_attach()
+            # Throttle heavy selection scan to ~300ms while ticking cursor-attach at 45ms
+            now_m = time.monotonic()
+            if (now_m - self._last_sel_push_ts) < 0.30:
+                return
+            self._last_sel_push_ts = now_m
         self._push_selection(force=False)
         # Debounced Ghost Tab prediction trigger (uses existing ownerless timer — zero extra timers!)
         if (
@@ -1424,10 +1746,12 @@ class AIChatWebPanel(wx.Panel):
                 # Deduplicate when both owner frame and wx.GetApp() see the same keypress
                 if code == self._last_char_hook_key[0] and (now_ts - self._last_char_hook_key[1]) < 0.06:
                     return
-                if code == wx.WXK_TAB and not evt.CmdDown() and not evt.AltDown() and not is_ctrl:
+                # Note: macOS Cocoa sends BackTab (25) for Shift+Tab in addition to WXK_TAB + ShiftDown!
+                if code in (wx.WXK_TAB, 25) and not evt.CmdDown() and not evt.AltDown() and not is_ctrl:
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
-                    if evt.ShiftDown():
+                    if evt.ShiftDown() or code == 25:
+                        self._stop_cursor_attach()
                         self._preview_route_candidate(live_refs)
                     else:
                         space_held = False
@@ -1436,9 +1760,22 @@ class AIChatWebPanel(wx.Panel):
                         except Exception:
                             space_held = False
                         if space_held:
+                            self._stop_cursor_attach()
                             self._run_smart_tab(live_refs)
                         else:
                             self._cycle_tab_candidate(live_refs)
+                    return
+                if (
+                    code in (ord("R"), ord("r"))
+                    and self._cursor_attach is not None
+                    and isinstance(self._active_ghost, dict)
+                    and self._active_ghost.get("stage") == "previewed"
+                    and not evt.CmdDown()
+                    and not evt.AltDown()
+                    and not is_ctrl
+                ):
+                    self._last_char_hook_key = (code, now_ts)
+                    self._rotate_cursor_preview_90()
                     return
                 if (
                     code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER)
@@ -1450,12 +1787,15 @@ class AIChatWebPanel(wx.Panel):
                     and not is_ctrl
                 ):
                     self._last_char_hook_key = (code, now_ts)
-                    self._commit_tab_preview()
+                    poses = list(self._cursor_live_poses) if (self._cursor_attach and self._cursor_attach.get("engaged") and self._cursor_live_poses) else None
+                    self._stop_cursor_attach()
+                    self._commit_tab_preview(final_poses=poses)
                     return
                 is_cmd_dot = code == ord(".") and evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown()
                 if is_cmd_dot:
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
+                    self._stop_cursor_attach()
                     self._run_smart_tab(live_refs)
                     return
                 if (
@@ -1466,6 +1806,7 @@ class AIChatWebPanel(wx.Panel):
                     and not evt.ShiftDown()
                 ):
                     self._last_char_hook_key = (code, now_ts)
+                    self._stop_cursor_attach()
                     self._dismiss_active_ghost()
                     return
         except Exception:
@@ -1558,9 +1899,11 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Tab preview unavailable")
                 return
             if data.get("stage") == "noop":
+                self._stop_cursor_attach()
                 self._active_ghost = None
-                wx.CallAfter(self._push_ghost_to_webview, None)
-                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {data.get('message') or 'Already placed & routed'}")
+                msg = str(data.get("message") or "Nothing unplaced nearby")
+                wx.CallAfter(self._push_ghost_to_webview, {"noop": True, "message": msg})
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {msg}")
                 return
             nxt = {
                 **(ghost or {}),
@@ -1569,13 +1912,22 @@ class AIChatWebPanel(wx.Panel):
                 "suggestion_id": data.get("suggestion_id") or sid,
             }
             self._active_ghost = nxt
+            if nxt.get("stage") == "previewed" and nxt.get("moves"):
+                wx.CallAfter(
+                    self._start_cursor_attach,
+                    list(nxt.get("moves") or []),
+                    immediate=bool(nxt.get("cursor_attach", False)),
+                )
+            elif nxt.get("stage") == "route_previewed":
+                wx.CallAfter(self._stop_cursor_attach)
+                self._preview_started_ts = time.monotonic()
             wx.CallAfter(self._push_ghost_to_webview, nxt)
             lbl = data.get("candidate_label") or ""
             idx = int(data.get("candidate_index") or 0) + 1
             cnt = int(data.get("candidate_count") or 1)
             wx.CallAfter(
                 self._set_kicad_status,
-                f"KiCad Pilot: {idx}/{cnt} {lbl} — Tab to cycle, Enter to accept, Esc to cancel",
+                f"KiCad Pilot: {idx}/{cnt} {lbl} — Tab to cycle, Click/Enter to place, Right-Click/Esc to cancel",
             )
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1614,9 +1966,11 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Route preview failed")
                 return
             if data.get("stage") == "noop":
+                self._stop_cursor_attach()
                 self._active_ghost = None
-                wx.CallAfter(self._push_ghost_to_webview, None)
-                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {data.get('message') or 'No unrouted nets'}")
+                msg = str(data.get("message") or "No unrouted nets found")
+                wx.CallAfter(self._push_ghost_to_webview, {"noop": True, "message": msg})
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {msg}")
                 return
             nxt = {
                 **(ghost or {}),
@@ -1625,19 +1979,21 @@ class AIChatWebPanel(wx.Panel):
                 "suggestion_id": data.get("suggestion_id") or sid,
             }
             self._active_ghost = nxt
+            self._preview_started_ts = time.monotonic()
+            wx.CallAfter(self._stop_cursor_attach)
             wx.CallAfter(self._push_ghost_to_webview, nxt)
             lbl = data.get("candidate_label") or "Route"
             idx = int(data.get("candidate_index") or 0) + 1
             cnt = int(data.get("candidate_count") or 1)
             wx.CallAfter(
                 self._set_kicad_status,
-                f"KiCad Pilot: Route {idx}/{cnt} ({lbl}) — Shift+Tab to cycle, Enter to accept, Esc to cancel",
+                f"KiCad Pilot: Route {idx}/{cnt} ({lbl}) — Shift+Tab to cycle, Click/Enter to accept, Right-Click/Esc to cancel",
             )
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _commit_tab_preview(self) -> None:
-        """Enter key: Commit whichever Placement, Duplicate, Heal, or Route candidate is previewed."""
+    def _commit_tab_preview(self, final_poses: list[dict] | None = None) -> None:
+        """Enter / Left-Click: Commit whichever Placement, Duplicate, Heal, or Route candidate is previewed."""
         if self._tab_busy:
             return
         ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
@@ -1646,13 +2002,17 @@ class AIChatWebPanel(wx.Panel):
         sid = ghost.get("suggestion_id") or ghost.get("id")
         is_route = ghost.get("stage") == "route_previewed"
         busy_msg = "Committing route…" if is_route else "Committing placement…"
+        self._stop_cursor_attach()
         self._tab_busy = True
         wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
         wx.CallAfter(self._push_ghost_to_webview, {"processing": True, "message": busy_msg})
 
         def _worker():
             try:
-                data = _post_json_response("/tab/commit", {"suggestion_id": sid}, timeout=10.0)
+                body = {"suggestion_id": sid}
+                if final_poses:
+                    body["final_poses"] = final_poses
+                data = _post_json_response("/tab/commit", body, timeout=10.0)
             finally:
                 self._tab_busy = False
             if self._destroyed or _app_exiting:
@@ -1808,9 +2168,11 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Channel duplication unavailable")
                 return
             if data.get("stage") == "noop":
+                self._stop_cursor_attach()
                 self._active_ghost = None
-                wx.CallAfter(self._push_ghost_to_webview, None)
-                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {data.get('message') or 'No repeatable sibling channel'}")
+                msg = str(data.get("message") or "No repeatable sibling channel")
+                wx.CallAfter(self._push_ghost_to_webview, {"noop": True, "message": msg})
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {msg}")
                 return
             nxt = {
                 "has_suggestion": True,
@@ -1820,11 +2182,15 @@ class AIChatWebPanel(wx.Panel):
                 "anchor_ref": data.get("anchor_ref") or anchor,
                 "summary": data.get("summary") or "",
                 "parts": data.get("parts") or [],
+                "moves": data.get("moves") or [],
+                "cursor_attach": True,
                 "local_nets": data.get("local_nets") or [],
             }
             self._active_ghost = nxt
+            if nxt.get("moves"):
+                wx.CallAfter(self._start_cursor_attach, list(nxt["moves"]), immediate=True)
             wx.CallAfter(self._push_ghost_to_webview, nxt)
-            wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Channel duplicate preview ready — Tab to place, Esc to cancel")
+            wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Carrying 1 channel — Left-Click/Enter to place, R to rotate, Right-Click/Esc to cancel")
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2013,13 +2379,15 @@ class AIChatWebPanel(wx.Panel):
                     f"window.setSelectedItems && window.setSelectedItems({json.dumps(payload)});"
                 )
             _post_json("/selection", payload, timeout=0.5, blocking=False)
-            # Clear local cached suggestion when selection leaves the active cluster (ui.html runs the single 180ms poll)
+            # Clear local cached suggestion when selection leaves the active cluster —
+            # NEVER wipe an active unconfirmed placement or route preview (`previewed` / `route_previewed`)!
             if self._active_ghost:
-                cluster = {str(self._active_ghost.get("anchor_ref") or "")} | {
-                    str(r) for r in (self._active_ghost.get("parts") or [])
-                }
-                if not refs_set or not refs_set.issubset(cluster):
-                    if self._active_ghost.get("stage") != "previewed":
+                st_cur = str(self._active_ghost.get("stage") or "")
+                if st_cur not in ("previewed", "route_previewed"):
+                    cluster = {str(self._active_ghost.get("anchor_ref") or "")} | {
+                        str(r) for r in (self._active_ghost.get("parts") or [])
+                    }
+                    if not refs_set or not refs_set.issubset(cluster):
                         self._active_ghost = None
         except Exception:
             pass

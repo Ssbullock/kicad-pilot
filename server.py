@@ -4607,23 +4607,34 @@ async def tab_smart_endpoint(request: Request) -> JSONResponse:
             st_cl.discard("")
             if not refs or set(refs).issubset(st_cl):
                 staged_sugg = st_pair[1]
-    is_route_stage = bool(staged_sugg and staged_sugg.get("stage") == "placed")
-    busy_msg = "Smart routing cluster…" if is_route_stage else "Smart placing cluster…"
+    is_route_stage = bool(staged_sugg and staged_sugg.get("stage") in ("placed", "route_previewed"))
+    busy_msg = "Smart routing cluster…" if is_route_stage else "Smart placing / routing…"
     _broadcast_event({"type": "tab_status", "busy": True, "action": "smart", "message": busy_msg})
 
     async with _turn_lock:
         def _run_smart() -> tuple[dict[str, Any], Any, dict[str, Any]]:
             from tools.smart_tab import smart_preview_tab_suggestion, smart_route_tab_suggestion
+            import tools.ghost_tab as _gt
 
             before_snap = None
             try:
                 before_snap = _capture_board_snapshot()
             except Exception:
                 before_snap = None
-            if is_route_stage:
-                res = smart_route_tab_suggestion(
+            route_now = is_route_stage
+            if not route_now and refs:
+                # If nothing is unplaced for this selection but unrouted nets exist, jump straight to Smart Route!
+                try:
+                    probe = _gt.predict_ghost_suggestion(selected_refs=refs, draw_overlay=False, ignore_dismissals=True)
+                    if probe.get("has_suggestion") and probe.get("stage") == "placed":
+                        route_now = True
+                except Exception:
+                    pass
+            if route_now:
+                res = _gt.preview_route_candidate(
                     selected_refs=refs,
                     suggestion_id=suggestion_id,
+                    mode_id="smart",
                     data_dir=DATA_DIR,
                     preferred_provider=preferred_provider,
                 )
@@ -4635,7 +4646,7 @@ async def tab_smart_endpoint(request: Request) -> JSONResponse:
                     preferred_provider=preferred_provider,
                 )
             rev: dict[str, Any] = {}
-            if res.get("ok") and (res.get("action") == "smart_route" or res.get("stage") == "done") and before_snap is not None:
+            if res.get("ok") and res.get("stage") == "done" and before_snap is not None:
                 try:
                     after_snap = _capture_board_snapshot()
                     rev = _compute_revert_payload(before_snap, after_snap)
@@ -4683,21 +4694,11 @@ async def tab_smart_endpoint(request: Request) -> JSONResponse:
                 }
             )
 
-        if sid and before_snap is not None and res.get("stage") == "previewed":
+        if sid and before_snap is not None and res.get("stage") in ("previewed", "route_previewed"):
             _tab_preview_before_snaps[sid] = before_snap
             while len(_tab_preview_before_snaps) > 16:
                 _tab_preview_before_snaps.pop(next(iter(_tab_preview_before_snaps)), None)
-        sugg_pub = {
-            "has_suggestion": True,
-            "suggestion_id": sid,
-            "stage": res.get("stage", "previewed"),
-            "kind": res.get("kind"),
-            "summary": res.get("summary"),
-            "anchor_ref": res.get("anchor_ref"),
-            "parts": res.get("parts") or [],
-            "local_nets": res.get("local_nets") or [],
-            "mode": res.get("mode"),
-        }
+        sugg_pub = _build_tab_sugg_pub(res, sid)
         _broadcast_event({"type": "tab_status", "busy": False, "action": "smart", "suggestion": sugg_pub})
         return JSONResponse(res)
 
@@ -4711,6 +4712,7 @@ def _build_tab_sugg_pub(res: dict[str, Any], sid: str) -> dict[str, Any]:
         "summary": res.get("summary"),
         "anchor_ref": res.get("anchor_ref"),
         "parts": res.get("parts") or [],
+        "moves": res.get("moves") or [],
         "local_nets": res.get("local_nets") or [],
     }
     for k in (
@@ -4720,6 +4722,7 @@ def _build_tab_sugg_pub(res: dict[str, Any], sid: str) -> dict[str, Any]:
         "candidate_label",
         "candidate_hint",
         "archetype",
+        "cursor_attach",
         "routed_nets",
         "failed_nets",
         "tracks_created",
@@ -4883,6 +4886,8 @@ async def tab_commit_endpoint(request: Request) -> JSONResponse:
 
     suggestion_id = str(body.get("suggestion_id") or "").strip() or None
     conversation_id = str(body.get("conversation_id") or "").strip() or None
+    raw_final_poses = body.get("final_poses")
+    final_poses = raw_final_poses if isinstance(raw_final_poses, list) else None
 
     _broadcast_event({"type": "tab_status", "busy": True, "action": "commit", "message": "Committing…"})
     async with _turn_lock:
@@ -4901,7 +4906,11 @@ async def tab_commit_endpoint(request: Request) -> JSONResponse:
                     eff_prior = _capture_board_snapshot()
                 except Exception:
                     eff_prior = None
-            res = ghost_tab.commit_tab_preview(suggestion_id=suggestion_id, data_dir=DATA_DIR)
+            res = ghost_tab.commit_tab_preview(
+                suggestion_id=suggestion_id,
+                data_dir=DATA_DIR,
+                final_poses=final_poses,
+            )
             rev: dict[str, Any] = {}
             if res.get("ok") and eff_prior is not None:
                 try:

@@ -5433,6 +5433,7 @@ function renderGhostBanner() {
     sumEl.textContent = '';
     const sp = document.getElementById('tabStylePanel');
     if (sp) sp.classList.remove('visible');
+    syncTabStateToPlugin(null);
     return;
   }
 
@@ -5471,9 +5472,11 @@ function renderGhostBanner() {
   } else if (stage === 'previewed') {
     el.classList.add('stage-previewed');
     if (tagEl) tagEl.textContent = cTag || (g.kind === 'channel_replication' ? 'Duplicate' : 'Preview');
-    summary = partsCount
-      ? `Highlighting ${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''}${g.candidate_hint ? ' · ' + g.candidate_hint : ''}`
-      : summary;
+    summary = g.cursor_attach
+      ? `Carrying ${partsCount} ${partsCount === 1 ? 'part' : 'parts'} — Click/Enter to place · R rotate · Right-Click cancel`
+      : (partsCount
+          ? `${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''}${g.candidate_hint ? ' · ' + g.candidate_hint : ''} — Click/Enter to place`
+          : summary);
     if (commitBtn) commitBtn.style.display = 'inline-flex';
     if (commitLbl) commitLbl.textContent = 'Place';
     if (accBtn) { accBtn.className = 'ghost-act-btn smart'; accBtn.style.display = cCnt > 1 ? 'inline-flex' : 'none'; }
@@ -5508,6 +5511,27 @@ function renderGhostBanner() {
   sumEl.textContent = summary;
   sumEl.title = summary;
   el.classList.add('visible');
+  syncTabStateToPlugin(g);
+}
+
+let _lastPluginTabSync = '';
+function syncTabStateToPlugin(g) {
+  try {
+    const payload = (g && g.has_suggestion && g.stage)
+      ? JSON.stringify({
+          suggestion_id: g.suggestion_id || g.id || null,
+          stage: g.stage,
+          kind: g.kind || null,
+          anchor_ref: g.anchor_ref || null,
+          parts: Array.isArray(g.parts) ? g.parts : [],
+          moves: Array.isArray(g.moves) ? g.moves : [],
+          cursor_attach: Boolean(g.cursor_attach),
+        })
+      : 'null';
+    if (payload === _lastPluginTabSync) return;
+    _lastPluginTabSync = payload;
+    document.title = 'KP_TAB:' + payload;
+  } catch (_) {}
 }
 
 window.setGhostSuggestion = function(data) {
@@ -5516,10 +5540,18 @@ window.setGhostSuggestion = function(data) {
     return;
   }
   stopTabProcessing();
+  if (data && data.noop) {
+    state.ghostSuggestion = null;
+    renderGhostBanner();
+    syncTabStateToPlugin(null);
+    showHighlightToast(data.message || 'Nothing unplaced nearby', false);
+    return;
+  }
   if (data && data.has_suggestion && state.ghostTabEnabled && !state.busy && !state.cmdkBusy) {
     state.ghostSuggestion = data;
   } else {
     state.ghostSuggestion = null;
+    syncTabStateToPlugin(null);
   }
   renderGhostBanner();
 };
@@ -5530,6 +5562,13 @@ function scheduleGhostPredict() {
     state.ghostTimer = null;
   }
   if (!state.ghostTabEnabled || state.busy || state.cmdkBusy || state.tabProcessing || state.mode === 'plan') {
+    return;
+  }
+  // NEVER clobber an active unconfirmed placement or route preview when KiCad highlights previewed parts!
+  if (
+    state.ghostSuggestion
+    && (state.ghostSuggestion.stage === 'previewed' || state.ghostSuggestion.stage === 'route_previewed')
+  ) {
     return;
   }
   const refs = activeSelectedRefs();
@@ -5548,6 +5587,12 @@ function scheduleGhostPredict() {
 
 async function predictGhostSuggestion(refs) {
   if (!state.ghostTabEnabled || state.busy || state.cmdkBusy || state.tabProcessing || state.mode === 'plan') return;
+  if (
+    state.ghostSuggestion
+    && (state.ghostSuggestion.stage === 'previewed' || state.ghostSuggestion.stage === 'route_previewed')
+  ) {
+    return;
+  }
   if (state.ghostAbortCtrl) {
     try { state.ghostAbortCtrl.abort(); } catch (_) {}
   }

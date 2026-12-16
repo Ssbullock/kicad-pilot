@@ -64,16 +64,17 @@ DEFAULT_PROFILE: dict[str, Any] = {
 
 # Canonical Pareto strategy metadata
 PLACEMENT_MODES: tuple[dict[str, str], ...] = (
-    {"id": "electrical", "label": "Electrical", "hint": "Tightest pad-to-pad signal & power loop"},
-    {"id": "open_edge", "label": "Open Edge", "hint": "Biases passives to an alternate open side for bus escape"},
-    {"id": "dfm_grid", "label": "DFM Grid", "hint": "Generous rework clearance & aligned orthogonal rows"},
+    {"id": "electrical", "label": "Electrical", "hint": "Tightest pad-to-pad signal & power loop on F.Cu"},
+    {"id": "open_edge", "label": "Open Edge", "hint": "Biases passives to an alternate side for bus escape"},
+    {"id": "dfm_grid", "label": "DFM Grid", "hint": "Generous rework clearance & aligned 0.5 mm grid rows"},
+    {"id": "backside", "label": "Bottom Layer", "hint": "Flips small SMD passives to B.Cu behind anchor pins"},
 )
 
 ROUTING_MODES: tuple[dict[str, str], ...] = (
-    {"id": "planar", "label": "Planar", "hint": "Zero-via / unbroken B.Cu ground plane bias"},
-    {"id": "shortest", "label": "Shortest", "hint": "Direct compact path with clean layer jumps"},
-    {"id": "wide_clear", "label": "3W Clear", "hint": "Extra clearance to reduce crosstalk & ease fab"},
-    {"id": "smart", "label": "Smart Route", "hint": "Fast LLM planar breakout + priority Rust A*"},
+    {"id": "planar", "label": "Planar", "hint": "Strict single-layer F.Cu — zero vias, unbroken ground plane"},
+    {"id": "direct", "label": "Direct", "hint": "Multi-layer via jumps for shortest direct paths"},
+    {"id": "aggressive", "label": "Aggressive", "hint": "Full A* budget, blocker shove & under-body routing"},
+    {"id": "smart", "label": "Smart Route", "hint": "Fast LLM planar breakout + aggressive Rust A* completion"},
 )
 
 
@@ -205,8 +206,9 @@ def ordered_placement_modes(profile: dict[str, Any] | None = None) -> list[dict[
     # Physics prior from sliders
     priors = {
         "electrical": 1.0,
-        "open_edge": 0.4,
-        "dfm_grid": 1.5 if int(prof.get("dfm_margin", 45)) >= 75 else 0.2,
+        "open_edge": 0.45,
+        "dfm_grid": 1.5 if int(prof.get("dfm_margin", 45)) >= 75 else 0.25,
+        "backside": 0.10,
     }
     learned = (prof.get("preferences") or {}).get("placement") or {}
     use_learned = bool(prof.get("auto_rank", True))
@@ -238,8 +240,8 @@ def ordered_routing_modes(
 
     priors = {
         "planar": 1.4 if (via_av >= 65 or copper_layers <= 2) else 0.5,
-        "shortest": 1.2 if (via_av < 65 and copper_layers >= 4) else 0.9,
-        "wide_clear": 1.5 if sp_3w >= 75 else 0.4,
+        "direct": 1.2 if (via_av < 65 and copper_layers >= 4) else 0.9,
+        "aggressive": 0.4,
     }
     learned = (prof.get("preferences") or {}).get("routing") or {}
     use_learned = bool(prof.get("auto_rank", True))
@@ -272,28 +274,64 @@ def routing_params_for_mode(
 
     if mode_id == "planar":
         return {
-            "via_cost": 15000,
-            "layer_costs": [1.0, 6.0] if copper_layers <= 2 else None,
+            "via_cost": 18000,
+            "layers": ["F.Cu"],
+            "layer_costs": [1.0, 8.0] if copper_layers <= 2 else None,
             "clearance_mm": round(base_clearance_mm, 3),
+            "allow_blocker_shove": False,
+            "allow_escalation": False,
+            "body_keepouts": True,
+            "fast": True,
+            "negotiate": True,
         }
-    if mode_id == "shortest":
+    if mode_id in ("direct", "shortest"):
         return {
-            "via_cost": 220,
-            "layer_costs": [1.0, 1.2] if copper_layers <= 2 else None,
+            "via_cost": 110,
+            "layers": None,
+            "layer_costs": [1.0, 1.05] if copper_layers <= 2 else None,
             "clearance_mm": round(base_clearance_mm, 3),
+            "allow_blocker_shove": False,
+            "allow_escalation": True,
+            "body_keepouts": True,
+            "fast": True,
+            "negotiate": True,
+        }
+    if mode_id == "aggressive":
+        return {
+            "via_cost": 65,
+            "layers": None,
+            "layer_costs": [1.0, 1.0] if copper_layers <= 2 else None,
+            "clearance_mm": round(max(0.15, min(base_clearance_mm, 0.20)), 3),
+            "allow_blocker_shove": True,
+            "allow_escalation": True,
+            "body_keepouts": False,
+            "fast": False,
+            "negotiate": True,
         }
     if mode_id == "wide_clear":
         extra = round(0.10 + (sp_3w / 100.0) * 0.14, 3)  # +0.10..0.24 mm
         return {
             "via_cost": int(400 + via_av * 25),
+            "layers": None,
             "layer_costs": [1.0, 2.0] if copper_layers <= 2 else None,
             "clearance_mm": round(base_clearance_mm + extra, 3),
+            "allow_blocker_shove": False,
+            "allow_escalation": False,
+            "body_keepouts": True,
+            "fast": True,
+            "negotiate": True,
         }
     # Default profile-driven weights
     return {
         "via_cost": int(220 + (via_av / 100.0) * 3500),
+        "layers": None,
         "layer_costs": ([1.0, round(1.2 + (via_av / 100.0) * 3.5, 2)] if copper_layers <= 2 else None),
         "clearance_mm": round(base_clearance_mm + (0.06 if sp_3w >= 70 else 0.0), 3),
+        "allow_blocker_shove": False,
+        "allow_escalation": True,
+        "body_keepouts": True,
+        "fast": True,
+        "negotiate": True,
     }
 
 
@@ -306,12 +344,21 @@ def placement_params_for_mode(
     dfm = int(prof.get("dfm_margin", 45))
     dfm_extra = (dfm - 45) / 100.0 * 0.45  # -0.20 .. +0.25 mm
 
+    if mode_id == "backside":
+        return {
+            "min_gap_mm": round(max(0.55, 0.70 + max(0.0, dfm_extra)), 2),
+            "edge_margin_mm": 0.65,
+            "prefer_alternate_side": False,
+            "align_grid_mm": 0.25,
+            "target_layer": "B.Cu",
+        }
     if mode_id == "dfm_grid":
         return {
             "min_gap_mm": round(max(0.85, 1.15 + dfm_extra), 2),
             "edge_margin_mm": 0.9,
             "prefer_alternate_side": False,
             "align_grid_mm": 0.5,
+            "target_layer": "F.Cu",
         }
     if mode_id == "open_edge":
         return {
@@ -319,6 +366,7 @@ def placement_params_for_mode(
             "edge_margin_mm": 0.65,
             "prefer_alternate_side": True,
             "align_grid_mm": 0.25,
+            "target_layer": "F.Cu",
         }
     # electrical (default)
     return {
@@ -326,6 +374,7 @@ def placement_params_for_mode(
         "edge_margin_mm": 0.55,
         "prefer_alternate_side": False,
         "align_grid_mm": 0.0,
+        "target_layer": "F.Cu",
     }
 
 

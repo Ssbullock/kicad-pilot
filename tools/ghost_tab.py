@@ -544,8 +544,10 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
             continue
 
     routed_pad_count: dict[str, int] = {}
+    routed_nets_by_ref: dict[str, frozenset[str]] = {}
     for ref, m in fp_meta.items():
         touched = 0
+        touched_nets: set[str] = set()
         fp_layer = m["layer"]
         for p in m["pads"]:
             net = p["net"]
@@ -559,8 +561,10 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
                 tol = pr + 0.15 + 0.5 * float(tr.get("width_mm") or 0.2)
                 if _pt_seg_dist(px, py, tr["sx"], tr["sy"], tr["ex"], tr["ey"]) <= tol:
                     touched += 1
+                    touched_nets.add(net)
                     break
         routed_pad_count[ref] = touched
+        routed_nets_by_ref[ref] = frozenset(touched_nets)
 
     board_key = str(getattr(board, "name", "") or id(board))
     prev_fp_poses = dict(_LAST_KNOWN_FP_POSES.get(board_key) or {})
@@ -572,7 +576,13 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
     updated_poses = dict(prev_fp_poses)
     for ref, m in fp_meta.items():
         if ref not in active_preview_refs:
-            updated_poses[ref] = (m["x_mm"], m["y_mm"], m["rotation_deg"])
+            updated_poses[ref] = (
+                m["x_mm"],
+                m["y_mm"],
+                m["rotation_deg"],
+                bool(m["is_offboard"]),
+                routed_nets_by_ref.get(ref, frozenset()),
+            )
     _LAST_KNOWN_FP_POSES[board_key] = updated_poses
 
     return {
@@ -864,6 +874,10 @@ def _detect_channel_replication(
     if not target_channels_raw:
         return None
 
+    # Duplicate ONE sibling channel at a time (keeps cursor-attached placement surgical!)
+    total_target_channels = len(target_channels_raw)
+    target_channels_raw = target_channels_raw[:1]
+
     src_ordered = _order_channel_refs(source_ch, fp_meta)
     src_anchor = src_ordered[0]
     sax, say = fp_meta[src_anchor]["x_mm"], fp_meta[src_anchor]["y_mm"]
@@ -1096,7 +1110,9 @@ def _detect_channel_replication(
         "channel_plan": {
             "source_refs": list(src_ordered),
             "target_channels": channel_plan_targets,
+            "remaining_channels": max(0, total_target_channels - 1),
         },
+        "cursor_attach": True,
         "dismissal_key": _make_dismissal_key("channel_replication", target_refs_all, (sax, say)),
     }
 
@@ -1206,11 +1222,20 @@ def _detect_elastic_heal(
         cur_x, cur_y, cur_rot = m["x_mm"], m["y_mm"], m["rotation_deg"]
         prev = prev_poses.get(ref)
         did_move = False
+        prev_was_offboard = False
+        prev_routed_nets: frozenset[str] = frozenset()
+        prev_xy = (cur_x, cur_y)
         if prev is not None:
-            px, py, prot = prev
+            px, py, prot = float(prev[0]), float(prev[1]), float(prev[2])
+            prev_was_offboard = bool(prev[3]) if len(prev) >= 4 else False
+            prev_routed_nets = prev[4] if len(prev) >= 5 else frozenset()
+            prev_xy = (px, py)
+            # NEVER false-positive Elastic Heal on a brand-new part just dragged in from the off-board ratsnest!
+            if prev_was_offboard:
+                continue
             if math.hypot(cur_x - px, cur_y - py) >= 0.4 or _angle_diff_deg(cur_rot, prot) >= 5.0:
                 did_move = True
-                old_poses_used[ref] = prev
+                old_poses_used[ref] = (px, py, prot)
 
         ref_broken: list[str] = []
         for p in m["pads"]:
@@ -1223,15 +1248,32 @@ def _detect_elastic_heal(
             if _pad_touches_any_track(p, m["layer"], trs):
                 continue
             # Pad is disconnected from an existing routed net!
-            # Confirm either the footprint just moved OR there is an orphaned dangling stub nearby!
-            if did_move or _has_dangling_stub_near_fp(
+            # Only trigger Elastic Heal if EITHER:
+            # 1) This pad's net WAS previously connected to copper before the drag (`net in prev_routed_nets`), OR
+            # 2) There is a genuine orphaned dangling stub right near the old/current pose!
+            # (Never fire on a global power rail like +5V/+12V just because tracks exist elsewhere on the board!)
+            is_global_pwr = _is_global_power_net(net) or is_power_net(net)
+            was_routed_before = did_move and (net in prev_routed_nets)
+            stub_radius = 4.5 if is_global_pwr else 6.5
+            has_stub = _has_dangling_stub_near_fp(
                 net,
                 fp_meta,
-                (cur_x, cur_y),
+                prev_xy if did_move else (cur_x, cur_y),
                 trs,
                 vias_by_net.get(net) or [],
-                search_radius_mm=10.0,
-            ):
+                search_radius_mm=stub_radius,
+            ) or (
+                did_move
+                and _has_dangling_stub_near_fp(
+                    net,
+                    fp_meta,
+                    (cur_x, cur_y),
+                    trs,
+                    vias_by_net.get(net) or [],
+                    search_radius_mm=stub_radius,
+                )
+            )
+            if (was_routed_before and not is_global_pwr) or has_stub:
                 if net not in broken_net_set:
                     broken_net_set.add(net)
                     broken_nets.append(net)
@@ -1633,6 +1675,7 @@ def _seed_passive_near_anchor_pin(
     min_gap_override: float | None = None,
     edge_margin_override: float | None = None,
     align_grid_mm: float = 0.0,
+    target_layer: str | None = None,
 ) -> tuple[float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
     """Find a fast, collision-free, space- and rotation-aware seed pose next to `anchor_meta`.
 
@@ -1649,7 +1692,9 @@ def _seed_passive_near_anchor_pin(
     orig_pos = (pm["x_mm"], pm["y_mm"])
     orig_rot = pm["rotation_deg"]
     orig_bb = pm["bbox"]
-    sides = pm["sides"]
+    eff_layer = target_layer if target_layer in ("F.Cu", "B.Cu") else str(pm.get("layer") or "F.Cu")
+    is_backside = eff_layer == "B.Cu" and str(pm.get("layer") or "F.Cu") != "B.Cu" and not pm.get("has_pth")
+    sides = {"B.Cu"} if is_backside else pm["sides"]
     pw = max(orig_bb[2] - orig_bb[0], 0.8)
     ph = max(orig_bb[3] - orig_bb[1], 0.8)
     half_max = 0.5 * max(pw, ph)
@@ -1719,8 +1764,27 @@ def _seed_passive_near_anchor_pin(
             seen_c.add(k)
             cand_centers.append((round(x, 3), round(y, 3)))
 
+    # Backside (B.Cu) mode: prioritize centers directly behind the anchor's target pad(s) first!
+    if is_backside:
+        for bdx, bdy in (
+            (0.0, 0.0),
+            (0.8, 0.0),
+            (-0.8, 0.0),
+            (0.0, 0.8),
+            (0.0, -0.8),
+            (1.6, 0.0),
+            (-1.6, 0.0),
+            (0.0, 1.6),
+            (0.0, -1.6),
+            (1.4, 1.4),
+            (-1.4, 1.4),
+            (1.4, -1.4),
+            (-1.4, -1.4),
+        ):
+            _add_c(tx + bdx, ty + bdy)
+
     # Fast-mode flag for secondary Pareto candidate generation (fewer redundant outer rings)
-    fast_alt = prefer_alternate_side or (min_gap_override is not None) or (align_grid_mm > 0.0)
+    fast_alt = prefer_alternate_side or is_backside or (min_gap_override is not None) or (align_grid_mm > 0.0)
     gaps = (
         (max(1.2, preferred_gap + 0.15), 2.3, 3.6, 5.2, 7.2)
         if fast_alt and large_or_multipin
@@ -1861,7 +1925,7 @@ def _seed_passive_near_anchor_pin(
                 if local_copper is not None:
                     copper_penalty = _pad_copper_short_penalty(
                         cand_pads,
-                        str(pm.get("layer") or "F.Cu"),
+                        eff_layer,
                         local_copper[0],
                         local_copper[1],
                     )
@@ -2045,25 +2109,11 @@ def _detect_passive_autocomplete(
                 if not _eligible_support_part(nb, allow_small_ic=(depth == 0 and anchor_is_passive)):
                     continue
                 is_off = pm["is_offboard"]
-                # NEVER move a component that is ALREADY placed on-board (except a genuinely far >25 mm
-                # unrouted orphan on a local 1-hop net, or a nearby 180-deg backwards passive).
+                # NEVER snatch or preview a component that is ALREADY placed on-board!
+                if not is_off:
+                    continue
                 cur_xy = (cur_meta["x_mm"], cur_meta["y_mm"])
                 dist_est = math.hypot(pm["x_mm"] - cur_xy[0], pm["y_mm"] - cur_xy[1])
-                if not is_off:
-                    if depth >= 1:
-                        continue
-                    is_backwards_close = False
-                    if dist_est <= 6.5 and len(pm["pads"]) == 2:
-                        apads = [p for p in cur_meta["pads"] if p["net"] == net]
-                        mp = [p for p in pm["pads"] if p["net"] == net]
-                        op = [p for p in pm["pads"] if p["net"] != net]
-                        if apads and mp and op:
-                            tp = min(apads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
-                            d_m = min(math.hypot(p["x_mm"] - tp["x_mm"], p["y_mm"] - tp["y_mm"]) for p in mp)
-                            d_o = min(math.hypot(p["x_mm"] - tp["x_mm"], p["y_mm"] - tp["y_mm"]) for p in op)
-                            is_backwards_close = d_m > d_o + 0.3
-                    if not is_backwards_close and dist_est <= 25.0:
-                        continue
                 seen_p.add(nb)
                 bfs_visited_nodes.add(nb)
                 needs_snap = is_off or dist_est > 6.0
@@ -2187,15 +2237,17 @@ def _detect_passive_autocomplete(
         ):
             return None
 
-    # Fixed obstacles: placed on-board footprints outside {anchor_ref} U cand_refs within ±26 mm
+    # Fixed obstacles: ALL placed on-board footprints outside {anchor_ref} U cand_refs (full board check, no blind spots!)
+    all_onboard_obs: list[tuple[float, float, float, float, set[str]]] = []
     fixed_obstacles: list[tuple[float, float, float, float, set[str]]] = []
     for ref, m in fp_meta.items():
         if ref == anchor_ref or ref in cand_refs or m["is_offboard"]:
             continue
         b = m["bbox"]
-        if b[2] < ax - 26.0 or b[0] > ax + 26.0 or b[3] < ay - 26.0 or b[1] > ay + 26.0:
-            continue
-        fixed_obstacles.append((b[0], b[1], b[2], b[3], set(m["sides"])))
+        rec = (b[0], b[1], b[2], b[3], set(m["sides"]))
+        all_onboard_obs.append(rec)
+        if b[2] >= ax - 36.0 and b[0] <= ax + 36.0 and b[3] >= ay - 36.0 and b[1] <= ay + 36.0:
+            fixed_obstacles.append(rec)
 
     # Obstacles list used during seeding (includes anchor + already seeded passives)
     seed_obstacles: list[tuple[float, float, float, float, set[str]]] = list(fixed_obstacles)
@@ -2506,12 +2558,73 @@ def _detect_passive_autocomplete(
     else:
         archetype = "Cluster"
 
-    # Build distinct Pareto placement candidates (Electrical, Open Edge, DFM Grid) in <90 ms total
+    # Strict full-board zero-overlap gate: NEVER preview ANY candidate whose moves overlap
+    # ANY on-board footprint (same side or PTH), keepout, Edge.Cuts, or sibling move!
+    full_board_with_anchor = list(all_onboard_obs) + [(ab[0], ab[1], ab[2], ab[3], set(anchor_meta["sides"]))]
+
+    def _candidate_moves_collision_free(m_list: list[dict[str, Any]]) -> bool:
+        placed_here: list[tuple[float, float, float, float, set[str]]] = []
+        for mv in m_list:
+            ref = mv["ref"]
+            pm = fp_meta.get(ref)
+            if pm is None:
+                continue
+            lyr = str(mv.get("layer") or pm.get("layer") or "F.Cu")
+            mv_sides = {"F.Cu", "B.Cu"} if pm.get("has_pth") else {lyr}
+            cbb = _transform_bbox(
+                pm["bbox"],
+                (pm["x_mm"], pm["y_mm"]),
+                pm["rotation_deg"],
+                (float(mv["x_mm"]), float(mv["y_mm"])),
+                float(mv["rotation_deg"]),
+            )
+            if not _pose_is_clear(
+                cbb,
+                mv_sides,
+                board_bbox,
+                full_board_with_anchor + placed_here,
+                keepouts,
+                min_gap_mm=0.25,
+                edge_margin_mm=0.35,
+            ):
+                return False
+            placed_here.append((cbb[0], cbb[1], cbb[2], cbb[3], mv_sides))
+        return True
+
+    # Ensure base moves carry explicit layer and pass the strict zero-overlap gate
+    for mv in moves:
+        mv.setdefault("layer", str(fp_meta[mv["ref"]].get("layer") or "F.Cu"))
+    if not _candidate_moves_collision_free(moves):
+        # Fall back to the raw collision-free seeded working poses if solve_cluster_layout nudged into an edge/obstacle
+        seeded_moves: list[dict[str, Any]] = []
+        for ref in sorted(working.keys(), key=_ref_sort_key):
+            w = working[ref]
+            wb = w["bbox"]
+            seeded_moves.append(
+                {
+                    "ref": ref,
+                    "x_mm": round(float(w["x_mm"]), 3),
+                    "y_mm": round(float(w["y_mm"]), 3),
+                    "rotation_deg": round(float(w["rotation_deg"]) % 360.0, 2),
+                    "layer": str(fp_meta[ref].get("layer") or "F.Cu"),
+                    "bbox_w": round(wb[2] - wb[0], 3),
+                    "bbox_h": round(wb[3] - wb[1], 3),
+                }
+            )
+        if seeded_moves and _candidate_moves_collision_free(seeded_moves):
+            moves = seeded_moves
+
+    # Build distinct Pareto placement candidates (Electrical, Open Edge, DFM Grid, Bottom Layer B.Cu)
     from tools.style_profile import (
         load_style_profile,
         ordered_placement_modes,
         placement_params_for_mode,
     )
+
+    try:
+        copper_layers_here = int(snap["board"].get_copper_layer_count()) if snap.get("board") is not None else 2
+    except Exception:
+        copper_layers_here = 2
 
     style_prof = load_style_profile()
     pareto_modes = ordered_placement_modes(style_prof)
@@ -2524,10 +2637,16 @@ def _detect_passive_autocomplete(
     }
     pareto_candidates: list[dict[str, Any]] = [base_candidate]
 
-    def _moves_sig(m_list: list[dict[str, Any]]) -> tuple[tuple[str, int, int, int], ...]:
+    def _moves_sig(m_list: list[dict[str, Any]]) -> tuple[tuple[str, int, int, int, str], ...]:
         return tuple(
             sorted(
-                (m["ref"], round(float(m["x_mm"]) * 2), round(float(m["y_mm"]) * 2), round(float(m["rotation_deg"]) / 90.0) % 4)
+                (
+                    m["ref"],
+                    round(float(m["x_mm"]) * 2),
+                    round(float(m["y_mm"]) * 2),
+                    round(float(m["rotation_deg"]) / 90.0) % 4,
+                    str(m.get("layer") or "F.Cu"),
+                )
                 for m in m_list
             )
         )
@@ -2536,9 +2655,13 @@ def _detect_passive_autocomplete(
 
     def _build_alt_mode_moves(mode_meta: dict[str, str]) -> list[dict[str, Any]]:
         mp = placement_params_for_mode(mode_meta["id"], style_prof)
-        alt_obs = list(fixed_obstacles) + [(ab[0], ab[1], ab[2], ab[3], set(anchor_meta["sides"]))]
+        want_backside = mp.get("target_layer") == "B.Cu"
+        if want_backside and copper_layers_here < 2:
+            return []
+        alt_obs = list(all_onboard_obs) + [(ab[0], ab[1], ab[2], ab[3], set(anchor_meta["sides"]))]
         alt_working: dict[str, dict[str, Any]] = {}
         alt_moves: list[dict[str, Any]] = []
+        any_flipped_back = False
         for _sk, ref, shared_net, parent_ref, _hop_d, _dh, _ns in candidates:
             pm = fp_meta[ref]
             p_meta = alt_working.get(parent_ref) or fp_meta.get(parent_ref, anchor_meta)
@@ -2546,6 +2669,18 @@ def _detect_passive_autocomplete(
             if not p_pads:
                 continue
             tp = min(p_pads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
+            # In Bottom Layer mode, flip small SMD passives (<= 4 pads, no PTH, <= 5.5 mm) to B.Cu!
+            can_flip_back = (
+                want_backside
+                and not pm.get("has_pth")
+                and len(pm["pads"]) <= 4
+                and max(pm["bbox_w"], pm["bbox_h"]) <= 5.5
+                and str(pm.get("layer") or "F.Cu") == "F.Cu"
+            )
+            eff_layer = "B.Cu" if can_flip_back else str(pm.get("layer") or "F.Cu")
+            if can_flip_back:
+                any_flipped_back = True
+            eff_sides = {"F.Cu", "B.Cu"} if pm.get("has_pth") else {eff_layer}
             seeded = _seed_passive_near_anchor_pin(
                 pm,
                 p_meta,
@@ -2559,6 +2694,7 @@ def _detect_passive_autocomplete(
                 min_gap_override=float(mp["min_gap_mm"]),
                 edge_margin_override=float(mp["edge_margin_mm"]),
                 align_grid_mm=float(mp["align_grid_mm"]),
+                target_layer=eff_layer,
             )
             if seeded is None and p_meta is not anchor_meta:
                 a_pads = [p for p in anchor_meta["pads"] if p["net"] == shared_net]
@@ -2576,29 +2712,42 @@ def _detect_passive_autocomplete(
                         min_gap_override=float(mp["min_gap_mm"]),
                         edge_margin_override=float(mp["edge_margin_mm"]),
                         align_grid_mm=float(mp["align_grid_mm"]),
+                        target_layer=eff_layer,
                     )
             if seeded is None:
                 continue
             sx, sy, srot, sbb, spads = seeded
-            alt_working[ref] = {**pm, "x_mm": sx, "y_mm": sy, "rotation_deg": srot, "bbox": sbb, "pads": spads}
-            alt_obs.append((sbb[0], sbb[1], sbb[2], sbb[3], set(pm["sides"])))
+            alt_working[ref] = {
+                **pm,
+                "x_mm": sx,
+                "y_mm": sy,
+                "rotation_deg": srot,
+                "layer": eff_layer,
+                "sides": eff_sides,
+                "bbox": sbb,
+                "pads": spads,
+            }
+            alt_obs.append((sbb[0], sbb[1], sbb[2], sbb[3], eff_sides))
             alt_moves.append(
                 {
                     "ref": ref,
                     "x_mm": round(sx, 3),
                     "y_mm": round(sy, 3),
                     "rotation_deg": round(srot, 2),
+                    "layer": eff_layer,
                     "bbox_w": round(sbb[2] - sbb[0], 3),
                     "bbox_h": round(sbb[3] - sbb[1], 3),
                 }
             )
+        if want_backside and not any_flipped_back:
+            return []
         return alt_moves
 
-    # Only spend ~15ms generating alt Pareto candidates when we actually have offboard/snapped parts
+    # Generate alt Pareto candidates & filter through strict full-board zero-overlap gate!
     if any_needs_snap:
         for alt_m in pareto_modes[1:]:
             am = _build_alt_mode_moves(alt_m)
-            if len(am) == len(moves):
+            if len(am) == len(moves) and _candidate_moves_collision_free(am):
                 sig = _moves_sig(am)
                 if sig not in seen_sigs:
                     seen_sigs.add(sig)
@@ -3109,7 +3258,7 @@ def _select_refs_on_board(board: Any, refs: Iterable[str]) -> int:
 
 
 def _restore_preview_poses(board: Any, suggestion: dict[str, Any]) -> int:
-    """Restore footprints moved during Stage-1 Preview back to their exact pre-preview poses."""
+    """Restore footprints moved during Stage-1 Preview back to their exact pre-preview poses & layers."""
     orig_poses = suggestion.get("original_poses") or {}
     if not orig_poses:
         return 0
@@ -3119,6 +3268,7 @@ def _restore_preview_poses(board: Any, suggestion: dict[str, Any]) -> int:
             "x_mm": float(pose["x_mm"]),
             "y_mm": float(pose["y_mm"]),
             "rotation_deg": float(pose["rotation_deg"]),
+            **({"layer": pose["layer"]} if pose.get("layer") else {}),
         }
         for ref, pose in orig_poses.items()
     ]
@@ -3173,6 +3323,8 @@ def _suggestion_public_payload(s: dict[str, Any], elapsed_ms: float) -> dict[str
     }
     if s.get("archetype"):
         payload["archetype"] = s["archetype"]
+    if s.get("cursor_attach"):
+        payload["cursor_attach"] = True
     if s.get("broken_nets"):
         payload["broken_nets"] = list(s["broken_nets"])
     if c_cnt > 0:
@@ -3303,6 +3455,15 @@ def _apply_moves_directly(board: Any, moves: list[dict[str, Any]], commit_msg: s
             continue
         fp.position = Vector2.from_xy_mm(float(m["x_mm"]), float(m["y_mm"]))
         fp.orientation = Angle.from_degrees(float(m["rotation_deg"]))
+        target_lyr = str(m.get("layer") or "").strip()
+        if target_lyr in ("F.Cu", "B.Cu"):
+            want_lid = int(BoardLayer.BL_B_Cu) if target_lyr == "B.Cu" else int(BoardLayer.BL_F_Cu)
+            cur_lid = int(getattr(fp, "layer", BoardLayer.BL_F_Cu))
+            if cur_lid != want_lid:
+                try:
+                    fp.layer = want_lid
+                except Exception:
+                    pass
         if getattr(fp, "locked", False):
             try:
                 fp.locked = False
@@ -3512,14 +3673,19 @@ def _route_local_nets_detailed(
             for wave_nets in waves:
                 se_subsets = {n: pad_subsets[n] for n in wave_nets if n in pad_subsets}
                 ar_kwargs: dict[str, Any] = {
-                    "fast": True,
+                    "fast": bool(mode_params.get("fast", True)) if mode_params else True,
                     "in_process": True,
                     "pad_subsets": se_subsets or None,
-                    "allow_blocker_shove": False,
+                    "allow_blocker_shove": bool(mode_params.get("allow_blocker_shove", False)) if mode_params else False,
+                    "allow_escalation": bool(mode_params.get("allow_escalation", False)) if mode_params else False,
+                    "body_keepouts": bool(mode_params.get("body_keepouts", True)) if mode_params else True,
+                    "negotiate": bool(mode_params.get("negotiate", True)) if mode_params else True,
                     "refill_zones": False,
                     "verify_drc": False,
                 }
                 if mode_params:
+                    if mode_params.get("layers") is not None:
+                        ar_kwargs["layers"] = list(mode_params["layers"])
                     if mode_params.get("via_cost") is not None:
                         ar_kwargs["via_cost"] = int(mode_params["via_cost"])
                     if mode_params.get("layer_costs") is not None:
@@ -3699,10 +3865,12 @@ def preview_tab_suggestion(
         fp = by_ref.get(ref)
         if fp is None:
             continue
+        cur_lid = int(getattr(fp, "layer", BoardLayer.BL_F_Cu))
         orig_poses[ref] = {
             "x_mm": float(to_mm(fp.position.x)),
             "y_mm": float(to_mm(fp.position.y)),
             "rotation_deg": float(getattr(getattr(fp, "orientation", None), "degrees", 0.0) or 0.0) % 360.0,
+            "layer": "B.Cu" if cur_lid == int(BoardLayer.BL_B_Cu) else "F.Cu",
         }
 
     suggestion["original_poses"] = orig_poses
@@ -3719,6 +3887,8 @@ def preview_tab_suggestion(
         "summary": suggestion["summary"],
         "anchor_ref": suggestion["anchor_ref"],
         "parts": list(suggestion.get("parts") or []),
+        "moves": list(moves),
+        "cursor_attach": bool(suggestion.get("cursor_attach", False)),
         "local_nets": list(suggestion.get("local_nets") or []),
         "moved": moved_count,
         **({
@@ -4043,6 +4213,7 @@ def preview_route_candidate(
             board=board,
             data_dir=data_dir,
             preferred_provider=preferred_provider,
+            preview=True,
         )
         if sid:
             _store_active_ghost(sid, suggestion)
@@ -4050,7 +4221,7 @@ def preview_route_candidate(
         failed_nets = list(sr.get("failed_nets") or [])
         tracks_created = int(sr.get("tracks_created") or 0)
         vias_created = int(sr.get("vias_created") or 0)
-        route_err = str(sr.get("route_error") or "")
+        route_err = str(sr.get("route_error") or sr.get("error") or "")
     else:
         # Resolve base clearance from board rules
         base_clr = 0.2
@@ -4061,13 +4232,75 @@ def preview_route_candidate(
             base_clr = float((pr.get("rules") or {}).get("min_clearance_mm") or 0.2)
         except Exception:
             pass
-        m_params = routing_params_for_mode(m_id, prof, copper_layers=copper_layers, base_clearance_mm=base_clr)
-        r_res = _route_local_nets_detailed(suggestion, board, board_was_explicit, mode_params=m_params)
-        routed_nets = list(r_res.get("routed_nets") or [])
-        failed_nets = list(r_res.get("failed_nets") or [])
-        tracks_created = int(r_res.get("tracks_created") or 0)
-        vias_created = int(r_res.get("vias_created") or 0)
-        route_err = str(r_res.get("error") or "")
+
+        # Run selected tier; if deterministic tier routes 0 nets OR produces the exact same track geometry
+        # as the previous previewed route, auto-escalate progressively (Planar -> Direct -> Aggressive)!
+        prev_route_sig = suggestion.get("last_route_sig")
+        tried_modes = [idx]
+        while True:
+            cur_mode = r_cands[idx]
+            m_id = cur_mode["id"]
+            if m_id == "smart":
+                break
+            chosen_mode = cur_mode
+            suggestion["route_candidate_index"] = idx
+            suggestion["route_candidate_mode"] = m_id
+            suggestion["route_candidate_label"] = cur_mode["label"]
+            suggestion["route_candidate_hint"] = cur_mode["hint"]
+            if m_id not in visited:
+                visited.append(m_id)
+                suggestion["visited_route_modes"] = visited
+
+            m_params = routing_params_for_mode(m_id, prof, copper_layers=copper_layers, base_clearance_mm=base_clr)
+            r_res = _route_local_nets_detailed(suggestion, board, board_was_explicit, mode_params=m_params)
+            routed_nets = list(r_res.get("routed_nets") or [])
+            failed_nets = list(r_res.get("failed_nets") or [])
+            tracks_created = int(r_res.get("tracks_created") or 0)
+            vias_created = int(r_res.get("vias_created") or 0)
+            route_err = str(r_res.get("error") or "")
+
+            # Check if we got real new distinct copper; if 0 nets routed or identical to previous, escalate!
+            cand_post_tr, cand_post_v = _snapshot_copper_records(board)
+            cand_added_tr = sorted(
+                (r["net"], r["layer"], r["sx"], r["sy"], r["ex"], r["ey"])
+                for r in cand_post_tr
+                if (r["net"], r["layer"], r["sx"], r["sy"], r["ex"], r["ey"]) not in pre_tr_sigs
+            )
+            cand_added_v = sorted(
+                (r["net"], r["x"], r["y"])
+                for r in cand_post_v
+                if (r["net"], r["x"], r["y"]) not in pre_v_sigs
+            )
+            cur_sig = (tuple(cand_added_tr), tuple(cand_added_v))
+
+            need_escalate = (
+                not mode_id
+                and (not routed_nets or (prev_route_sig is not None and cur_sig == prev_route_sig and len(cand_added_tr) > 0))
+            )
+            # Only escalate to next deterministic (non-smart) tier if we haven't tried it yet
+            next_idx = (idx + 1) % len(r_cands)
+            if (
+                need_escalate
+                and next_idx not in tried_modes
+                and r_cands[next_idx]["id"] != "smart"
+                and (not board_was_explicit or bool(os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip()))
+            ):
+                # Roll back the empty/duplicate attempt before escalating to the next more aggressive tier
+                tmp_undo = {
+                    "added_track_uids": [r["uid"] for r in cand_post_tr if r["uid"] and r["uid"] not in pre_tr_uids],
+                    "added_via_uids": [r["uid"] for r in cand_post_v if r["uid"] and r["uid"] not in pre_v_uids],
+                    "added_track_sigs": cand_added_tr,
+                    "added_via_sigs": cand_added_v,
+                    "ripped_tracks": [],
+                    "ripped_vias": [],
+                }
+                suggestion["route_preview_undo"] = tmp_undo
+                _restore_route_preview(board, suggestion)
+                idx = next_idx
+                tried_modes.append(idx)
+                continue
+            suggestion["last_route_sig"] = cur_sig
+            break
 
     # Compute exact added copper diff for lossless rollback on next cycle or Esc
     post_tr, post_v = _snapshot_copper_records(board)
@@ -4204,6 +4437,8 @@ def cycle_tab_candidate(
                 "summary": sugg["summary"],
                 "anchor_ref": sugg["anchor_ref"],
                 "parts": list(sugg.get("parts") or []),
+                "moves": list(sugg["moves"]),
+                "cursor_attach": bool(sugg.get("cursor_attach", False)),
                 "local_nets": list(sugg.get("local_nets") or []),
                 "moved": moved_count,
                 "candidate_index": nxt_idx,
@@ -4214,7 +4449,7 @@ def cycle_tab_candidate(
                 **({"archetype": sugg["archetype"]} if sugg.get("archetype") else {}),
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
-        # Only 1 placement candidate (e.g. Channel Duplicate): re-highlight cleanly & remind Enter to accept
+        # Only 1 placement candidate (e.g. Channel Duplicate): re-highlight cleanly & remind Enter/Click to accept
         _select_refs_on_board(board, sugg.get("parts") or [])
         return {
             "ok": True,
@@ -4225,6 +4460,8 @@ def cycle_tab_candidate(
             "summary": sugg["summary"],
             "anchor_ref": sugg["anchor_ref"],
             "parts": list(sugg.get("parts") or []),
+            "moves": list(sugg.get("moves") or []),
+            "cursor_attach": bool(sugg.get("cursor_attach", False)),
             "local_nets": list(sugg.get("local_nets") or []),
             "moved": len(sugg.get("moves") or []),
             "candidate_index": 0,
@@ -4258,10 +4495,16 @@ def cycle_tab_candidate(
         ignore_dismissals=True,
     )
     if not pred.get("has_suggestion"):
+        sel_lbl = ", ".join((selected_refs or [])[:3])
+        noop_msg = (
+            f"{sel_lbl}: nothing unplaced nearby (already placed & routed)"
+            if sel_lbl
+            else "Select a component on the board first"
+        )
         return {
             "ok": True,
             "stage": "noop",
-            "message": "Already placed & routed",
+            "message": noop_msg,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
     new_sid = pred["suggestion_id"]
@@ -4282,8 +4525,9 @@ def commit_tab_preview(
     suggestion_id: str | None = None,
     board: Any = None,
     data_dir: Path | None = None,
+    final_poses: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Enter key behavior: accept & commit whichever Placement, Duplicate, Heal, or Route candidate is previewed!"""
+    """Enter / Left-Click behavior: accept & commit whichever Placement, Duplicate, Heal, or Route candidate is previewed!"""
     from tools.style_profile import record_candidate_choice
 
     t0 = time.perf_counter()
@@ -4351,7 +4595,7 @@ def commit_tab_preview(
             [m for m in visited if m != chosen_mode],
             data_dir=data_dir,
         )
-    res = place_tab_suggestion(suggestion_id=sid, board=board)
+    res = place_tab_suggestion(suggestion_id=sid, board=board, final_poses=final_poses)
     res["action"] = "commit_place"
     res["candidate_mode"] = chosen_mode
     res["candidate_label"] = suggestion.get("candidate_label")
@@ -4361,8 +4605,9 @@ def commit_tab_preview(
 def place_tab_suggestion(
     suggestion_id: str | None = None,
     board: Any = None,
+    final_poses: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Stage 2 (2nd Tab): Confirm footprint placement (NO routing yet), then advance to Route-ready state."""
+    """Stage 2: Confirm footprint placement (including any cursor-carried final_poses), then advance to Route-ready state."""
     t0 = time.perf_counter()
     sid, suggestion = _resolve_active_suggestion(suggestion_id)
     if suggestion is None or sid is None:
@@ -4378,18 +4623,43 @@ def place_tab_suggestion(
         pass
 
     moves = list(suggestion.get("moves") or [])
-    stage = suggestion.get("stage", "ready")
-    if stage == "previewed":
-        # Real footprints are ALREADY sitting at the previewed coordinates!
-        moved_count = len(moves)
+    if final_poses:
+        # User dragged/rotated the cursor-attached preview before clicking/pressing Enter:
+        # commit those exact final coordinates & rotations via IPC!
+        pose_map = {str(p.get("ref") or ""): p for p in final_poses if isinstance(p, dict) and p.get("ref")}
+        updated_moves: list[dict[str, Any]] = []
+        for m in moves:
+            ref = m["ref"]
+            if ref in pose_map:
+                fp_p = pose_map[ref]
+                updated_moves.append(
+                    {
+                        **m,
+                        "x_mm": round(float(fp_p["x_mm"]), 3),
+                        "y_mm": round(float(fp_p["y_mm"]), 3),
+                        "rotation_deg": round(float(fp_p.get("rotation_deg", m.get("rotation_deg", 0.0))) % 360.0, 2),
+                        **({"layer": fp_p["layer"]} if fp_p.get("layer") else {}),
+                    }
+                )
+            else:
+                updated_moves.append(m)
+        moves = updated_moves
+        suggestion["moves"] = moves
+        moved_count = _apply_moves_directly(board, moves, f"KiCad Pilot Tab Place: {suggestion['summary']}")
         suggestion["original_poses"] = {}
     else:
-        moved_count = _apply_moves_helper(
-            board,
-            board_was_explicit,
-            moves,
-            f"KiCad Pilot Tab Place: {suggestion['summary']}",
-        )
+        stage = suggestion.get("stage", "ready")
+        if stage == "previewed":
+            # Real footprints are ALREADY sitting at the previewed coordinates!
+            moved_count = len(moves)
+            suggestion["original_poses"] = {}
+        else:
+            moved_count = _apply_moves_helper(
+                board,
+                board_was_explicit,
+                moves,
+                f"KiCad Pilot Tab Place: {suggestion['summary']}",
+            )
 
     # Settle visual selection back to the anchor so placed footprints look committed (no highlight clutter)
     anchor_ref = str(suggestion.get("anchor_ref") or "")

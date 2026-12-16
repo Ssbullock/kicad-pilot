@@ -1154,6 +1154,7 @@ def smart_route_tab_suggestion(
     board: Any = None,
     data_dir: Path | None = None,
     preferred_provider: str | None = None,
+    preview: bool = False,
 ) -> dict[str, Any]:
     """Smart Tab Routing (`Space+Tab` when parts are already placed):
     1) Single-shot fast LLM routing planner proposes clean planar `manual_traces` + priority `autoroute_order`.
@@ -1177,7 +1178,7 @@ def smart_route_tab_suggestion(
             if not selected_refs or set(selected_refs).issubset(cl_refs):
                 sid, sugg = st_sid, st_sugg
 
-    if sugg is None or sugg.get("stage") != "placed":
+    if sugg is None or sugg.get("stage") not in ("placed", "route_previewed"):
         pred = ghost_tab.predict_ghost_suggestion(
             selected_refs=selected_refs,
             board=board,
@@ -1202,9 +1203,9 @@ def smart_route_tab_suggestion(
     cluster_refs.discard("")
     pad_subsets = ghost_tab._build_cluster_pad_subsets(board, cluster_refs)
     explicit_local = [str(n) for n in (sugg.get("local_nets") or []) if str(n).strip()]
-    if sugg.get("kind") in ("cluster_route_ready", "multiselect_route") and explicit_local:
+    if sugg.get("kind") in ("cluster_route_ready", "multiselect_route", "elastic_heal") and explicit_local:
         local_nets = explicit_local
-        pad_subsets = {n: pad_subsets[n] for n in local_nets if n in pad_subsets}
+        pad_subsets = {} if sugg.get("kind") == "elastic_heal" else {n: pad_subsets[n] for n in local_nets if n in pad_subsets}
     else:
         local_nets = list(pad_subsets.keys()) if pad_subsets else explicit_local
 
@@ -1320,19 +1321,29 @@ def smart_route_tab_suggestion(
     route_err = ""
 
     if remaining_nets:
+        from tools.style_profile import routing_params_for_mode
+
         sub_sugg = {
             **sugg,
-            "kind": "cluster_route_ready",
+            "kind": "elastic_heal" if sugg.get("kind") == "elastic_heal" else "cluster_route_ready",
             "local_nets": remaining_nets,
         }
-        r_res = ghost_tab._route_local_nets_detailed(sub_sugg, board, board_was_explicit)
+        # Smart Route finishes remaining nets with Aggressive multi-layer Rust A* (full budget, shove, under-body)
+        # so it actually closes tough congested nets that standard fast A* dropped!
+        agg_params = routing_params_for_mode("aggressive")
+        r_res = ghost_tab._route_local_nets_detailed(
+            sub_sugg,
+            board,
+            board_was_explicit,
+            mode_params=agg_params,
+        )
         routed_nets.extend(n for n in (r_res.get("routed_nets") or []) if n not in routed_nets)
         failed_nets = [n for n in (r_res.get("failed_nets") or []) if n not in routed_nets]
         tracks_created += int(r_res.get("tracks_created") or 0)
         vias_created += int(r_res.get("vias_created") or 0)
         route_err = str(r_res.get("error") or "")
 
-    if sid:
+    if sid and not preview:
         ghost_tab._ACTIVE_GHOST.pop(sid, None)
 
     return {

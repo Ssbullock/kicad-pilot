@@ -553,6 +553,7 @@ def test_no_unguarded_schematic_writes_left() -> None:
         ("autoroute.py", "out_pcb.write_text("),
         ("datasheets.py", "dest.write_bytes("),
         ("server.py", "fpath.write_bytes(raw)"),  # chat screenshot attachments
+        ("style_profile.py", "path.write_text(json.dumps(prof, indent=2)"),  # ~/.kicad-pilot/style_profile.json
     }
     offenders = []
     for py in [*(ROOT / "tools").glob("*.py"), ROOT / "server.py"]:

@@ -4702,6 +4702,269 @@ async def tab_smart_endpoint(request: Request) -> JSONResponse:
         return JSONResponse(res)
 
 
+def _build_tab_sugg_pub(res: dict[str, Any], sid: str) -> dict[str, Any]:
+    pub: dict[str, Any] = {
+        "has_suggestion": True,
+        "suggestion_id": sid,
+        "stage": res.get("stage", "previewed"),
+        "kind": res.get("kind"),
+        "summary": res.get("summary"),
+        "anchor_ref": res.get("anchor_ref"),
+        "parts": res.get("parts") or [],
+        "local_nets": res.get("local_nets") or [],
+    }
+    for k in (
+        "candidate_index",
+        "candidate_count",
+        "candidate_mode",
+        "candidate_label",
+        "candidate_hint",
+        "archetype",
+        "routed_nets",
+        "failed_nets",
+        "tracks_created",
+        "vias_created",
+        "mode",
+    ):
+        if res.get(k) is not None:
+            pub[k] = res[k]
+    return pub
+
+
+async def tab_cycle_endpoint(request: Request) -> JSONResponse:
+    """Tab key: Preview Candidate #1 or cycle through Pareto candidates (1/3 -> 2/3 -> 3/3) cleanly."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+
+    raw_refs = body.get("selected_refs")
+    refs: list[str] | None = (
+        [str(r).strip() for r in raw_refs if str(r or "").strip()] if isinstance(raw_refs, list) else None
+    )
+    suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    preferred_provider = str(body.get("preferred_provider") or "").strip() or None
+
+    _broadcast_event({"type": "tab_status", "busy": True, "action": "cycle", "message": "Cycling candidate…"})
+    async with _turn_lock:
+        def _run_cycle() -> tuple[dict[str, Any], Any]:
+            import tools.ghost_tab as ghost_tab
+
+            # Only capture before_snap when NOT already previewing this suggestion
+            before_snap = None
+            existing = ghost_tab._ACTIVE_GHOST.get(suggestion_id) if suggestion_id else None
+            if existing is None:
+                st_p = ghost_tab._find_staged_suggestion()
+                if st_p is not None:
+                    existing = st_p[1]
+            if not (existing and existing.get("stage") in ("previewed", "route_previewed")):
+                try:
+                    before_snap = _capture_board_snapshot()
+                except Exception:
+                    before_snap = None
+            res = ghost_tab.cycle_tab_candidate(
+                suggestion_id=suggestion_id,
+                selected_refs=refs,
+                preferred_provider=preferred_provider,
+                data_dir=DATA_DIR,
+            )
+            return res, before_snap
+
+        try:
+            res, before_snap = await asyncio.to_thread(_run_cycle)
+        except Exception as exc:
+            err_msg = f"KiCad not connected: {exc}" if "IPC" in str(exc) else str(exc)
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "cycle", "error": err_msg})
+            _broadcast_event({"type": "tab_toast", "message": "KiCad IPC not connected", "is_error": True})
+            return JSONResponse({"ok": False, "stage": "error", "error": err_msg}, status_code=503)
+
+        if not res.get("ok"):
+            err_msg = str(res.get("error") or "Tab preview unavailable")
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "cycle", "error": err_msg})
+            return JSONResponse(res, status_code=400)
+
+        if res.get("stage") == "noop":
+            msg = str(res.get("message") or "Already placed & routed")
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "noop", "suggestion": None})
+            _broadcast_event({"type": "tab_toast", "message": msg, "is_error": False})
+            return JSONResponse(res)
+
+        sid = str(res.get("suggestion_id") or suggestion_id or "")
+        if sid and before_snap is not None and sid not in _tab_preview_before_snaps:
+            _tab_preview_before_snaps[sid] = before_snap
+            while len(_tab_preview_before_snaps) > 16:
+                _tab_preview_before_snaps.pop(next(iter(_tab_preview_before_snaps)), None)
+        sugg_pub = _build_tab_sugg_pub(res, sid)
+        _broadcast_event({"type": "tab_status", "busy": False, "action": "cycle", "suggestion": sugg_pub})
+        return JSONResponse(res)
+
+
+async def tab_route_preview_endpoint(request: Request) -> JSONResponse:
+    """Shift+Tab key: Preview & cycle Routing Pareto candidates (Planar -> Shortest -> 3W Clear -> Smart Route)."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+
+    raw_refs = body.get("selected_refs")
+    refs: list[str] | None = (
+        [str(r).strip() for r in raw_refs if str(r or "").strip()] if isinstance(raw_refs, list) else None
+    )
+    suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    mode_id = str(body.get("mode_id") or "").strip() or None
+    preferred_provider = str(body.get("preferred_provider") or "").strip() or None
+
+    _broadcast_event({"type": "tab_status", "busy": True, "action": "route_preview", "message": "Previewing route…"})
+    async with _turn_lock:
+        def _run_rp() -> tuple[dict[str, Any], Any]:
+            import tools.ghost_tab as ghost_tab
+
+            before_snap = None
+            existing = ghost_tab._ACTIVE_GHOST.get(suggestion_id) if suggestion_id else None
+            if existing is None:
+                st_p = ghost_tab._find_staged_suggestion()
+                if st_p is not None:
+                    existing = st_p[1]
+            if not (existing and existing.get("stage") == "route_previewed"):
+                try:
+                    before_snap = _capture_board_snapshot()
+                except Exception:
+                    before_snap = None
+            res = ghost_tab.preview_route_candidate(
+                selected_refs=refs,
+                suggestion_id=suggestion_id,
+                mode_id=mode_id,
+                preferred_provider=preferred_provider,
+                data_dir=DATA_DIR,
+            )
+            return res, before_snap
+
+        try:
+            res, before_snap = await asyncio.to_thread(_run_rp)
+        except Exception as exc:
+            err_msg = f"KiCad not connected: {exc}" if "IPC" in str(exc) else str(exc)
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "route_preview", "error": err_msg})
+            _broadcast_event({"type": "tab_toast", "message": "KiCad IPC not connected", "is_error": True})
+            return JSONResponse({"ok": False, "stage": "error", "error": err_msg}, status_code=503)
+
+        if not res.get("ok"):
+            err_msg = str(res.get("error") or "Route preview failed")
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "route_preview", "error": err_msg})
+            return JSONResponse(res, status_code=400)
+
+        if res.get("stage") == "noop":
+            msg = str(res.get("message") or "No unrouted nets found")
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "noop", "suggestion": None})
+            _broadcast_event({"type": "tab_toast", "message": msg, "is_error": False})
+            return JSONResponse(res)
+
+        sid = str(res.get("suggestion_id") or suggestion_id or "")
+        if sid and before_snap is not None and sid not in _tab_preview_before_snaps:
+            _tab_preview_before_snaps[sid] = before_snap
+            while len(_tab_preview_before_snaps) > 16:
+                _tab_preview_before_snaps.pop(next(iter(_tab_preview_before_snaps)), None)
+        sugg_pub = _build_tab_sugg_pub(res, sid)
+        _broadcast_event({"type": "tab_status", "busy": False, "action": "route_preview", "suggestion": sugg_pub})
+        return JSONResponse(res)
+
+
+async def tab_commit_endpoint(request: Request) -> JSONResponse:
+    """Enter key: Commit the currently previewed Placement, Duplicate, Heal, or Route candidate."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+
+    suggestion_id = str(body.get("suggestion_id") or "").strip() or None
+    conversation_id = str(body.get("conversation_id") or "").strip() or None
+
+    _broadcast_event({"type": "tab_status", "busy": True, "action": "commit", "message": "Committing…"})
+    async with _turn_lock:
+        prior_snap = _tab_preview_before_snaps.pop(suggestion_id, None) if suggestion_id else None
+
+        def _run_commit() -> tuple[dict[str, Any], dict[str, Any]]:
+            import tools.ghost_tab as ghost_tab
+
+            eff_prior = prior_snap
+            if eff_prior is None:
+                st_p = ghost_tab._find_staged_suggestion()
+                if st_p is not None:
+                    eff_prior = _tab_preview_before_snaps.pop(st_p[0], None)
+            if eff_prior is None:
+                try:
+                    eff_prior = _capture_board_snapshot()
+                except Exception:
+                    eff_prior = None
+            res = ghost_tab.commit_tab_preview(suggestion_id=suggestion_id, data_dir=DATA_DIR)
+            rev: dict[str, Any] = {}
+            if res.get("ok") and eff_prior is not None:
+                try:
+                    after_snap = _capture_board_snapshot()
+                    rev = _compute_revert_payload(eff_prior, after_snap)
+                except Exception:
+                    rev = {}
+            return res, rev
+
+        res, rev = await asyncio.to_thread(_run_commit)
+        if not res.get("ok"):
+            _broadcast_event({"type": "tab_status", "busy": False, "action": "commit", "error": res.get("error")})
+            return JSONResponse(res, status_code=400)
+
+        convo = (
+            _conversations[conversation_id]
+            if (conversation_id and conversation_id in _conversations)
+            else _ensure_active_convo()
+        )
+        is_route = res.get("action") == "commit_route" or res.get("stage") == "done"
+        is_heal = res.get("kind") == "elastic_heal"
+        added_changes, pub = _record_tab_changes(
+            convo,
+            action_key="autoroute_nets" if is_route else "move_footprints",
+            badge="Heal" if is_heal else ("Route" if is_route else "Place"),
+            label_prefix="Elastic Heal" if is_heal else ("Tab Route" if is_route else "Tab Place"),
+            suggestion_id=res.get("suggestion_id") or suggestion_id,
+            res=res,
+            rev=rev,
+        )
+        sid = str(res.get("suggestion_id") or suggestion_id or "")
+        next_stage = str(res.get("stage") or "done")
+        next_sugg = _build_tab_sugg_pub(res, sid) if next_stage == "placed" else None
+        _broadcast_event({"type": "tab_status", "busy": False, "action": "commit", "suggestion": next_sugg})
+        return JSONResponse(
+            {
+                **res,
+                "ok": True,
+                "change_ids": [c["id"] for c in added_changes],
+                "changes": pub,
+            }
+        )
+
+
+async def get_style_settings(request: Request) -> JSONResponse:
+    from tools.style_profile import public_style_payload
+
+    return JSONResponse(public_style_payload(DATA_DIR))
+
+
+async def update_style_settings(request: Request) -> JSONResponse:
+    from tools.style_profile import public_style_payload, save_style_profile
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
+    save_style_profile(body, DATA_DIR)
+    return JSONResponse(public_style_payload(DATA_DIR))
+
+
 app = Starlette(
     lifespan=_lifespan,
     middleware=[Middleware(LocalSecurityMiddleware)],
@@ -4722,6 +4985,8 @@ app = Starlette(
         Route("/agents", list_agents, methods=["GET"]),
         Route("/settings/provider", get_provider_settings, methods=["GET"]),
         Route("/settings/provider", update_provider_settings, methods=["POST"]),
+        Route("/settings/style", get_style_settings, methods=["GET"]),
+        Route("/settings/style", update_style_settings, methods=["POST"]),
         Route("/mentions", get_mentions, methods=["GET"]),
         Route("/conversations", list_conversations, methods=["GET"]),
         Route("/conversations/new", new_conversation, methods=["POST"]),
@@ -4756,6 +5021,9 @@ app = Starlette(
         Route("/tab/place", tab_place_endpoint, methods=["POST"]),
         Route("/tab/route", tab_route_endpoint, methods=["POST"]),
         Route("/tab/step", tab_step_endpoint, methods=["POST"]),
+        Route("/tab/cycle", tab_cycle_endpoint, methods=["POST"]),
+        Route("/tab/route-preview", tab_route_preview_endpoint, methods=["POST"]),
+        Route("/tab/commit", tab_commit_endpoint, methods=["POST"]),
         Route("/tab/duplicate", tab_duplicate_endpoint, methods=["POST"]),
         Route("/tab/smart", tab_smart_endpoint, methods=["POST"]),
         Route("/tab/cancel", tab_cancel_endpoint, methods=["POST"]),

@@ -133,6 +133,10 @@ def live_server():
         ("/ghost/predict", {"selected_refs": ["U2"], "draw_overlay": True}),
         ("/ghost/accept", {"suggestion_id": "g1", "route": True}),
         ("/ghost/dismiss", {"suggestion_id": "g1"}),
+        ("/tab/cycle", {"suggestion_id": "g1"}),
+        ("/tab/route-preview", {"suggestion_id": "g1"}),
+        ("/tab/commit", {"suggestion_id": "g1"}),
+        ("/settings/style", {"preset": "balanced"}),
     ],
 )
 def test_cmdk_and_ghost_endpoints_enforce_security(live_server, path: str, payload: dict) -> None:
@@ -514,12 +518,18 @@ def test_plugin_ast_cmdk_dialog_and_ghost_tab_wiring() -> None:
     for expected in (
         "/cmdk",
         "/ghost/predict",
+        "/tab/cycle",
+        "/tab/route-preview",
+        "/tab/commit",
         "/tab/step",
         "/tab/duplicate",
         "/tab/smart",
         "/tab/place",
         "/tab/route",
         "/tab/cancel",
+        "_cycle_tab_candidate",
+        "_preview_route_candidate",
+        "_commit_tab_preview",
         "_poll_ghost_tab_if_enabled",
         "EVT_CHAR_HOOK",
         "Ask KiCad Pilot to edit selection... (Enter to run, Esc to close)",
@@ -546,6 +556,10 @@ def test_ui_html_script_valid_js_and_cmdk_ghost_controls() -> None:
         'id="ghostTabToggle"',
         'id="ghostBanner"',
         'id="ghostAcceptBtn"',
+        'id="tabCommitBtn"',
+        'id="tabRouteBtn"',
+        'id="tabStyleBtn"',
+        'id="tabStylePanel"',
         'id="ghostDismissBtn"',
         'id="tabDupBtn"',
         "kicad_ghost_tab_enabled",
@@ -553,6 +567,10 @@ def test_ui_html_script_valid_js_and_cmdk_ghost_controls() -> None:
         "planHideBtn",
         "'/cmdk'",
         "'/ghost/predict'",
+        "'/tab/cycle'",
+        "'/tab/route-preview'",
+        "'/tab/commit'",
+        "'/settings/style'",
         "'/tab/preview'",
         "'/tab/place'",
         "'/tab/route'",
@@ -561,6 +579,12 @@ def test_ui_html_script_valid_js_and_cmdk_ghost_controls() -> None:
         "kp-tab-spinner",
     ):
         assert marker in html, f"Missing UI marker in ui.html: {marker}"
+
+    # Guard against accidental reintroduction of lightning bolts in the Tab Assist banner
+    banner_idx = html.find('id="ghostBanner"')
+    assert banner_idx != -1
+    banner_chunk = html[banner_idx : banner_idx + 2500]
+    assert "⚡" not in banner_chunk, "Tab Assist UI must remain clean monochrome without lightning bolts"
 
     m = re.search(r"<script>(.*)</script>", html, re.DOTALL)
     assert m is not None, "Could not locate <script> tag in ui.html"

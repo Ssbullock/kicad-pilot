@@ -2050,6 +2050,80 @@
     color: var(--muted);
     border-color: var(--border);
   }
+  .tab-style-panel {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    margin-top: 2px;
+    padding: 8px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--composer-bg);
+    font-size: 11px;
+  }
+  .tab-style-panel.visible { display: flex; }
+  .tab-style-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .tab-style-preset {
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .tab-style-preset:hover { background: var(--surface-hover); color: var(--text); }
+  .tab-style-preset.active {
+    background: var(--surface-hover);
+    border-color: var(--composer-border);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .tab-style-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 10.5px;
+  }
+  .tab-style-row input[type="range"] {
+    flex: 1;
+    min-width: 70px;
+    accent-color: var(--text);
+    cursor: pointer;
+  }
+  .tab-style-val {
+    width: 26px;
+    text-align: right;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    color: var(--text);
+  }
+  .tab-style-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--muted);
+    padding-top: 2px;
+    border-top: 1px solid var(--border);
+  }
+  .tab-style-reset {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 10px;
+    cursor: pointer;
+    text-decoration: underline;
+    padding: 0;
+  }
+  .tab-style-reset:hover { color: var(--text); }
 
   /* Floating Cursor-style Cmd+K Inline Command Overlay */
   .cmdk-backdrop {
@@ -2243,9 +2317,22 @@
         <button id="ghostDismissBtn" type="button" class="ghost-close-btn" title="Dismiss (Esc)" aria-label="Dismiss"><span id="ghostDismissLabel">×</span></button>
       </div>
       <div id="ghostBannerActions" class="ghost-banner-actions">
-        <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Next Tab step (Preview → Place → Route)"><span id="ghostAcceptLabel">Preview</span><span class="ghost-kbd">Tab</span></button>
+        <button id="tabCommitBtn" type="button" class="ghost-act-btn primary" style="display:none;" title="Commit active preview (Enter)"><span id="tabCommitLabel">Accept</span><span class="ghost-kbd">Enter</span></button>
+        <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Preview / cycle candidates (Tab)"><span id="ghostAcceptLabel">Preview</span><span class="ghost-kbd">Tab</span></button>
+        <button id="tabRouteBtn" type="button" class="ghost-act-btn smart" title="Route &amp; cycle routing candidates (Shift + Tab)"><span id="tabRouteLabel">Route</span><span class="ghost-kbd">Shift+Tab</span></button>
         <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart Place / Smart Route (Space + Tab or Cmd/Ctrl+.)"><span id="tabSmartLabel">Smart</span><span class="ghost-kbd">Space+Tab</span></button>
-        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" title="Duplicate repeated channel (Shift + Tab)"><span>Duplicate</span><span class="ghost-kbd">Shift+Tab</span></button>
+        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" style="display:none;" title="Duplicate repeated channel"><span>Duplicate</span></button>
+        <button id="tabStyleBtn" type="button" class="ghost-act-btn smart" title="Physics routing &amp; placement style weights"><span>Style</span></button>
+      </div>
+      <div id="tabStylePanel" class="tab-style-panel">
+        <div id="tabStylePresets" class="tab-style-presets"></div>
+        <label class="tab-style-row"><span>Via Aversion</span><input id="styleViaSlider" type="range" min="0" max="100" step="5" value="50" /><span id="styleViaVal" class="tab-style-val">50</span></label>
+        <label class="tab-style-row"><span>Spacing / 3W</span><input id="styleSpaceSlider" type="range" min="0" max="100" step="5" value="40" /><span id="styleSpaceVal" class="tab-style-val">40</span></label>
+        <label class="tab-style-row"><span>DFM Margin</span><input id="styleDfmSlider" type="range" min="0" max="100" step="5" value="45" /><span id="styleDfmVal" class="tab-style-val">45</span></label>
+        <div class="tab-style-foot">
+          <span id="styleLearnedInfo">Auto-ranking from choices</span>
+          <button id="styleResetPrefsBtn" type="button" class="tab-style-reset">Reset order</button>
+        </div>
       </div>
     </div>
     <div id="composerBox" class="composer">
@@ -4675,13 +4762,26 @@ promptEl.addEventListener('keydown', (e) => {
     if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       if (e.shiftKey) {
-        runDuplicateTab();
+        previewRouteCandidate();
       } else if (state.spaceDown) {
         state.spaceDown = false;
         runSmartTab();
       } else {
-        acceptGhostSuggestion();
+        cycleTabCandidate();
       }
+      return;
+    }
+    if (
+      e.key === 'Enter' &&
+      !e.shiftKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      state.ghostSuggestion &&
+      (state.ghostSuggestion.stage === 'previewed' || state.ghostSuggestion.stage === 'route_previewed')
+    ) {
+      e.preventDefault();
+      commitTabPreview();
       return;
     }
     const isCmdDot = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === '.';
@@ -4783,10 +4883,29 @@ document.addEventListener('keydown', (e) => {
         state.spaceDown = false;
         runSmartTab();
       } else if (isTabKey && e.shiftKey) {
-        runDuplicateTab();
+        previewRouteCandidate();
       } else {
-        acceptGhostSuggestion();
+        cycleTabCandidate();
       }
+      return;
+    }
+  }
+  if (
+    e.key === 'Enter' &&
+    !e.shiftKey &&
+    !e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !state.cmdkOpen &&
+    !promptEl.value.trim() &&
+    state.ghostSuggestion &&
+    (state.ghostSuggestion.stage === 'previewed' || state.ghostSuggestion.stage === 'route_previewed')
+  ) {
+    const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+    const inOther = (tag === 'input' || tag === 'textarea' || tag === 'select') && document.activeElement !== promptEl;
+    if (!inOther) {
+      e.preventDefault();
+      commitTabPreview();
       return;
     }
   }
@@ -5284,11 +5403,14 @@ function renderGhostBanner() {
   const el = document.getElementById('ghostBanner');
   const tagEl = document.getElementById('ghostBannerTag');
   const sumEl = document.getElementById('ghostBannerSummary');
+  const commitBtn = document.getElementById('tabCommitBtn');
+  const commitLbl = document.getElementById('tabCommitLabel');
   const accBtn = document.getElementById('ghostAcceptBtn');
   const accLbl = document.getElementById('ghostAcceptLabel');
+  const routeBtn = document.getElementById('tabRouteBtn');
+  const routeLbl = document.getElementById('tabRouteLabel');
   const smartBtn = document.getElementById('tabSmartBtn');
   const smartLbl = document.getElementById('tabSmartLabel');
-  const dupBtn = document.getElementById('tabDupBtn');
   const disBtn = document.getElementById('ghostDismissBtn');
   if (!el || !sumEl) return;
 
@@ -5300,10 +5422,7 @@ function renderGhostBanner() {
     if (tagEl) tagEl.textContent = 'Running';
     sumEl.textContent = msg;
     sumEl.title = msg;
-    if (accBtn) accBtn.disabled = true;
-    if (smartBtn) smartBtn.disabled = true;
-    if (dupBtn) dupBtn.disabled = true;
-    if (disBtn) disBtn.disabled = true;
+    [commitBtn, accBtn, routeBtn, smartBtn, disBtn].forEach(b => { if (b) b.disabled = true; });
     el.classList.add('visible', 'processing');
     return;
   }
@@ -5312,6 +5431,8 @@ function renderGhostBanner() {
   if (!g || !g.has_suggestion || !state.ghostTabEnabled) {
     el.classList.remove('visible');
     sumEl.textContent = '';
+    const sp = document.getElementById('tabStylePanel');
+    if (sp) sp.classList.remove('visible');
     return;
   }
 
@@ -5319,41 +5440,69 @@ function renderGhostBanner() {
   const partsCount = Array.isArray(g.parts) ? g.parts.length : 0;
   const netsCount = Array.isArray(g.local_nets) ? g.local_nets.length : (g.routes_count || 0);
   const anchor = g.anchor_ref || '';
-  if (accBtn) accBtn.disabled = false;
-  if (smartBtn) {
-    smartBtn.disabled = false;
-    smartBtn.style.display = 'inline-flex';
-    if (smartLbl) smartLbl.textContent = (stage === 'placed') ? 'Smart Route' : 'Smart';
-  }
-  if (dupBtn) {
-    dupBtn.disabled = false;
-    dupBtn.style.display = (stage === 'placed') ? 'none' : 'inline-flex';
-  }
+  const cIdx = Number.isInteger(g.candidate_index) ? g.candidate_index : 0;
+  const cCnt = Number.isInteger(g.candidate_count) ? g.candidate_count : 0;
+  const cLbl = g.candidate_label || '';
+  const cTag = cCnt > 1 ? `${cIdx + 1}/${cCnt} · ${cLbl}` : (cLbl || '');
+
+  [commitBtn, accBtn, routeBtn, smartBtn, disBtn].forEach(b => { if (b) b.disabled = false; });
   if (disBtn) {
-    disBtn.disabled = false;
-    disBtn.title = stage === 'previewed' ? 'Cancel preview & restore footprints (Esc)' : 'Dismiss (Esc)';
+    disBtn.title = (stage === 'previewed' || stage === 'route_previewed') ? 'Cancel preview & restore (Esc)' : 'Dismiss (Esc)';
   }
 
-  let summary = String(g.summary || g.description || g.label || 'Placement ready');
-  if (stage === 'previewed') {
+  let summary = String(g.summary || g.description || g.label || 'Ready');
+  if (stage === 'route_previewed') {
     el.classList.add('stage-previewed');
-    if (tagEl) tagEl.textContent = g.kind === 'channel_replication' ? 'Duplicate' : (g.mode === 'smart_llm' ? 'Smart' : 'Preview');
+    if (tagEl) tagEl.textContent = cTag || (g.kind === 'elastic_heal' ? 'Heal' : 'Route');
+    const rn = Array.isArray(g.routed_nets) ? g.routed_nets.length : 0;
+    const fn = Array.isArray(g.failed_nets) ? g.failed_nets.length : 0;
+    const tr = g.tracks_created || 0;
+    summary = rn > 0
+      ? `Previewing ${rn} ${rn === 1 ? 'net' : 'nets'} (${tr} segs${fn ? ', ' + fn + ' open' : ''})${g.candidate_hint ? ' — ' + g.candidate_hint : ''}`
+      : `Route preview (${cLbl || 'mode'}): 0 nets routed — cycle next`;
+    if (commitBtn) commitBtn.style.display = 'inline-flex';
+    if (commitLbl) commitLbl.textContent = g.kind === 'elastic_heal' ? 'Apply Heal' : 'Accept Route';
+    if (accBtn) { accBtn.className = 'ghost-act-btn smart'; accBtn.style.display = 'inline-flex'; }
+    if (accLbl) accLbl.textContent = 'Next';
+    if (routeBtn) routeBtn.style.display = 'inline-flex';
+    if (routeLbl) routeLbl.textContent = 'Next Route';
+    if (smartBtn) smartBtn.style.display = 'inline-flex';
+    if (smartLbl) smartLbl.textContent = 'Smart Route';
+  } else if (stage === 'previewed') {
+    el.classList.add('stage-previewed');
+    if (tagEl) tagEl.textContent = cTag || (g.kind === 'channel_replication' ? 'Duplicate' : 'Preview');
     summary = partsCount
-      ? `Highlighting ${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''} in KiCad`
+      ? `Highlighting ${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''}${g.candidate_hint ? ' · ' + g.candidate_hint : ''}`
       : summary;
-    if (accLbl) accLbl.textContent = 'Place';
+    if (commitBtn) commitBtn.style.display = 'inline-flex';
+    if (commitLbl) commitLbl.textContent = 'Place';
+    if (accBtn) { accBtn.className = 'ghost-act-btn smart'; accBtn.style.display = cCnt > 1 ? 'inline-flex' : 'none'; }
+    if (accLbl) accLbl.textContent = 'Next';
+    if (routeBtn) routeBtn.style.display = 'none';
+    if (smartBtn) smartBtn.style.display = 'inline-flex';
+    if (smartLbl) smartLbl.textContent = 'Smart';
   } else if (stage === 'placed') {
     el.classList.add('stage-placed');
-    if (tagEl) tagEl.textContent = 'Route';
-    summary = (g.kind === 'cluster_route_ready' || g.kind === 'multiselect_route')
+    if (tagEl) tagEl.textContent = g.kind === 'elastic_heal' ? 'Elastic Heal' : 'Route';
+    summary = (g.kind === 'cluster_route_ready' || g.kind === 'multiselect_route' || g.kind === 'elastic_heal')
       ? summary
       : (netsCount
-          ? `Placed ${partsCount || ''} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''} · route ${netsCount} ${netsCount === 1 ? 'net' : 'nets'}`.replace(/\s+/g, ' ').trim()
+          ? `Placed${anchor ? ' around ' + anchor : ''} · ${netsCount} ${netsCount === 1 ? 'net' : 'nets'} ready to route`
           : `Placed${anchor ? ' around ' + anchor : ''} · ready to route`);
-    if (accLbl) accLbl.textContent = 'Route';
+    if (commitBtn) commitBtn.style.display = 'none';
+    if (accBtn) { accBtn.className = 'ghost-act-btn smart'; accBtn.style.display = 'none'; }
+    if (routeBtn) { routeBtn.className = 'ghost-act-btn primary'; routeBtn.style.display = 'inline-flex'; }
+    if (routeLbl) routeLbl.textContent = g.kind === 'elastic_heal' ? 'Heal' : 'Route';
+    if (smartBtn) smartBtn.style.display = 'inline-flex';
+    if (smartLbl) smartLbl.textContent = 'Smart Route';
   } else {
-    if (tagEl) tagEl.textContent = g.kind === 'channel_replication' ? 'Duplicate' : 'Tab';
-    if (accLbl) accLbl.textContent = 'Preview';
+    if (tagEl) tagEl.textContent = g.kind === 'channel_replication' ? 'Duplicate' : (g.archetype || 'Tab');
+    if (commitBtn) commitBtn.style.display = 'none';
+    if (accBtn) { accBtn.className = 'ghost-act-btn primary'; accBtn.style.display = 'inline-flex'; }
+    if (accLbl) accLbl.textContent = g.kind === 'channel_replication' ? 'Duplicate' : 'Preview';
+    if (routeBtn) { routeBtn.className = 'ghost-act-btn smart'; routeBtn.style.display = 'none'; }
+    if (smartBtn) smartBtn.style.display = 'inline-flex';
+    if (smartLbl) smartLbl.textContent = 'Smart';
   }
 
   sumEl.textContent = summary;
@@ -5416,6 +5565,200 @@ async function predictGhostSuggestion(refs) {
     if (state.busy || state.cmdkBusy || state.tabProcessing || !state.ghostTabEnabled) return;
     state.ghostSuggestion = (data && data.has_suggestion) ? data : null;
     renderGhostBanner();
+  } catch (_) {}
+}
+
+async function cycleTabCandidate() {
+  if (state.tabProcessing) return;
+  if (state.ghostTimer) { clearTimeout(state.ghostTimer); state.ghostTimer = null; }
+  if (state.ghostAbortCtrl) { try { state.ghostAbortCtrl.abort(); } catch (_) {} }
+  let g = state.ghostSuggestion;
+  const refs = activeSelectedRefs();
+  if (g && g.has_suggestion && refs.length) {
+    const clSet = new Set([g.anchor_ref, ...(Array.isArray(g.parts) ? g.parts : [])].filter(Boolean));
+    const matches = g.kind === 'multiselect_route'
+      ? (refs.length === clSet.size && refs.every(r => clSet.has(r)))
+      : refs.every(r => clSet.has(r));
+    if (!matches) g = null;
+  }
+  const sid = (g && g.has_suggestion) ? (g.suggestion_id || g.id || null) : null;
+  const anchor = (g && g.anchor_ref) || refs[0] || '';
+  const stage = (g && g.stage) || 'ready';
+  startTabProcessing(
+    stage === 'route_previewed'
+      ? 'Next route candidate…'
+      : (stage === 'previewed' ? 'Next candidate…' : `Previewing${anchor ? ' around ' + anchor : ''}…`)
+  );
+  try {
+    const resp = await fetch('/tab/cycle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        suggestion_id: sid,
+        selected_refs: refs.length ? refs : null,
+        preferred_provider: state.selectedAgentId || null,
+      }),
+    });
+    const data = await resp.json();
+    stopTabProcessing();
+    if (!resp.ok || !data || !data.ok) {
+      showHighlightToast((data && data.error) || 'Tab preview unavailable', true);
+      renderGhostBanner();
+      return;
+    }
+    if (data.stage === 'noop') {
+      state.ghostSuggestion = null;
+      renderGhostBanner();
+      showHighlightToast(data.message || 'Already placed & routed', false);
+      return;
+    }
+    state.ghostSuggestion = { ...(g || {}), ...data, has_suggestion: true, suggestion_id: data.suggestion_id || sid };
+    renderGhostBanner();
+  } catch (err) {
+    stopTabProcessing();
+    renderGhostBanner();
+    showHighlightToast(`Tab preview failed: ${err}`, true);
+  }
+}
+
+async function previewRouteCandidate(modeId = null) {
+  if (state.tabProcessing) return;
+  if (state.ghostTimer) { clearTimeout(state.ghostTimer); state.ghostTimer = null; }
+  if (state.ghostAbortCtrl) { try { state.ghostAbortCtrl.abort(); } catch (_) {} }
+  let g = state.ghostSuggestion;
+  const refs = activeSelectedRefs();
+  if (g && g.has_suggestion && refs.length) {
+    const clSet = new Set([g.anchor_ref, ...(Array.isArray(g.parts) ? g.parts : [])].filter(Boolean));
+    if (!refs.every(r => clSet.has(r))) g = null;
+  }
+  const sid = (g && g.has_suggestion) ? (g.suggestion_id || g.id || null) : null;
+  const anchor = (g && g.anchor_ref) || refs[0] || '';
+  startTabProcessing(`Previewing route${anchor ? ' around ' + anchor : ''}…`);
+  try {
+    const resp = await fetch('/tab/route-preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        suggestion_id: sid,
+        selected_refs: refs.length ? refs : null,
+        mode_id: modeId,
+        preferred_provider: state.selectedAgentId || null,
+      }),
+    });
+    const data = await resp.json();
+    stopTabProcessing();
+    if (!resp.ok || !data || !data.ok) {
+      showHighlightToast((data && data.error) || 'Route preview failed', true);
+      renderGhostBanner();
+      return;
+    }
+    if (data.stage === 'noop') {
+      state.ghostSuggestion = null;
+      renderGhostBanner();
+      showHighlightToast(data.message || 'No unrouted nets found', false);
+      return;
+    }
+    state.ghostSuggestion = { ...(g || {}), ...data, has_suggestion: true, suggestion_id: data.suggestion_id || sid };
+    renderGhostBanner();
+  } catch (err) {
+    stopTabProcessing();
+    renderGhostBanner();
+    showHighlightToast(`Route preview failed: ${err}`, true);
+  }
+}
+
+async function commitTabPreview() {
+  if (state.tabProcessing) return;
+  const g = state.ghostSuggestion;
+  if (!g || !g.has_suggestion) return;
+  const sid = g.suggestion_id || g.id || null;
+  const isRoute = g.stage === 'route_previewed';
+  startTabProcessing(isRoute ? 'Committing route…' : 'Placing footprints…');
+  try {
+    const resp = await fetch('/tab/commit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ suggestion_id: sid, conversation_id: state.activeLocalId }),
+    });
+    const data = await resp.json();
+    stopTabProcessing();
+    if (!resp.ok || !data || !data.ok) {
+      showHighlightToast((data && data.error) || 'Commit failed', true);
+      renderGhostBanner();
+      return;
+    }
+    if (Array.isArray(data.changes)) {
+      state.changes = data.changes;
+      renderReviewTray();
+    }
+    if (data.stage === 'placed') {
+      state.ghostSuggestion = { ...(g || {}), ...data, has_suggestion: true, stage: 'placed' };
+      renderGhostBanner();
+      showHighlightToast(`Placed ${data.moved || 0} parts — Shift+Tab to route`, false);
+    } else {
+      state.ghostSuggestion = null;
+      renderGhostBanner();
+      const rn = Array.isArray(data.routed_nets) ? data.routed_nets.length : (data.routed || 0);
+      const tr = data.tracks_created || 0;
+      showHighlightToast(isRoute ? `Committed ${rn} ${rn === 1 ? 'net' : 'nets'} (${tr} segs)` : 'Placement committed', false);
+    }
+    loadBoardEntities();
+  } catch (err) {
+    stopTabProcessing();
+    renderGhostBanner();
+    showHighlightToast(`Commit failed: ${err}`, true);
+  }
+}
+
+async function loadStyleProfile() {
+  try {
+    const res = await (await fetch('/settings/style')).json();
+    if (res && res.ok) {
+      state.styleProfile = res.profile;
+      state.stylePresets = res.presets || [];
+      renderStylePanel();
+    }
+  } catch (_) {}
+}
+
+function renderStylePanel() {
+  const prof = state.styleProfile;
+  const presetsEl = document.getElementById('tabStylePresets');
+  if (!prof || !presetsEl) return;
+  const presets = state.stylePresets || [];
+  presetsEl.innerHTML = presets.map(p => (
+    `<button type="button" class="tab-style-preset ${prof.preset === p.id ? 'active' : ''}" data-preset="${esc(p.id)}" title="${esc(p.description || '')}">${esc(p.label)}</button>`
+  )).join('');
+  presetsEl.querySelectorAll('.tab-style-preset').forEach(btn => {
+    btn.onclick = () => saveStyleUpdate({ preset: btn.dataset.preset });
+  });
+  const setS = (id, vid, val) => {
+    const s = document.getElementById(id), v = document.getElementById(vid);
+    if (s) s.value = String(val);
+    if (v) v.textContent = String(val);
+  };
+  setS('styleViaSlider', 'styleViaVal', prof.via_aversion ?? 50);
+  setS('styleSpaceSlider', 'styleSpaceVal', prof.spacing_3w ?? 40);
+  setS('styleDfmSlider', 'styleDfmVal', prof.dfm_margin ?? 45);
+  const info = document.getElementById('styleLearnedInfo');
+  if (info) {
+    const n = prof.history_count || 0;
+    info.textContent = n > 0 ? `Learned from ${n} choice${n === 1 ? '' : 's'}` : 'Auto-ranking from choices';
+  }
+}
+
+async function saveStyleUpdate(patch) {
+  try {
+    const res = await (await fetch('/settings/style', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    })).json();
+    if (res && res.ok) {
+      state.styleProfile = res.profile;
+      state.stylePresets = res.presets || state.stylePresets;
+      renderStylePanel();
+    }
   } catch (_) {}
 }
 
@@ -5717,13 +6060,33 @@ document.getElementById('ghostTabToggle').onclick = (e) => {
     scheduleGhostPredict();
   }
 };
-document.getElementById('ghostAcceptBtn').onclick = acceptGhostSuggestion;
+document.getElementById('tabCommitBtn').onclick = commitTabPreview;
+document.getElementById('ghostAcceptBtn').onclick = cycleTabCandidate;
+document.getElementById('tabRouteBtn').onclick = () => previewRouteCandidate(null);
 document.getElementById('tabSmartBtn').onclick = runSmartTab;
 document.getElementById('tabDupBtn').onclick = runDuplicateTab;
 document.getElementById('ghostDismissBtn').onclick = dismissGhostSuggestion;
+document.getElementById('tabStyleBtn').onclick = (e) => {
+  e.stopPropagation();
+  const sp = document.getElementById('tabStylePanel');
+  if (!sp) return;
+  const open = !sp.classList.contains('visible');
+  sp.classList.toggle('visible', open);
+  if (open) loadStyleProfile();
+};
+['styleViaSlider', 'styleSpaceSlider', 'styleDfmSlider'].forEach((id, idx) => {
+  const el = document.getElementById(id);
+  const valId = ['styleViaVal', 'styleSpaceVal', 'styleDfmVal'][idx];
+  const key = ['via_aversion', 'spacing_3w', 'dfm_margin'][idx];
+  if (!el) return;
+  el.oninput = () => { const v = document.getElementById(valId); if (v) v.textContent = el.value; };
+  el.onchange = () => saveStyleUpdate({ [key]: parseInt(el.value, 10) });
+});
+document.getElementById('styleResetPrefsBtn').onclick = () => saveStyleUpdate({ reset_preferences: true });
 
 renderGhostToggle();
 renderGhostBanner();
+loadStyleProfile();
 loadAgents();
 loadProviderSettings();
 loadMentions();

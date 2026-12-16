@@ -557,6 +557,7 @@ _CODE_WATCH_FILES = (
     "agent_runner.py",
     os.path.join("tools", "ghost_tab.py"),
     os.path.join("tools", "smart_tab.py"),
+    os.path.join("tools", "style_profile.py"),
 )
 
 
@@ -1404,9 +1405,11 @@ class AIChatWebPanel(wx.Panel):
                 return
 
             # Tab Assist:
-            # - Plain Tab: Preview -> Place -> Route
-            # - Space+Tab: Smart Tab (Smart Place before placement, Smart Route when placed!)
-            # - Shift+Tab: Duplicate repeated channel
+            # - Plain Tab: Preview Candidate #1 & cycle through Pareto candidates (1/3 -> 2/3 -> 3/3)
+            # - Enter (ONLY while previewing): Commit/accept the active previewed candidate!
+            # - Shift+Tab: Route & cycle Routing Pareto candidates (Planar -> Shortest -> 3W -> Smart Route)
+            # - Space+Tab: Jump straight to Smart Place / Smart Route
+            # - Esc: Cancel preview & restore exact pre-preview footprints/copper
             # Leaves KiCad's Ctrl+Tab layer switcher and plain D (Drag) completely untouched!
             if (
                 self._editor == "pcb"
@@ -1425,7 +1428,7 @@ class AIChatWebPanel(wx.Panel):
                     self._last_char_hook_key = (code, now_ts)
                     live_refs = _get_live_selected_refs()
                     if evt.ShiftDown():
-                        self._run_duplicate_tab(live_refs)
+                        self._preview_route_candidate(live_refs)
                     else:
                         space_held = False
                         try:
@@ -1435,7 +1438,19 @@ class AIChatWebPanel(wx.Panel):
                         if space_held:
                             self._run_smart_tab(live_refs)
                         else:
-                            self._accept_active_ghost(live_refs)
+                            self._cycle_tab_candidate(live_refs)
+                    return
+                if (
+                    code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER)
+                    and isinstance(self._active_ghost, dict)
+                    and self._active_ghost.get("stage") in ("previewed", "route_previewed")
+                    and not evt.CmdDown()
+                    and not evt.AltDown()
+                    and not evt.ShiftDown()
+                    and not is_ctrl
+                ):
+                    self._last_char_hook_key = (code, now_ts)
+                    self._commit_tab_preview()
                     return
                 is_cmd_dot = code == ord(".") and evt.CmdDown() and not evt.ShiftDown() and not evt.AltDown()
                 if is_cmd_dot:
@@ -1501,6 +1516,169 @@ class AIChatWebPanel(wx.Panel):
             )
         except Exception:
             pass
+
+    def _cycle_tab_candidate(self, selected_refs: list[str] | None = None) -> None:
+        """Tab key: Preview Candidate #1 or cycle through Pareto placement/route candidates (Enter to accept)."""
+        if self._tab_busy:
+            return
+        ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
+        refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
+        if ghost and refs:
+            cluster_refs = {str(ghost.get("anchor_ref") or "")} | {str(r) for r in (ghost.get("parts") or [])}
+            cluster_refs.discard("")
+            sel_set = set(refs)
+            matches = (sel_set == cluster_refs) if ghost.get("kind") == "multiselect_route" else sel_set.issubset(cluster_refs)
+            if not matches:
+                ghost = None
+        sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
+        stage = str(ghost.get("stage") or "auto") if ghost else "auto"
+        anchor = str((ghost or {}).get("anchor_ref") or (refs[0] if refs else ""))
+        busy_msg = (
+            "Next route candidate…"
+            if stage == "route_previewed"
+            else ("Next candidate…" if stage == "previewed" else f"Previewing{(' around ' + anchor) if anchor else ''}…")
+        )
+        self._tab_busy = True
+        wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
+        wx.CallAfter(self._push_ghost_to_webview, {"processing": True, "message": busy_msg})
+
+        def _worker():
+            try:
+                data = _post_json_response(
+                    "/tab/cycle",
+                    {"suggestion_id": sid, "selected_refs": refs or None},
+                    timeout=18.0,
+                )
+            finally:
+                self._tab_busy = False
+            if self._destroyed or _app_exiting:
+                return
+            if not isinstance(data, dict) or not data.get("ok"):
+                wx.CallAfter(self._push_ghost_to_webview, ghost)
+                wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Tab preview unavailable")
+                return
+            if data.get("stage") == "noop":
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {data.get('message') or 'Already placed & routed'}")
+                return
+            nxt = {
+                **(ghost or {}),
+                **data,
+                "has_suggestion": True,
+                "suggestion_id": data.get("suggestion_id") or sid,
+            }
+            self._active_ghost = nxt
+            wx.CallAfter(self._push_ghost_to_webview, nxt)
+            lbl = data.get("candidate_label") or ""
+            idx = int(data.get("candidate_index") or 0) + 1
+            cnt = int(data.get("candidate_count") or 1)
+            wx.CallAfter(
+                self._set_kicad_status,
+                f"KiCad Pilot: {idx}/{cnt} {lbl} — Tab to cycle, Enter to accept, Esc to cancel",
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _preview_route_candidate(self, selected_refs: list[str] | None = None) -> None:
+        """Shift+Tab key: Preview & cycle Routing Pareto candidates (Planar -> Shortest -> 3W -> Smart Route)."""
+        if self._tab_busy:
+            return
+        ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
+        refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
+        if ghost and refs:
+            cluster_refs = {str(ghost.get("anchor_ref") or "")} | {str(r) for r in (ghost.get("parts") or [])}
+            cluster_refs.discard("")
+            if not set(refs).issubset(cluster_refs):
+                ghost = None
+        sid = (ghost.get("suggestion_id") or ghost.get("id")) if ghost else None
+        anchor = str((ghost or {}).get("anchor_ref") or (refs[0] if refs else ""))
+        busy_msg = f"Previewing route{(' around ' + anchor) if anchor else ''}…"
+        self._tab_busy = True
+        wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
+        wx.CallAfter(self._push_ghost_to_webview, {"processing": True, "message": busy_msg})
+
+        def _worker():
+            try:
+                data = _post_json_response(
+                    "/tab/route-preview",
+                    {"suggestion_id": sid, "selected_refs": refs or None},
+                    timeout=22.0,
+                )
+            finally:
+                self._tab_busy = False
+            if self._destroyed or _app_exiting:
+                return
+            if not isinstance(data, dict) or not data.get("ok"):
+                wx.CallAfter(self._push_ghost_to_webview, ghost)
+                wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Route preview failed")
+                return
+            if data.get("stage") == "noop":
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {data.get('message') or 'No unrouted nets'}")
+                return
+            nxt = {
+                **(ghost or {}),
+                **data,
+                "has_suggestion": True,
+                "suggestion_id": data.get("suggestion_id") or sid,
+            }
+            self._active_ghost = nxt
+            wx.CallAfter(self._push_ghost_to_webview, nxt)
+            lbl = data.get("candidate_label") or "Route"
+            idx = int(data.get("candidate_index") or 0) + 1
+            cnt = int(data.get("candidate_count") or 1)
+            wx.CallAfter(
+                self._set_kicad_status,
+                f"KiCad Pilot: Route {idx}/{cnt} ({lbl}) — Shift+Tab to cycle, Enter to accept, Esc to cancel",
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _commit_tab_preview(self) -> None:
+        """Enter key: Commit whichever Placement, Duplicate, Heal, or Route candidate is previewed."""
+        if self._tab_busy:
+            return
+        ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
+        if not ghost:
+            return
+        sid = ghost.get("suggestion_id") or ghost.get("id")
+        is_route = ghost.get("stage") == "route_previewed"
+        busy_msg = "Committing route…" if is_route else "Committing placement…"
+        self._tab_busy = True
+        wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {busy_msg}")
+        wx.CallAfter(self._push_ghost_to_webview, {"processing": True, "message": busy_msg})
+
+        def _worker():
+            try:
+                data = _post_json_response("/tab/commit", {"suggestion_id": sid}, timeout=10.0)
+            finally:
+                self._tab_busy = False
+            if self._destroyed or _app_exiting:
+                return
+            if not isinstance(data, dict) or not data.get("ok"):
+                wx.CallAfter(self._push_ghost_to_webview, ghost)
+                wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Commit failed")
+                return
+            if data.get("stage") == "placed":
+                nxt = {
+                    **(ghost or {}),
+                    **data,
+                    "has_suggestion": True,
+                    "suggestion_id": data.get("suggestion_id") or sid,
+                    "stage": "placed",
+                }
+                self._active_ghost = nxt
+                wx.CallAfter(self._push_ghost_to_webview, nxt)
+                wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Placed — Shift+Tab to route candidates")
+            else:
+                self._active_ghost = None
+                wx.CallAfter(self._push_ghost_to_webview, None)
+                rn = len(data.get("routed_nets") or [])
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: Committed ({rn} nets routed)" if is_route else "KiCad Pilot: Placement committed")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _accept_active_ghost(self, selected_refs: list[str] | None = None) -> None:
         """Advance 3-stage Tab Assist via unified /tab/step (Preview -> Place -> Route, zero dead Tabs)."""

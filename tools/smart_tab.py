@@ -810,6 +810,21 @@ def smart_preview_tab_suggestion(
         if validated:
             sugg["moves"] = validated
             used_llm = True
+            cands = list(sugg.get("candidates") or [])
+            smart_entry = {
+                "mode": "smart",
+                "label": "Smart",
+                "hint": "Fast LLM topology-aware placement",
+                "moves": validated,
+                "routes": list(sugg.get("routes") or []),
+            }
+            cands = [c for c in cands if c.get("mode") != "smart"]
+            cands.append(smart_entry)
+            sugg["candidates"] = cands
+            sugg["candidate_index"] = len(cands) - 1
+            sugg["candidate_mode"] = "smart"
+            sugg["candidate_label"] = "Smart"
+            sugg["candidate_hint"] = smart_entry["hint"]
 
     prev = ghost_tab.preview_tab_suggestion(suggestion_id=sid, board=board)
     prev["mode"] = "smart_llm" if used_llm else "smart_deterministic"

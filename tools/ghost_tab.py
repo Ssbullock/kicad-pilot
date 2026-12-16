@@ -55,6 +55,8 @@ _DISMISSED_SELECTION: tuple[str, ...] | None = None
 _GHOST_ITEM_IDS: set[str] = set()
 _GHOST_ITEMS_BY_BOARD: dict[int, list[Any]] = {}
 _GHOST_SHAPE_SIGS_BY_BOARD: dict[int, set[tuple[str, int, int, int, int]]] = {}
+# Last-seen footprint poses per board key for Elastic Move ("Drag + Tab to Heal")
+_LAST_KNOWN_FP_POSES: dict[str, dict[str, tuple[float, float, float]]] = {}
 
 _OVERLAY_LAYER_MAP: dict[str, int] = {
     "eco1.user": int(BoardLayer.BL_Eco1_User),
@@ -89,6 +91,7 @@ def reset_ghost_state() -> None:
     _GHOST_ITEM_IDS.clear()
     _GHOST_ITEMS_BY_BOARD.clear()
     _GHOST_SHAPE_SIGS_BY_BOARD.clear()
+    _LAST_KNOWN_FP_POSES.clear()
 
 
 def _is_unconnected_net(net: str) -> bool:
@@ -559,11 +562,25 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
                     break
         routed_pad_count[ref] = touched
 
+    board_key = str(getattr(board, "name", "") or id(board))
+    prev_fp_poses = dict(_LAST_KNOWN_FP_POSES.get(board_key) or {})
+    # Snapshot current poses (skip overwriting during an active unconfirmed placement preview!)
+    active_preview_refs: set[str] = set()
+    for s in _ACTIVE_GHOST.values():
+        if s.get("stage") == "previewed":
+            active_preview_refs.update(str(r) for r in (s.get("parts") or []))
+    updated_poses = dict(prev_fp_poses)
+    for ref, m in fp_meta.items():
+        if ref not in active_preview_refs:
+            updated_poses[ref] = (m["x_mm"], m["y_mm"], m["rotation_deg"])
+    _LAST_KNOWN_FP_POSES[board_key] = updated_poses
+
     return {
         "board": board,
         "board_bbox": board_bbox,
         "keepouts": keepouts,
         "fp_meta": fp_meta,
+        "prev_fp_poses": prev_fp_poses,
         "net_to_refs": net_to_refs,
         "tracks_by_net": tracks_by_net,
         "vias_by_net": vias_by_net,
@@ -780,37 +797,69 @@ def _detect_channel_replication(
     chosen_group: list[list[str]] | None = None
     source_ch: list[str] | None = None
     source_ch_idx = 1
+    multi_channel_selected = False
+    selected_target_channels: list[list[str]] = []
+
     for grp in groups:
-        for idx, ch in enumerate(grp, 1):
-            ch_set = set(ch)
-            if (sel_set & ch_set) and sel_set.issubset(ch_set):
-                chosen_group = grp
-                source_ch = ch
-                source_ch_idx = idx
-                break
-        if source_ch is not None:
+        grp_union = {r for ch in grp for r in ch}
+        if not (sel_set & grp_union) or not sel_set.issubset(grp_union):
+            continue
+        touched = [(idx, ch) for idx, ch in enumerate(grp, 1) if sel_set & set(ch)]
+        if len(touched) == 1:
+            chosen_group = grp
+            source_ch_idx, source_ch = touched[0]
+            break
+        elif len(touched) >= 2:
+            # User explicitly selected >= 2 sibling channels (e.g. Ch 1 + Ch 2) -> FIRST Tab duplicates!
+            # Pick the best placed & most-routed channel among touched channels as the template source.
+            def _ch_score(item: tuple[int, list[str]]) -> tuple[int, int, int]:
+                _i, c = item
+                onboard_n = sum(1 for r in c if not fp_meta[r]["is_offboard"])
+                routed_n = sum(routed_pad_count.get(r, 0) for r in c)
+                return (1 if onboard_n == len(c) else 0, routed_n, onboard_n)
+
+            best_item = max(touched, key=_ch_score)
+            chosen_group = grp
+            source_ch_idx, source_ch = best_item
+            multi_channel_selected = True
+            selected_target_channels = [ch for _i, ch in touched if ch != source_ch]
             break
 
     if chosen_group is None or source_ch is None:
         return None
 
-    # Source channel must be placed on-board AND routed (has copper tracks touching its pads)
+    # Source channel must be placed on-board; single-channel auto-detect also requires >= 1 routed pad,
+    # whereas explicitly selecting >= 2 sibling channels allows placement-only duplication immediately!
     if any(fp_meta[r]["is_offboard"] for r in source_ch):
         return None
     src_routed_pads = sum(routed_pad_count.get(r, 0) for r in source_ch)
-    if src_routed_pads < 1:
+    if not multi_channel_selected and src_routed_pads < 1:
         return None
 
-    # Find sibling channels that have parts off-board OR are unrouted
+    # Find sibling channels to replicate onto
     target_channels_raw: list[list[str]] = []
-    for ch in chosen_group:
-        if ch == source_ch:
-            continue
-        has_offboard = any(fp_meta[r]["is_offboard"] for r in ch)
-        ch_routed = sum(routed_pad_count.get(r, 0) for r in ch)
-        is_unrouted = ch_routed == 0 or ch_routed < max(1, src_routed_pads // 2)
-        if has_offboard or is_unrouted:
-            target_channels_raw.append(ch)
+    if multi_channel_selected and selected_target_channels:
+        # Replicate onto the other selected sibling channel(s) plus any off-board/unrouted siblings
+        for ch in selected_target_channels:
+            if ch != source_ch and ch not in target_channels_raw:
+                target_channels_raw.append(ch)
+        for ch in chosen_group:
+            if ch == source_ch or ch in target_channels_raw:
+                continue
+            has_offboard = any(fp_meta[r]["is_offboard"] for r in ch)
+            ch_routed = sum(routed_pad_count.get(r, 0) for r in ch)
+            is_unrouted = src_routed_pads > 0 and (ch_routed == 0 or ch_routed < max(1, src_routed_pads // 2))
+            if has_offboard or is_unrouted:
+                target_channels_raw.append(ch)
+    else:
+        for ch in chosen_group:
+            if ch == source_ch:
+                continue
+            has_offboard = any(fp_meta[r]["is_offboard"] for r in ch)
+            ch_routed = sum(routed_pad_count.get(r, 0) for r in ch)
+            is_unrouted = ch_routed == 0 or ch_routed < max(1, src_routed_pads // 2)
+            if has_offboard or is_unrouted:
+                target_channels_raw.append(ch)
 
     if not target_channels_raw:
         return None
@@ -892,10 +941,16 @@ def _detect_channel_replication(
                 seen_off.add(k)
                 candidates.append((round(dx, 3), round(dy, 3)))
 
-        # If target anchor is locked and already on-board, prioritize its exact offset
+        # If target anchor is already placed on-board (e.g. a locked edge connector J4),
+        # lock the replication offset directly onto its existing position if valid!
         tam = fp_meta[tgt_anchor_ref]
-        if tam["locked"] and not tam["is_offboard"]:
-            _add_off(tam["x_mm"] - sax, tam["y_mm"] - say)
+        if not tam["is_offboard"]:
+            exact_dx = round(tam["x_mm"] - sax, 3)
+            exact_dy = round(tam["y_mm"] - say, 3)
+            if (abs(exact_dx) > 0.2 or abs(exact_dy) > 0.2) and _offset_valid(exact_dx, exact_dy):
+                return (exact_dx, exact_dy)
+            if tam["locked"]:
+                return None
 
         # Primary 1D row/column stacking along +X, -X, +Y, -Y
         for k in range(1, 9):
@@ -968,12 +1023,20 @@ def _detect_channel_replication(
         src_to_tgt_net, swapped_tgt_refs = _build_channel_net_map_and_swaps(src_ordered, tgt_ordered, fp_meta)
         for sref, tref in zip(src_ordered, tgt_ordered):
             sm = fp_meta[sref]
+            tm = fp_meta[tref]
             tx = round(sm["x_mm"] + dx, 3)
             ty = round(sm["y_mm"] + dy, 3)
             trot = round((sm["rotation_deg"] + (180.0 if tref in swapped_tgt_refs else 0.0)) % 360.0, 2)
             sb = sm["bbox"]
             placed_bb = (sb[0] + dx, sb[1] + dy, sb[2] + dx, sb[3] + dy)
             occupied.append((placed_bb[0], placed_bb[1], placed_bb[2], placed_bb[3], set(sm["sides"])))
+            # Skip redundant move if target part is already at this exact pose (e.g. locked edge connector J4)
+            if (
+                not tm["is_offboard"]
+                and math.hypot(tx - tm["x_mm"], ty - tm["y_mm"]) <= 0.05
+                and _angle_diff_deg(trot, tm["rotation_deg"]) <= 1.0
+            ):
+                continue
             moves.append(
                 {
                     "ref": tref,
@@ -1035,6 +1098,188 @@ def _detect_channel_replication(
             "target_channels": channel_plan_targets,
         },
         "dismissal_key": _make_dismissal_key("channel_replication", target_refs_all, (sax, say)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Detector 0 — Elastic Move ("Drag + Tab to Heal" for Moved/Rotated Routed Parts)
+# ---------------------------------------------------------------------------
+
+
+def _pad_touches_any_track(
+    pad: dict[str, Any],
+    fp_layer: str,
+    tracks: list[dict[str, Any]],
+) -> bool:
+    px, py, pr = float(pad["x_mm"]), float(pad["y_mm"]), float(pad["radius_mm"])
+    is_pth = bool(pad.get("is_pth", False))
+    for tr in tracks:
+        if not is_pth and tr.get("layer") and tr["layer"] != fp_layer:
+            continue
+        tol = pr + 0.15 + 0.5 * float(tr.get("width_mm") or 0.2)
+        if _pt_seg_dist(px, py, tr["sx"], tr["sy"], tr["ex"], tr["ey"]) <= tol:
+            return True
+    return False
+
+
+def _has_dangling_stub_near_fp(
+    net: str,
+    fp_meta_all: dict[str, dict[str, Any]],
+    fp_xy: tuple[float, float],
+    tracks: list[dict[str, Any]],
+    vias: list[tuple[float, float, float]],
+    search_radius_mm: float = 10.0,
+) -> bool:
+    """True iff `net` has a track endpoint within `search_radius_mm` of `fp_xy` that ends in open air
+    (not connected to another track, via, or any pad on `net`) — the signature of a dragged routed part!"""
+    if not tracks:
+        return False
+    fx, fy = fp_xy
+    # Build endpoint degree counts (snapped to 0.1 mm)
+    ep_counts: dict[tuple[int, int, str], int] = defaultdict(int)
+    ep_coords: dict[tuple[int, int, str], tuple[float, float, str]] = {}
+    for tr in tracks:
+        lyr = str(tr.get("layer") or "F.Cu")
+        for x, y in ((tr["sx"], tr["sy"]), (tr["ex"], tr["ey"])):
+            k = (round(x * 10), round(y * 10), lyr)
+            ep_counts[k] += 1
+            ep_coords[k] = (x, y, lyr)
+
+    # All on-board pads belonging to `net`
+    net_pads: list[tuple[float, float, float, bool, str]] = []
+    for m in fp_meta_all.values():
+        if m["is_offboard"]:
+            continue
+        fl = m["layer"]
+        for p in m["pads"]:
+            if p["net"] == net:
+                net_pads.append((p["x_mm"], p["y_mm"], p["radius_mm"], bool(p.get("is_pth", False)), fl))
+
+    for k, cnt in ep_counts.items():
+        if cnt != 1:
+            continue
+        ex, ey, lyr = ep_coords[k]
+        if math.hypot(ex - fx, ey - fy) > search_radius_mm:
+            continue
+        # Check if this degree-1 endpoint touches a via
+        if any(math.hypot(ex - vx, ey - vy) <= vr + 0.2 for vx, vy, vr in vias):
+            continue
+        # Check if this degree-1 endpoint touches ANY pad on `net`
+        touches_pad = False
+        for px, py, pr, is_pth, fl in net_pads:
+            if not is_pth and fl != lyr:
+                continue
+            if math.hypot(ex - px, ey - py) <= pr + 0.35:
+                touches_pad = True
+                break
+        if not touches_pad:
+            return True
+    return False
+
+
+def _detect_elastic_heal(
+    snap: dict[str, Any],
+    selected_refs: list[str],
+) -> dict[str, Any] | None:
+    """Detector 0 (Elastic Move): When the user drags or rotates an already-routed footprint, leaving
+    disconnected/dangling local track stubs, immediately offer `Heal N broken nets on REF`!"""
+    fp_meta = snap["fp_meta"]
+    prev_poses = snap.get("prev_fp_poses") or {}
+    tracks_by_net = snap.get("tracks_by_net") or {}
+    vias_by_net = snap.get("vias_by_net") or {}
+
+    sel_onboard = [
+        r for r in selected_refs if r in fp_meta and not fp_meta[r]["is_offboard"] and not fp_meta[r]["is_mech"]
+    ]
+    if not sel_onboard:
+        return None
+
+    moved_refs: list[str] = []
+    broken_nets: list[str] = []
+    broken_net_set: set[str] = set()
+    old_poses_used: dict[str, tuple[float, float, float]] = {}
+    win_xs: list[float] = []
+    win_ys: list[float] = []
+
+    for ref in sel_onboard:
+        m = fp_meta[ref]
+        cur_x, cur_y, cur_rot = m["x_mm"], m["y_mm"], m["rotation_deg"]
+        prev = prev_poses.get(ref)
+        did_move = False
+        if prev is not None:
+            px, py, prot = prev
+            if math.hypot(cur_x - px, cur_y - py) >= 0.4 or _angle_diff_deg(cur_rot, prot) >= 5.0:
+                did_move = True
+                old_poses_used[ref] = prev
+
+        ref_broken: list[str] = []
+        for p in m["pads"]:
+            net = p["net"]
+            if _is_unconnected_net(net) or is_gnd_net(net):
+                continue
+            trs = tracks_by_net.get(net) or []
+            if not trs:
+                continue
+            if _pad_touches_any_track(p, m["layer"], trs):
+                continue
+            # Pad is disconnected from an existing routed net!
+            # Confirm either the footprint just moved OR there is an orphaned dangling stub nearby!
+            if did_move or _has_dangling_stub_near_fp(
+                net,
+                fp_meta,
+                (cur_x, cur_y),
+                trs,
+                vias_by_net.get(net) or [],
+                search_radius_mm=10.0,
+            ):
+                if net not in broken_net_set:
+                    broken_net_set.add(net)
+                    broken_nets.append(net)
+                ref_broken.append(net)
+
+        if ref_broken:
+            moved_refs.append(ref)
+            b = m["bbox"]
+            win_xs.extend([b[0], b[2]])
+            win_ys.extend([b[1], b[3]])
+            if ref in old_poses_used:
+                ox, oy, _ = old_poses_used[ref]
+                dx, dy = ox - cur_x, oy - cur_y
+                win_xs.extend([b[0] + dx, b[2] + dx])
+                win_ys.extend([b[1] + dy, b[3] + dy])
+
+    if not broken_nets or not moved_refs:
+        return None
+
+    anchor_ref = moved_refs[0]
+    ax, ay = fp_meta[anchor_ref]["x_mm"], fp_meta[anchor_ref]["y_mm"]
+    heal_window = (
+        round(min(win_xs) - 6.0, 2),
+        round(min(win_ys) - 6.0, 2),
+        round(max(win_xs) + 6.0, 2),
+        round(max(win_ys) + 6.0, 2),
+    )
+    n_cnt = len(broken_nets)
+    net_word = "net" if n_cnt == 1 else "nets"
+    ref_lbl = ", ".join(moved_refs[:3])
+    net_preview = ", ".join(broken_nets[:4]) + (f", +{n_cnt - 4}" if n_cnt > 4 else "")
+    summary = f"Heal {n_cnt} broken {net_word} on {ref_lbl} ({net_preview})"
+
+    return {
+        "kind": "elastic_heal",
+        "title": "Elastic Heal",
+        "stage": "placed",
+        "summary": summary,
+        "anchor_ref": anchor_ref,
+        "anchor_xy": (ax, ay),
+        "parts": moved_refs[1:],
+        "moves": [],
+        "routes": [],
+        "local_nets": broken_nets,
+        "broken_nets": broken_nets,
+        "heal_window": heal_window,
+        "old_poses": old_poses_used,
+        "dismissal_key": _make_dismissal_key("elastic_heal", [*moved_refs, *broken_nets], (ax, ay)),
     }
 
 
@@ -1313,7 +1558,9 @@ def _local_copper_obstacles(
     for net, trs in (snap.get("tracks_by_net") or {}).items():
         for tr in trs:
             sx, sy, ex, ey = tr["sx"], tr["sy"], tr["ex"], tr["ey"]
-            if max(sx, ex) < x0 or min(sx, ex) > x1 or max(sy, ey) < y0 or min(sy, ey) > y1:
+            if (ex if sx <= ex else sx) < x0 or (sx if sx <= ex else ex) > x1:
+                continue
+            if (ey if sy <= ey else sy) < y0 or (sy if sy <= ey else ey) > y1:
                 continue
             local_tracks.append((net, str(tr.get("layer") or "F.Cu"), float(tr.get("width_mm") or 0.2), sx, sy, ex, ey))
     local_vias: list[tuple[str, float, float, float]] = []
@@ -1344,13 +1591,28 @@ def _pad_copper_short_penalty(
             if not is_pth and tlayer != fp_layer:
                 continue
             clr = pr + 0.5 * tw + 0.22
+            if sx <= ex:
+                if px < sx - clr or px > ex + clr:
+                    continue
+            else:
+                if px < ex - clr or px > sx + clr:
+                    continue
+            if sy <= ey:
+                if py < sy - clr or py > ey + clr:
+                    continue
+            else:
+                if py < ey - clr or py > sy + clr:
+                    continue
             if _pt_seg_dist(px, py, sx, sy, ex, ey) < clr:
                 penalty += 28.0
                 break
         for vnet, vx, vy, vr in local_vias:
             if vnet == pnet:
                 continue
-            if math.hypot(px - vx, py - vy) < pr + vr + 0.25:
+            vclr = pr + vr + 0.25
+            if abs(px - vx) >= vclr or abs(py - vy) >= vclr:
+                continue
+            if math.hypot(px - vx, py - vy) < vclr:
                 penalty += 28.0
                 break
     return penalty
@@ -1366,6 +1628,11 @@ def _seed_passive_near_anchor_pin(
     keepouts: list[dict[str, Any]],
     dest_hint_xy: tuple[float, float] | None = None,
     local_copper: tuple[list[tuple[str, str, float, float, float, float, float]], list[tuple[str, float, float, float]]] | None = None,
+    *,
+    prefer_alternate_side: bool = False,
+    min_gap_override: float | None = None,
+    edge_margin_override: float | None = None,
+    align_grid_mm: float = 0.0,
 ) -> tuple[float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
     """Find a fast, collision-free, space- and rotation-aware seed pose next to `anchor_meta`.
 
@@ -1426,6 +1693,9 @@ def _seed_passive_near_anchor_pin(
         (abs(ab[3] - ty), (0.0, 1.0)),
     ]
     side_dists.sort(key=lambda item: item[0])
+    if prefer_alternate_side and len(side_dists) >= 3:
+        # Pareto "Open Edge" mode: prefer an orthogonal side (2nd/3rd closest) to leave the primary side open for bus escape
+        side_dists = [side_dists[1], side_dists[2], side_dists[0], side_dists[3]]
     primary_nx, primary_ny = side_dists[0][1]
 
     # Space-aware clearances: leave real breakout channels around multi-pin/large footprints
@@ -1434,22 +1704,37 @@ def _seed_passive_near_anchor_pin(
         or len(pm["pads"]) >= 4
         or max(pw, ph) >= 5.0
     )
-    preferred_gap = 1.05 if large_or_multipin else 0.75
+    preferred_gap = float(min_gap_override) if min_gap_override is not None else (1.05 if large_or_multipin else 0.75)
+    eff_edge_margin = float(edge_margin_override) if edge_margin_override is not None else 0.55
 
     cand_centers: list[tuple[float, float]] = []
     seen_c: set[tuple[int, int]] = set()
 
     def _add_c(x: float, y: float) -> None:
+        if align_grid_mm > 0.0:
+            x = round(x / align_grid_mm) * align_grid_mm
+            y = round(y / align_grid_mm) * align_grid_mm
         k = (round(x * 10), round(y * 10))
         if k not in seen_c:
             seen_c.add(k)
             cand_centers.append((round(x, 3), round(y, 3)))
 
-    gaps = (1.2, 2.0, 2.9, 4.0, 5.4, 7.0, 9.0) if large_or_multipin else (0.85, 1.5, 2.3, 3.4, 4.8, 6.6)
-    tangents = (0.0, -1.4, 1.4, -2.8, 2.8, -4.6, 4.6, -6.8, 6.8)
+    # Fast-mode flag for secondary Pareto candidate generation (fewer redundant outer rings)
+    fast_alt = prefer_alternate_side or (min_gap_override is not None) or (align_grid_mm > 0.0)
+    gaps = (
+        (max(1.2, preferred_gap + 0.15), 2.3, 3.6, 5.2, 7.2)
+        if fast_alt and large_or_multipin
+        else (max(0.85, preferred_gap + 0.1), 1.8, 3.0, 4.6)
+        if fast_alt
+        else (max(1.2, preferred_gap + 0.15), 2.1, 3.1, 4.3, 5.6, 7.2, 9.0)
+        if large_or_multipin
+        else (max(0.85, preferred_gap + 0.1), 1.6, 2.5, 3.6, 5.0, 6.8)
+    )
+    tangents = (0.0, -1.6, 1.6, -3.4, 3.4, -5.6, 5.6) if fast_alt else (0.0, -1.4, 1.4, -2.8, 2.8, -4.6, 4.6, -6.8, 6.8)
+    half_dims = (half_min,) if abs(half_max - half_min) < 0.25 else (half_min, half_max)
     for _, (nx, ny) in side_dists:
         for gap in gaps:
-            for half_dim in (half_min, half_max):
+            for half_dim in half_dims:
                 if nx < 0:
                     bx = ab[0] - gap - half_dim
                     for off_t in tangents:
@@ -1473,19 +1758,27 @@ def _seed_passive_near_anchor_pin(
             ang = k * (2.0 * math.pi / 12.0)
             _add_c(tx + r * math.cos(ang), ty + r * math.sin(ang))
 
+    # Pre-filter obstacles to local neighborhood around (tx, ty) for sub-50ms Pareto candidate search
+    local_obstacles = [
+        ob for ob in obstacles
+        if ob[2] >= tx - 18.0 and ob[0] <= tx + 18.0 and ob[3] >= ty - 18.0 and ob[1] <= ty + 18.0
+    ]
+
     def _search_with_gap(min_gap_mm: float) -> tuple[float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
         best: tuple[float, float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None = None
-        for cx, cy in cand_centers:
+        best_clean = False
+        early_thresh = 2.6 + (1.8 if prefer_alternate_side else 0.0) + max(0.0, min_gap_mm - 0.8) * 1.6
+        for c_idx, (cx, cy) in enumerate(cand_centers):
             for rot in (0.0, 90.0, 180.0, 270.0):
                 cand_bb = _transform_bbox(orig_bb, orig_pos, orig_rot, (cx, cy), rot)
                 if not _pose_is_clear(
                     cand_bb,
                     sides,
                     board_bbox,
-                    obstacles,
+                    local_obstacles,
                     keepouts,
                     min_gap_mm=min_gap_mm,
-                    edge_margin_mm=0.55,
+                    edge_margin_mm=eff_edge_margin,
                 ):
                     continue
                 cand_pads = _transform_pads(pm["pads"], orig_pos, orig_rot, (cx, cy), rot)
@@ -1575,6 +1868,10 @@ def _seed_passive_near_anchor_pin(
                 center_d = math.hypot(cx - tx, cy - ty)
                 out_dot = (cx - ax) * (tx - ax) + (cy - ay) * (ty - ay)
                 side_bonus = -0.5 if out_dot > 0 else 0.5
+                if prefer_alternate_side:
+                    # Reward placing along the chosen alternate side normal (primary_nx, primary_ny)
+                    alt_dot = (cx - tx) * primary_nx + (cy - ty) * primary_ny
+                    side_bonus = -1.6 if alt_dot > 0.2 else 1.2
                 score = (
                     avg_pad_d
                     + 0.25 * center_d
@@ -1587,9 +1884,11 @@ def _seed_passive_near_anchor_pin(
                 )
                 if best is None or score < best[0]:
                     best = (score, cx, cy, rot, cand_bb, cand_pads)
-            # Only early-exit for simple 1-shared-net parts when already tight & crossing-free
-            if not is_multi_shared and best is not None and best[0] < 2.6:
-                break
+                    best_clean = (crossing_penalty == 0.0 and copper_penalty == 0.0)
+            # Fast early-exit for 1-shared-net parts once a clean local minimum is found
+            if not is_multi_shared and best is not None and (best_clean or c_idx >= 80):
+                if best[0] < early_thresh or c_idx >= 48:
+                    break
         if best is None:
             return None
         return (best[1], best[2], best[3], best[4], best[5])
@@ -1888,12 +2187,14 @@ def _detect_passive_autocomplete(
         ):
             return None
 
-    # Fixed obstacles: all placed on-board footprints outside {anchor_ref} U cand_refs
+    # Fixed obstacles: placed on-board footprints outside {anchor_ref} U cand_refs within ±26 mm
     fixed_obstacles: list[tuple[float, float, float, float, set[str]]] = []
     for ref, m in fp_meta.items():
         if ref == anchor_ref or ref in cand_refs or m["is_offboard"]:
             continue
         b = m["bbox"]
+        if b[2] < ax - 26.0 or b[0] > ax + 26.0 or b[3] < ay - 26.0 or b[1] > ay + 26.0:
+            continue
         fixed_obstacles.append((b[0], b[1], b[2], b[3], set(m["sides"])))
 
     # Obstacles list used during seeding (includes anchor + already seeded passives)
@@ -2187,9 +2488,134 @@ def _detect_passive_autocomplete(
         refs_preview += f", +{len(parts_list) - 5}"
     summary = f"Place {len(parts_list)} {p_word} for {anchor_ref} ({refs_preview})"
 
+    # IC-aware archetype classification (pure electrical topology — zero board-specific hardcoding!)
+    cand_prefixes = {_ref_prefix(c[1]) for c in candidates}
+    anchor_pwr_nets = [n for n in anchor_pads_by_net if _is_global_power_net(n) or is_power_net(n)]
+    cand_all_nets = [n for _, cref, _, _, _, _, _ in candidates for n in fp_meta[cref]["nets"] if not is_gnd_net(n)]
+    has_diff_pair = bool(_split_diff_pairs(cand_all_nets, fp_meta=fp_meta, board=snap.get("board"))[0])
+    if anchor_is_ic and "L" in cand_prefixes:
+        archetype = "Buck Power"
+    elif anchor_is_ic and len(anchor_meta["pads"]) <= 6 and len(anchor_pwr_nets) >= 2:
+        archetype = "LDO Power"
+    elif has_diff_pair:
+        archetype = "Diff Pair"
+    elif anchor_is_ic and len(anchor_meta["pads"]) >= 12:
+        archetype = "MCU Decap"
+    elif anchor_is_connector:
+        archetype = "Connector"
+    else:
+        archetype = "Cluster"
+
+    # Build distinct Pareto placement candidates (Electrical, Open Edge, DFM Grid) in <90 ms total
+    from tools.style_profile import (
+        load_style_profile,
+        ordered_placement_modes,
+        placement_params_for_mode,
+    )
+
+    style_prof = load_style_profile()
+    pareto_modes = ordered_placement_modes(style_prof)
+    base_candidate = {
+        "mode": pareto_modes[0]["id"],
+        "label": pareto_modes[0]["label"],
+        "hint": pareto_modes[0]["hint"],
+        "moves": moves,
+        "routes": routes,
+    }
+    pareto_candidates: list[dict[str, Any]] = [base_candidate]
+
+    def _moves_sig(m_list: list[dict[str, Any]]) -> tuple[tuple[str, int, int, int], ...]:
+        return tuple(
+            sorted(
+                (m["ref"], round(float(m["x_mm"]) * 2), round(float(m["y_mm"]) * 2), round(float(m["rotation_deg"]) / 90.0) % 4)
+                for m in m_list
+            )
+        )
+
+    seen_sigs = {_moves_sig(moves)}
+
+    def _build_alt_mode_moves(mode_meta: dict[str, str]) -> list[dict[str, Any]]:
+        mp = placement_params_for_mode(mode_meta["id"], style_prof)
+        alt_obs = list(fixed_obstacles) + [(ab[0], ab[1], ab[2], ab[3], set(anchor_meta["sides"]))]
+        alt_working: dict[str, dict[str, Any]] = {}
+        alt_moves: list[dict[str, Any]] = []
+        for _sk, ref, shared_net, parent_ref, _hop_d, _dh, _ns in candidates:
+            pm = fp_meta[ref]
+            p_meta = alt_working.get(parent_ref) or fp_meta.get(parent_ref, anchor_meta)
+            p_pads = [p for p in p_meta["pads"] if p["net"] == shared_net] or [p for p in anchor_meta["pads"] if p["net"] == shared_net]
+            if not p_pads:
+                continue
+            tp = min(p_pads, key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]))
+            seeded = _seed_passive_near_anchor_pin(
+                pm,
+                p_meta,
+                tp,
+                shared_net,
+                board_bbox,
+                alt_obs,
+                keepouts,
+                local_copper=local_copper,
+                prefer_alternate_side=bool(mp["prefer_alternate_side"]),
+                min_gap_override=float(mp["min_gap_mm"]),
+                edge_margin_override=float(mp["edge_margin_mm"]),
+                align_grid_mm=float(mp["align_grid_mm"]),
+            )
+            if seeded is None and p_meta is not anchor_meta:
+                a_pads = [p for p in anchor_meta["pads"] if p["net"] == shared_net]
+                if a_pads:
+                    seeded = _seed_passive_near_anchor_pin(
+                        pm,
+                        anchor_meta,
+                        a_pads[0],
+                        shared_net,
+                        board_bbox,
+                        alt_obs,
+                        keepouts,
+                        local_copper=local_copper,
+                        prefer_alternate_side=bool(mp["prefer_alternate_side"]),
+                        min_gap_override=float(mp["min_gap_mm"]),
+                        edge_margin_override=float(mp["edge_margin_mm"]),
+                        align_grid_mm=float(mp["align_grid_mm"]),
+                    )
+            if seeded is None:
+                continue
+            sx, sy, srot, sbb, spads = seeded
+            alt_working[ref] = {**pm, "x_mm": sx, "y_mm": sy, "rotation_deg": srot, "bbox": sbb, "pads": spads}
+            alt_obs.append((sbb[0], sbb[1], sbb[2], sbb[3], set(pm["sides"])))
+            alt_moves.append(
+                {
+                    "ref": ref,
+                    "x_mm": round(sx, 3),
+                    "y_mm": round(sy, 3),
+                    "rotation_deg": round(srot, 2),
+                    "bbox_w": round(sbb[2] - sbb[0], 3),
+                    "bbox_h": round(sbb[3] - sbb[1], 3),
+                }
+            )
+        return alt_moves
+
+    # Only spend ~15ms generating alt Pareto candidates when we actually have offboard/snapped parts
+    if any_needs_snap:
+        for alt_m in pareto_modes[1:]:
+            am = _build_alt_mode_moves(alt_m)
+            if len(am) == len(moves):
+                sig = _moves_sig(am)
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    pareto_candidates.append(
+                        {
+                            "mode": alt_m["id"],
+                            "label": alt_m["label"],
+                            "hint": alt_m["hint"],
+                            "moves": am,
+                            "routes": routes,
+                        }
+                    )
+
     return {
         "kind": "passive_autocomplete",
-        "title": "Cluster Placement",
+        "title": f"{archetype} Placement",
+        "archetype": archetype,
         "stage": "ready",
         "summary": summary,
         "anchor_ref": anchor_ref,
@@ -2197,6 +2623,11 @@ def _detect_passive_autocomplete(
         "parts": parts_list,
         "moves": moves,
         "routes": routes,
+        "candidates": pareto_candidates,
+        "candidate_index": 0,
+        "candidate_mode": pareto_candidates[0]["mode"],
+        "candidate_label": pareto_candidates[0]["label"],
+        "candidate_hint": pareto_candidates[0]["hint"],
         "local_nets": cluster_local_nets,
         "dismissal_key": _make_dismissal_key("passive_autocomplete", parts_list, (ax, ay)),
     }
@@ -2701,19 +3132,35 @@ def _restore_preview_poses(board: Any, suggestion: dict[str, Any]) -> int:
 
 
 def _find_staged_suggestion() -> tuple[str, dict[str, Any]] | None:
-    """Return the most recent suggestion currently in `previewed` or `placed` stage, if any."""
+    """Return the most recent suggestion currently in `previewed`, `placed`, or `route_previewed` stage."""
     for sid in reversed(list(_ACTIVE_GHOST.keys())):
         s = _ACTIVE_GHOST.get(sid)
-        if s and s.get("stage") in ("previewed", "placed"):
+        if s and s.get("stage") in ("previewed", "placed", "route_previewed"):
             return sid, s
     return None
 
 
 def _suggestion_public_payload(s: dict[str, Any], elapsed_ms: float) -> dict[str, Any]:
-    return {
+    stage = str(s.get("stage") or "ready")
+    if stage == "route_previewed":
+        c_idx = int(s.get("route_candidate_index") or 0)
+        c_list = s.get("route_candidates") or []
+        c_cnt = len(c_list)
+        c_mode = s.get("route_candidate_mode")
+        c_label = s.get("route_candidate_label")
+        c_hint = s.get("route_candidate_hint")
+    else:
+        c_idx = int(s.get("candidate_index") or 0)
+        c_list = s.get("candidates") or []
+        c_cnt = len(c_list)
+        c_mode = s.get("candidate_mode")
+        c_label = s.get("candidate_label")
+        c_hint = s.get("candidate_hint")
+
+    payload: dict[str, Any] = {
         "has_suggestion": True,
         "suggestion_id": s["suggestion_id"],
-        "stage": s.get("stage", "ready"),
+        "stage": stage,
         "kind": s["kind"],
         "title": s["title"],
         "summary": s["summary"],
@@ -2724,6 +3171,22 @@ def _suggestion_public_payload(s: dict[str, Any], elapsed_ms: float) -> dict[str
         "routes_count": len(s.get("local_nets") or s.get("routes") or []),
         "elapsed_ms": elapsed_ms,
     }
+    if s.get("archetype"):
+        payload["archetype"] = s["archetype"]
+    if s.get("broken_nets"):
+        payload["broken_nets"] = list(s["broken_nets"])
+    if c_cnt > 0:
+        payload["candidate_index"] = c_idx
+        payload["candidate_count"] = c_cnt
+        payload["candidate_mode"] = c_mode
+        payload["candidate_label"] = c_label
+        payload["candidate_hint"] = c_hint
+    if stage == "route_previewed":
+        payload["routed_nets"] = list(s.get("preview_routed_nets") or [])
+        payload["failed_nets"] = list(s.get("preview_failed_nets") or [])
+        payload["tracks_created"] = int(s.get("preview_tracks_created") or 0)
+        payload["vias_created"] = int(s.get("preview_vias_created") or 0)
+    return payload
 
 
 def predict_ghost_suggestion(
@@ -2763,10 +3226,13 @@ def predict_ghost_suggestion(
         if sel_set and sel_set.issubset(cluster_refs):
             return _suggestion_public_payload(st_sugg, round((time.perf_counter() - t0) * 1000.0, 2))
         # Selection moved away from the active staged cluster:
-        # - If previewed (unconfirmed), revert footprints back to their original poses!
+        # - If previewed (unconfirmed placement), revert footprints back to their original poses!
+        # - If route_previewed (unconfirmed route), revert temporary preview tracks/vias!
         # - If placed (already confirmed), leave footprints placed and simply drop the route prompt.
         if st_stage == "previewed":
             _restore_preview_poses(board, st_sugg)
+        elif st_stage == "route_previewed":
+            _restore_route_preview(board, st_sugg)
         _ACTIVE_GHOST.pop(st_sid, None)
 
     # Reset dismissals as soon as the user selects something different
@@ -2784,10 +3250,13 @@ def predict_ghost_suggestion(
 
     snap = _extract_board_snapshot(board)
 
-    # Evaluate Detector A (Channel Replication), Multi-Select Direct Routing (>= 2 on-board parts),
-    # Detector B (Chain / Passive Placement), then Detector C (Jump Straight to Routing!)
+    # Evaluate Detector 0 (Elastic Heal for dragged/rotated routed parts),
+    # Detector A (Channel Replication — including 2-channel selections!),
+    # Multi-Select Direct Routing (>= 2 on-board parts),
+    # Detector B (IC-aware Pareto Placement), then Detector C (Jump Straight to Routing!)
     chosen: dict[str, Any] | None = None
     for detector in (
+        _detect_elastic_heal,
         _detect_channel_replication,
         _detect_multiselect_route_ready,
         _detect_passive_autocomplete,
@@ -2938,6 +3407,8 @@ def _route_local_nets_detailed(
     suggestion: dict[str, Any],
     board: Any,
     board_was_explicit: bool,
+    *,
+    mode_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Route cluster nets cleanly: coupled diff pairs FIRST via `autoroute_diff_pairs`, then
     single-ended nets via obstacle-aware Rust A* `autoroute_nets(..., pad_subsets=...)`.
@@ -2954,7 +3425,11 @@ def _route_local_nets_detailed(
     cluster_refs.discard("")
     pad_subsets = _build_cluster_pad_subsets(board, cluster_refs)
     explicit_local = [str(n) for n in (suggestion.get("local_nets") or []) if str(n).strip()]
-    if suggestion.get("kind") in ("cluster_route_ready", "multiselect_route") and explicit_local:
+    if suggestion.get("kind") == "elastic_heal" and explicit_local:
+        # Elastic Move: route strictly the broken nets to reconnect the moved footprint's pads to the live copper
+        local_nets = explicit_local
+        pad_subsets = {}
+    elif suggestion.get("kind") in ("cluster_route_ready", "multiselect_route") and explicit_local:
         # Route strictly the unrouted nets detected for this selection (avoid re-routing already-routed nets!)
         local_nets = explicit_local
         pad_subsets = {n: pad_subsets[n] for n in local_nets if n in pad_subsets}
@@ -3036,15 +3511,22 @@ def _route_local_nets_detailed(
 
             for wave_nets in waves:
                 se_subsets = {n: pad_subsets[n] for n in wave_nets if n in pad_subsets}
-                raw = autoroute_nets(
-                    wave_nets,
-                    fast=True,
-                    in_process=True,
-                    pad_subsets=se_subsets or None,
-                    allow_blocker_shove=False,
-                    refill_zones=False,
-                    verify_drc=False,
-                )
+                ar_kwargs: dict[str, Any] = {
+                    "fast": True,
+                    "in_process": True,
+                    "pad_subsets": se_subsets or None,
+                    "allow_blocker_shove": False,
+                    "refill_zones": False,
+                    "verify_drc": False,
+                }
+                if mode_params:
+                    if mode_params.get("via_cost") is not None:
+                        ar_kwargs["via_cost"] = int(mode_params["via_cost"])
+                    if mode_params.get("layer_costs") is not None:
+                        ar_kwargs["layer_costs"] = list(mode_params["layer_costs"])
+                    if mode_params.get("clearance_mm") is not None:
+                        ar_kwargs["clearance_mm"] = float(mode_params["clearance_mm"])
+                raw = autoroute_nets(wave_nets, **ar_kwargs)
                 parsed = json.loads(raw)
                 if parsed.get("status") == "ok":
                     se_failed = [str(n) for n in (parsed.get("failed_nets") or parsed.get("failed") or []) if n]
@@ -3193,6 +3675,14 @@ def preview_tab_suggestion(
             "parts": list(suggestion.get("parts") or []),
             "local_nets": list(suggestion.get("local_nets") or []),
             "moved": len(suggestion.get("moves") or []),
+            **({
+                "candidate_index": int(suggestion.get("candidate_index") or 0),
+                "candidate_count": len(suggestion.get("candidates") or []),
+                "candidate_mode": suggestion.get("candidate_mode"),
+                "candidate_label": suggestion.get("candidate_label"),
+                "candidate_hint": suggestion.get("candidate_hint"),
+            } if suggestion.get("candidates") else {}),
+            **({"archetype": suggestion["archetype"]} if suggestion.get("archetype") else {}),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
@@ -3231,8 +3721,641 @@ def preview_tab_suggestion(
         "parts": list(suggestion.get("parts") or []),
         "local_nets": list(suggestion.get("local_nets") or []),
         "moved": moved_count,
+        **({
+            "candidate_index": int(suggestion.get("candidate_index") or 0),
+            "candidate_count": len(suggestion.get("candidates") or []),
+            "candidate_mode": suggestion.get("candidate_mode"),
+            "candidate_label": suggestion.get("candidate_label"),
+            "candidate_hint": suggestion.get("candidate_hint"),
+        } if suggestion.get("candidates") else {}),
+        **({"archetype": suggestion["archetype"]} if suggestion.get("archetype") else {}),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+
+
+# ---------------------------------------------------------------------------
+# Reversible Route Candidate Preview, Candidate Cycling (Tab / Shift+Tab), & Enter Commit
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_copper_records(board: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Capture lightweight track & via dicts (including UUIDs) for exact route-preview rollback."""
+    tr_recs: list[dict[str, Any]] = []
+    for t in board.get_tracks() or []:
+        try:
+            tr_recs.append(
+                {
+                    "uid": _item_uuid(t),
+                    "net": str(getattr(getattr(t, "net", None), "name", "") or ""),
+                    "layer": int(getattr(t, "layer", BoardLayer.BL_F_Cu)),
+                    "width_nm": int(getattr(t, "width", from_mm(0.2))),
+                    "sx": int(t.start.x),
+                    "sy": int(t.start.y),
+                    "ex": int(t.end.x),
+                    "ey": int(t.end.y),
+                }
+            )
+        except Exception:
+            continue
+    via_recs: list[dict[str, Any]] = []
+    for v in board.get_vias() or []:
+        try:
+            via_recs.append(
+                {
+                    "uid": _item_uuid(v),
+                    "net": str(getattr(getattr(v, "net", None), "name", "") or ""),
+                    "x": int(v.position.x),
+                    "y": int(v.position.y),
+                    "diam_nm": int(getattr(v, "diameter", from_mm(0.6))),
+                    "drill_nm": int(getattr(v, "drill_diameter", from_mm(0.3))),
+                }
+            )
+        except Exception:
+            continue
+    return tr_recs, via_recs
+
+
+def _rip_local_heal_stubs(
+    board: Any,
+    broken_nets: list[str],
+    heal_window: tuple[float, float, float, float],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Rip ONLY tracks/vias on `broken_nets` inside `heal_window` (never touches unrelated board copper!)."""
+    target_set = set(broken_nets)
+    wx0, wy0, wx1, wy1 = heal_window
+    to_rm: list[Any] = []
+    ripped_tr: list[dict[str, Any]] = []
+    ripped_v: list[dict[str, Any]] = []
+
+    for t in board.get_tracks() or []:
+        net = str(getattr(getattr(t, "net", None), "name", "") or "")
+        if net not in target_set:
+            continue
+        sx, sy = float(to_mm(t.start.x)), float(to_mm(t.start.y))
+        ex, ey = float(to_mm(t.end.x)), float(to_mm(t.end.y))
+        in_win = (wx0 <= sx <= wx1 and wy0 <= sy <= wy1) or (wx0 <= ex <= wx1 and wy0 <= ey <= wy1)
+        if in_win:
+            to_rm.append(t)
+            ripped_tr.append(
+                {
+                    "net": net,
+                    "layer": int(getattr(t, "layer", BoardLayer.BL_F_Cu)),
+                    "width_nm": int(getattr(t, "width", from_mm(0.2))),
+                    "sx": int(t.start.x),
+                    "sy": int(t.start.y),
+                    "ex": int(t.end.x),
+                    "ey": int(t.end.y),
+                }
+            )
+    for v in board.get_vias() or []:
+        net = str(getattr(getattr(v, "net", None), "name", "") or "")
+        if net not in target_set:
+            continue
+        vx, vy = float(to_mm(v.position.x)), float(to_mm(v.position.y))
+        if wx0 <= vx <= wx1 and wy0 <= vy <= wy1:
+            to_rm.append(v)
+            ripped_v.append(
+                {
+                    "net": net,
+                    "x": int(v.position.x),
+                    "y": int(v.position.y),
+                    "diam_nm": int(getattr(v, "diameter", from_mm(0.6))),
+                    "drill_nm": int(getattr(v, "drill_diameter", from_mm(0.3))),
+                }
+            )
+    if to_rm:
+        with live_commit(board, f"KiCad Pilot Elastic Heal: clear {len(to_rm)} local stub(s)"):
+            board.remove_items(to_rm)
+        if hasattr(board, "_invalidate"):
+            board._invalidate()
+    return ripped_tr, ripped_v
+
+
+def _restore_route_preview(board: Any, suggestion: dict[str, Any]) -> int:
+    """Losslessly revert temporary previewed route copper (removes preview-added tracks/vias and
+    restores any locally ripped Elastic Heal stubs)."""
+    undo = suggestion.get("route_preview_undo")
+    if not isinstance(undo, dict):
+        return 0
+    added_tr_uids = set(undo.get("added_track_uids") or ())
+    added_v_uids = set(undo.get("added_via_uids") or ())
+    added_tr_sigs = set(undo.get("added_track_sigs") or ())
+    added_v_sigs = set(undo.get("added_via_sigs") or ())
+    ripped_tr = list(undo.get("ripped_tracks") or ())
+    ripped_v = list(undo.get("ripped_vias") or ())
+
+    to_rm: list[Any] = []
+    for t in board.get_tracks() or []:
+        uid = _item_uuid(t)
+        sig = (
+            str(getattr(getattr(t, "net", None), "name", "") or ""),
+            int(getattr(t, "layer", BoardLayer.BL_F_Cu)),
+            int(t.start.x), int(t.start.y), int(t.end.x), int(t.end.y),
+        )
+        if (uid and uid in added_tr_uids) or sig in added_tr_sigs:
+            to_rm.append(t)
+    for v in board.get_vias() or []:
+        uid = _item_uuid(v)
+        sig = (str(getattr(getattr(v, "net", None), "name", "") or ""), int(v.position.x), int(v.position.y))
+        if (uid and uid in added_v_uids) or sig in added_v_sigs:
+            to_rm.append(v)
+
+    to_add: list[Any] = []
+    if ripped_tr or ripped_v:
+        from kipy.board_types import Track, Via
+
+        nets_by_name = {n.name: n for n in (board.get_nets() or []) if n and n.name}
+        for r in ripped_tr:
+            nobj = nets_by_name.get(r["net"])
+            if nobj is None:
+                continue
+            seg = Track()
+            seg.net = nobj
+            seg.layer = r["layer"]
+            seg.width = r["width_nm"]
+            seg.start = Vector2.from_xy(r["sx"], r["sy"])
+            seg.end = Vector2.from_xy(r["ex"], r["ey"])
+            to_add.append(seg)
+        for r in ripped_v:
+            nobj = nets_by_name.get(r["net"])
+            if nobj is None:
+                continue
+            via = Via()
+            via.net = nobj
+            via.position = Vector2.from_xy(r["x"], r["y"])
+            via.diameter = r["diam_nm"]
+            via.drill_diameter = r["drill_nm"]
+            to_add.append(via)
+
+    changed = len(to_rm) + len(to_add)
+    if to_rm or to_add:
+        with live_commit(board, "KiCad Pilot: revert route preview"):
+            if to_rm:
+                board.remove_items(to_rm)
+            if to_add:
+                board.create_items(to_add)
+        if hasattr(board, "_invalidate"):
+            board._invalidate()
+
+    suggestion["route_preview_undo"] = None
+    suggestion["stage"] = "placed"
+    return changed
+
+
+def preview_route_candidate(
+    selected_refs: list[str] | None = None,
+    suggestion_id: str | None = None,
+    mode_id: str | None = None,
+    board: Any = None,
+    preferred_provider: str | None = None,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Preview a reversible Pareto Route candidate (Shift+Tab: Planar -> Shortest -> 3W Clear -> Smart Route).
+
+    Press Shift+Tab (or Tab) again to cycle candidates, Enter to commit, or Esc to cleanly revert all preview copper!
+    """
+    from tools.style_profile import load_style_profile, ordered_routing_modes, routing_params_for_mode
+
+    t0 = time.perf_counter()
+    board_was_explicit = board is not None
+    if board is None:
+        _, board = connect()
+
+    sid = str(suggestion_id) if suggestion_id else None
+    suggestion = _ACTIVE_GHOST.get(sid) if sid else None
+    if suggestion is None:
+        staged = _find_staged_suggestion()
+        if staged is not None:
+            st_sid, st_sugg = staged
+            cl_refs = {str(st_sugg.get("anchor_ref") or "")} | {str(r) for r in (st_sugg.get("parts") or [])}
+            cl_refs.discard("")
+            if not selected_refs or set(selected_refs).issubset(cl_refs):
+                sid, suggestion = st_sid, st_sugg
+
+    # Revert any existing route preview first so each candidate routes from the exact same clean baseline
+    if suggestion is not None and suggestion.get("stage") == "route_previewed":
+        _restore_route_preview(board, suggestion)
+
+    if suggestion is None:
+        pred = predict_ghost_suggestion(
+            selected_refs=selected_refs,
+            board=board,
+            draw_overlay=False,
+            ignore_dismissals=True,
+        )
+        if not pred.get("has_suggestion"):
+            return {
+                "ok": True,
+                "stage": "noop",
+                "message": "No unrouted nets found for the selected component(s)",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        sid = pred["suggestion_id"]
+        suggestion = _ACTIVE_GHOST.get(sid)
+        if suggestion is None:
+            return {"ok": False, "error": "Suggestion expired."}
+        # If parts were still unplaced, commit their placement first before routing
+        if suggestion.get("stage") in ("ready", "previewed") and suggestion.get("moves"):
+            place_tab_suggestion(suggestion_id=sid, board=board)
+    elif suggestion.get("stage") in ("ready", "previewed") and suggestion.get("moves"):
+        place_tab_suggestion(suggestion_id=sid, board=board)
+
+    try:
+        copper_layers = int(board.get_copper_layer_count())
+    except Exception:
+        copper_layers = 2
+    prof = load_style_profile(data_dir)
+    if not suggestion.get("route_candidates"):
+        suggestion["route_candidates"] = ordered_routing_modes(prof, copper_layers=copper_layers)
+        suggestion["route_candidate_index"] = -1
+        suggestion["visited_route_modes"] = []
+
+    r_cands = suggestion["route_candidates"]
+    if mode_id:
+        idx = next((i for i, m in enumerate(r_cands) if m["id"] == mode_id), 0)
+    else:
+        cur_idx = int(suggestion.get("route_candidate_index", -1))
+        idx = (cur_idx + 1) % len(r_cands)
+
+    chosen_mode = r_cands[idx]
+    m_id = chosen_mode["id"]
+    suggestion["route_candidate_index"] = idx
+    suggestion["route_candidate_mode"] = m_id
+    suggestion["route_candidate_label"] = chosen_mode["label"]
+    suggestion["route_candidate_hint"] = chosen_mode["hint"]
+    visited = list(suggestion.get("visited_route_modes") or [])
+    if m_id not in visited:
+        visited.append(m_id)
+    suggestion["visited_route_modes"] = visited
+
+    # Snapshot copper BEFORE ripping/routing so Esc or next Shift+Tab restores cleanly
+    pre_tr, pre_v = _snapshot_copper_records(board)
+    pre_tr_uids = {r["uid"] for r in pre_tr if r["uid"]}
+    pre_v_uids = {r["uid"] for r in pre_v if r["uid"]}
+    pre_tr_sigs = {(r["net"], r["layer"], r["sx"], r["sy"], r["ex"], r["ey"]) for r in pre_tr}
+    pre_v_sigs = {(r["net"], r["x"], r["y"]) for r in pre_v}
+
+    ripped_tr: list[dict[str, Any]] = []
+    ripped_v: list[dict[str, Any]] = []
+    if suggestion.get("kind") == "elastic_heal" and suggestion.get("heal_window"):
+        ripped_tr, ripped_v = _rip_local_heal_stubs(
+            board,
+            list(suggestion.get("broken_nets") or suggestion.get("local_nets") or []),
+            suggestion["heal_window"],
+        )
+
+    routed_nets: list[str] = []
+    failed_nets: list[str] = []
+    tracks_created = 0
+    vias_created = 0
+    route_err = ""
+
+    if suggestion.get("kind") == "channel_replication" and m_id != "smart":
+        targets = (suggestion.get("channel_plan") or {}).get("target_channels") or []
+        can_use_global = (not board_was_explicit) or bool(os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip())
+        if targets and can_use_global:
+            try:
+                from tools.placement import replicate_channel
+
+                for tgt in targets:
+                    raw = replicate_channel(
+                        source_refs=tgt["source_refs"],
+                        target_refs=tgt["target_refs"],
+                        anchor_offset_mm=tgt.get("anchor_offset_mm"),
+                        copy_routing=True,
+                        reroute=True,
+                    )
+                    parsed = json.loads(raw)
+                    if parsed.get("status") == "ok":
+                        tracks_created += int(parsed.get("cloned_tracks", 0) or 0)
+                        routed_nets.extend(list(parsed.get("routed_nets") or []))
+                if hasattr(board, "_invalidate"):
+                    board._invalidate()
+            except Exception as exc:
+                route_err = str(exc)
+    elif m_id == "smart":
+        from tools.smart_tab import smart_route_tab_suggestion
+
+        # Keep suggestion alive in _ACTIVE_GHOST during preview so Enter commits & Esc reverts!
+        sr = smart_route_tab_suggestion(
+            selected_refs=selected_refs,
+            suggestion_id=sid,
+            board=board,
+            data_dir=data_dir,
+            preferred_provider=preferred_provider,
+        )
+        if sid:
+            _store_active_ghost(sid, suggestion)
+        routed_nets = list(sr.get("routed_nets") or [])
+        failed_nets = list(sr.get("failed_nets") or [])
+        tracks_created = int(sr.get("tracks_created") or 0)
+        vias_created = int(sr.get("vias_created") or 0)
+        route_err = str(sr.get("route_error") or "")
+    else:
+        # Resolve base clearance from board rules
+        base_clr = 0.2
+        try:
+            from tools.design_rules import load_project_rules_dict
+
+            pr = load_project_rules_dict(board)
+            base_clr = float((pr.get("rules") or {}).get("min_clearance_mm") or 0.2)
+        except Exception:
+            pass
+        m_params = routing_params_for_mode(m_id, prof, copper_layers=copper_layers, base_clearance_mm=base_clr)
+        r_res = _route_local_nets_detailed(suggestion, board, board_was_explicit, mode_params=m_params)
+        routed_nets = list(r_res.get("routed_nets") or [])
+        failed_nets = list(r_res.get("failed_nets") or [])
+        tracks_created = int(r_res.get("tracks_created") or 0)
+        vias_created = int(r_res.get("vias_created") or 0)
+        route_err = str(r_res.get("error") or "")
+
+    # Compute exact added copper diff for lossless rollback on next cycle or Esc
+    post_tr, post_v = _snapshot_copper_records(board)
+    added_tr_uids = [r["uid"] for r in post_tr if r["uid"] and r["uid"] not in pre_tr_uids]
+    added_v_uids = [r["uid"] for r in post_v if r["uid"] and r["uid"] not in pre_v_uids]
+    added_tr_sigs = [
+        (r["net"], r["layer"], r["sx"], r["sy"], r["ex"], r["ey"])
+        for r in post_tr
+        if (r["net"], r["layer"], r["sx"], r["sy"], r["ex"], r["ey"]) not in pre_tr_sigs
+    ]
+    added_v_sigs = [
+        (r["net"], r["x"], r["y"])
+        for r in post_v
+        if (r["net"], r["x"], r["y"]) not in pre_v_sigs
+    ]
+
+    suggestion["route_preview_undo"] = {
+        "added_track_uids": added_tr_uids,
+        "added_via_uids": added_v_uids,
+        "added_track_sigs": added_tr_sigs,
+        "added_via_sigs": added_v_sigs,
+        "ripped_tracks": ripped_tr,
+        "ripped_vias": ripped_v,
+    }
+    suggestion["preview_routed_nets"] = routed_nets
+    suggestion["preview_failed_nets"] = failed_nets
+    suggestion["preview_tracks_created"] = tracks_created or len(added_tr_sigs)
+    suggestion["preview_vias_created"] = vias_created or len(added_v_sigs)
+    suggestion["stage"] = "route_previewed"
+    if sid:
+        _store_active_ghost(sid, suggestion)
+
+    return {
+        "ok": True,
+        "action": "route_preview",
+        "stage": "route_previewed",
+        "suggestion_id": sid,
+        "kind": suggestion["kind"],
+        "summary": suggestion["summary"],
+        "anchor_ref": suggestion["anchor_ref"],
+        "parts": list(suggestion.get("parts") or []),
+        "local_nets": list(suggestion.get("local_nets") or []),
+        "candidate_index": idx,
+        "candidate_count": len(r_cands),
+        "candidate_mode": m_id,
+        "candidate_label": chosen_mode["label"],
+        "candidate_hint": chosen_mode["hint"],
+        "routed": len(routed_nets),
+        "routed_nets": routed_nets,
+        "failed_nets": failed_nets,
+        "tracks_created": suggestion["preview_tracks_created"],
+        "vias_created": suggestion["preview_vias_created"],
+        "ripped_stubs": len(ripped_tr) + len(ripped_v),
+        "route_error": route_err or None,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def cycle_tab_candidate(
+    suggestion_id: str | None = None,
+    selected_refs: list[str] | None = None,
+    board: Any = None,
+    preferred_provider: str | None = None,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Tab key behavior:
+    - If not previewing yet -> predict & immediately preview Candidate #1 (or Route Candidate #1 if placed/heal).
+    - If previewing Placement (`previewed`) -> cycle to the next Pareto placement candidate (1/3 -> 2/3 -> 3/3)!
+    - If previewing Route (`route_previewed`) -> cycle to the next Pareto route candidate (Planar -> Shortest -> 3W -> Smart)!
+    """
+    t0 = time.perf_counter()
+    if board is None:
+        _, board = connect()
+
+    sid = str(suggestion_id) if suggestion_id else None
+    sugg = _ACTIVE_GHOST.get(sid) if sid else None
+    if sugg is None:
+        staged = _find_staged_suggestion()
+        if staged is not None:
+            st_sid, st_sugg = staged
+            cl_refs = {str(st_sugg.get("anchor_ref") or "")} | {str(r) for r in (st_sugg.get("parts") or [])}
+            cl_refs.discard("")
+            sel_set = set(selected_refs or ())
+            matches = (not sel_set) or (
+                (sel_set == cl_refs) if st_sugg.get("kind") == "multiselect_route" else sel_set.issubset(cl_refs)
+            )
+            if matches:
+                sid, sugg = st_sid, st_sugg
+            else:
+                if st_sugg.get("stage") == "previewed":
+                    _restore_preview_poses(board, st_sugg)
+                elif st_sugg.get("stage") == "route_previewed":
+                    _restore_route_preview(board, st_sugg)
+                _ACTIVE_GHOST.pop(st_sid, None)
+
+    # 1) Already previewing a Route candidate -> cycle to next Routing Pareto mode!
+    if sugg is not None and sugg.get("stage") == "route_previewed":
+        return preview_route_candidate(
+            selected_refs=selected_refs,
+            suggestion_id=sid,
+            board=board,
+            preferred_provider=preferred_provider,
+            data_dir=data_dir,
+        )
+
+    # 2) Already previewing a Placement candidate -> cycle to next Pareto Placement candidate!
+    if sugg is not None and sugg.get("stage") == "previewed":
+        cands = sugg.get("candidates") or []
+        if len(cands) > 1:
+            nxt_idx = (int(sugg.get("candidate_index") or 0) + 1) % len(cands)
+            c = cands[nxt_idx]
+            sugg["candidate_index"] = nxt_idx
+            sugg["candidate_mode"] = c["mode"]
+            sugg["candidate_label"] = c["label"]
+            sugg["candidate_hint"] = c.get("hint", "")
+            sugg["moves"] = list(c["moves"])
+            visited = list(sugg.get("visited_placement_modes") or [cands[0]["mode"]])
+            if c["mode"] not in visited:
+                visited.append(c["mode"])
+            sugg["visited_placement_modes"] = visited
+
+            moved_count = _apply_moves_directly(
+                board,
+                sugg["moves"],
+                f"KiCad Pilot Tab Preview ({c['label']}): {sugg['summary']}",
+            )
+            _select_refs_on_board(board, [m["ref"] for m in sugg["moves"]])
+            return {
+                "ok": True,
+                "action": "cycle_preview",
+                "stage": "previewed",
+                "suggestion_id": sid,
+                "kind": sugg["kind"],
+                "summary": sugg["summary"],
+                "anchor_ref": sugg["anchor_ref"],
+                "parts": list(sugg.get("parts") or []),
+                "local_nets": list(sugg.get("local_nets") or []),
+                "moved": moved_count,
+                "candidate_index": nxt_idx,
+                "candidate_count": len(cands),
+                "candidate_mode": c["mode"],
+                "candidate_label": c["label"],
+                "candidate_hint": c.get("hint", ""),
+                **({"archetype": sugg["archetype"]} if sugg.get("archetype") else {}),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        # Only 1 placement candidate (e.g. Channel Duplicate): re-highlight cleanly & remind Enter to accept
+        _select_refs_on_board(board, sugg.get("parts") or [])
+        return {
+            "ok": True,
+            "action": "preview",
+            "stage": "previewed",
+            "suggestion_id": sid,
+            "kind": sugg["kind"],
+            "summary": sugg["summary"],
+            "anchor_ref": sugg["anchor_ref"],
+            "parts": list(sugg.get("parts") or []),
+            "local_nets": list(sugg.get("local_nets") or []),
+            "moved": len(sugg.get("moves") or []),
+            "candidate_index": 0,
+            "candidate_count": max(1, len(cands)),
+            "candidate_mode": sugg.get("candidate_mode") or sugg["kind"],
+            "candidate_label": sugg.get("candidate_label") or ("Duplicate" if sugg["kind"] == "channel_replication" else "Default"),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    # 3) Already placed (ready to route) -> preview Route Candidate #1!
+    if sugg is not None and sugg.get("stage") == "placed":
+        return preview_route_candidate(
+            selected_refs=selected_refs,
+            suggestion_id=sid,
+            board=board,
+            preferred_provider=preferred_provider,
+            data_dir=data_dir,
+        )
+
+    # 3b) Already predicted (`ready` / `suggested`) -> preview Candidate #1 directly without re-predicting!
+    if sugg is not None and sugg.get("stage") in ("ready", "suggested") and sid:
+        prev = preview_tab_suggestion(suggestion_id=sid, board=board)
+        prev["action"] = "preview"
+        return prev
+
+    # 4) Fresh prediction -> preview Candidate #1 immediately!
+    pred = predict_ghost_suggestion(
+        selected_refs=selected_refs,
+        board=board,
+        draw_overlay=False,
+        ignore_dismissals=True,
+    )
+    if not pred.get("has_suggestion"):
+        return {
+            "ok": True,
+            "stage": "noop",
+            "message": "Already placed & routed",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    new_sid = pred["suggestion_id"]
+    if pred.get("stage") == "placed":
+        return preview_route_candidate(
+            selected_refs=selected_refs,
+            suggestion_id=new_sid,
+            board=board,
+            preferred_provider=preferred_provider,
+            data_dir=data_dir,
+        )
+    prev = preview_tab_suggestion(suggestion_id=new_sid, board=board)
+    prev["action"] = "preview"
+    return prev
+
+
+def commit_tab_preview(
+    suggestion_id: str | None = None,
+    board: Any = None,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Enter key behavior: accept & commit whichever Placement, Duplicate, Heal, or Route candidate is previewed!"""
+    from tools.style_profile import record_candidate_choice
+
+    t0 = time.perf_counter()
+    if board is None:
+        _, board = connect()
+
+    sid, suggestion = _resolve_active_suggestion(suggestion_id)
+    if suggestion is None or sid is None:
+        staged = _find_staged_suggestion()
+        if staged is not None:
+            sid, suggestion = staged
+    if suggestion is None or sid is None:
+        return {"ok": False, "error": "No active Tab preview to accept."}
+
+    stage = str(suggestion.get("stage") or "ready")
+    if stage == "route_previewed":
+        # Copper is ALREADY live on the board — commit it and record user's Pareto preference!
+        chosen_mode = str(suggestion.get("route_candidate_mode") or "")
+        visited = list(suggestion.get("visited_route_modes") or [])
+        if chosen_mode and len(visited) > 1:
+            record_candidate_choice(
+                "routing",
+                chosen_mode,
+                [m for m in visited if m != chosen_mode],
+                data_dir=data_dir,
+            )
+        suggestion["route_preview_undo"] = None
+        routed_nets = list(suggestion.get("preview_routed_nets") or [])
+        failed_nets = list(suggestion.get("preview_failed_nets") or [])
+        tracks_created = int(suggestion.get("preview_tracks_created") or 0)
+        vias_created = int(suggestion.get("preview_vias_created") or 0)
+        _ACTIVE_GHOST.pop(sid, None)
+        return {
+            "ok": True,
+            "action": "commit_route",
+            "stage": "done",
+            "suggestion_id": sid,
+            "kind": suggestion["kind"],
+            "summary": suggestion["summary"],
+            "anchor_ref": suggestion["anchor_ref"],
+            "parts": list(suggestion.get("parts") or []),
+            "refs": list(suggestion.get("parts") or []),
+            "candidate_mode": chosen_mode,
+            "candidate_label": suggestion.get("route_candidate_label"),
+            "routed": len(routed_nets),
+            "routed_nets": routed_nets,
+            "failed_nets": failed_nets,
+            "tracks_created": tracks_created,
+            "vias_created": vias_created,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    if stage == "placed":
+        res = route_tab_suggestion(suggestion_id=sid, board=board)
+        res["action"] = "commit_route"
+        return res
+
+    # Placement or Duplicate preview -> commit footprints & record placement Pareto preference!
+    chosen_mode = str(suggestion.get("candidate_mode") or "")
+    visited = list(suggestion.get("visited_placement_modes") or [])
+    if chosen_mode and len(visited) > 1:
+        record_candidate_choice(
+            "placement",
+            chosen_mode,
+            [m for m in visited if m != chosen_mode],
+            data_dir=data_dir,
+        )
+    res = place_tab_suggestion(suggestion_id=sid, board=board)
+    res["action"] = "commit_place"
+    res["candidate_mode"] = chosen_mode
+    res["candidate_label"] = suggestion.get("candidate_label")
+    return res
 
 
 def place_tab_suggestion(
@@ -3500,6 +4623,12 @@ def dismiss_ghost_suggestion(
             try:
                 b = board if board is not None else connect()[1]
                 reverted_preview = _restore_preview_poses(b, suggestion)
+            except Exception:
+                reverted_preview = 0
+        elif suggestion.get("stage") == "route_previewed" and suggestion.get("route_preview_undo"):
+            try:
+                b = board if board is not None else connect()[1]
+                reverted_preview = _restore_route_preview(b, suggestion)
             except Exception:
                 reverted_preview = 0
         dkey = suggestion.get("dismissal_key")

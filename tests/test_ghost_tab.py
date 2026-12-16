@@ -175,7 +175,32 @@ class _MockBoard:
     def set_selection(self, items: Sequence[Any]) -> None:
         self._selection = list(items)
 
+    def get_nets(self) -> list[Any]:
+        from kipy.proto.board import board_types_pb2 as _bt
+        names: list[str] = []
+        seen: set[str] = set()
+        for fp in self._fps:
+            for pad in getattr(fp.definition, "pads", []):
+                n = getattr(getattr(pad, "net", None), "name", "")
+                if n and n not in seen:
+                    seen.add(n)
+                    names.append(n)
+        for tr in self._tracks:
+            n = getattr(getattr(tr, "net", None), "name", "")
+            if n and n not in seen:
+                seen.add(n)
+                names.append(n)
+        from kipy.board_types import Net as _Net
+        out: list[Any] = []
+        for idx, name in enumerate(names, 1):
+            net_pb = _bt.Net()
+            net_pb.name = name
+            net_pb.code.value = idx
+            out.append(_Net(net_pb))
+        return out
+
     def create_items(self, items: Sequence[Any]) -> list[Any]:
+        from kipy.board_types import Via as _Via
         out: list[Any] = []
         for it in items:
             if hasattr(it, "id") and not it.id.value:
@@ -186,6 +211,8 @@ class _MockBoard:
                 self._shapes.append(it)
             elif isinstance(it, Track):
                 self._tracks.append(it)
+            elif isinstance(it, _Via):
+                self._vias.append(it)
             out.append(it)
         return out
 
@@ -194,6 +221,8 @@ class _MockBoard:
         rm_objs = {id(it) for it in items}
         self._texts = [t for t in self._texts if t.id.value not in rm_ids and id(t) not in rm_objs]
         self._shapes = [s for s in self._shapes if s.id.value not in rm_ids and id(s) not in rm_objs]
+        self._tracks = [t for t in self._tracks if t.id.value not in rm_ids and id(t) not in rm_objs]
+        self._vias = [v for v in self._vias if v.id.value not in rm_ids and id(v) not in rm_objs]
 
     def update_items(self, items: Sequence[Any]) -> list[Any]:
         return list(items)
@@ -1408,3 +1437,211 @@ def test_smart_route_validator_accepts_clean_planar_and_rejects_shorts() -> None
     # Endpoints snapped to exact pad centers (38.5, 29.0) and (34.8, 29.0)
     assert accepted[0]["waypoints"][0] == [38.5, 29.0]
     assert accepted[0]["waypoints"][-1] == [34.8, 29.0]
+
+
+def test_style_profile_presets_sliders_and_implicit_preference_learning(tmp_path, monkeypatch) -> None:
+    """Physics Style Profile presets, slider clamping, routing cost params, and implicit Pareto rank learning."""
+    from tools import style_profile
+
+    monkeypatch.setenv("KICAD_PILOT_DATA_DIR", str(tmp_path))
+
+    # Default is balanced
+    p0 = style_profile.load_style_profile()
+    assert p0["preset"] == "balanced"
+    assert [m["id"] for m in style_profile.ordered_placement_modes(p0)] == ["electrical", "open_edge", "dfm_grid"]
+    assert [m["id"] for m in style_profile.ordered_routing_modes(p0)] == ["planar", "shortest", "wide_clear", "smart"]
+
+    # Switching to 2L GND-Pure preset pushes via_aversion high -> planar via_cost >> shortest via_cost
+    p1 = style_profile.save_style_profile({"preset": "gnd_pure"})
+    assert p1["preset"] == "gnd_pure"
+    assert p1["via_aversion"] >= 85
+    rp_planar = style_profile.routing_params_for_mode("planar", p1)
+    rp_short = style_profile.routing_params_for_mode("shortest", p1)
+    rp_3w = style_profile.routing_params_for_mode("wide_clear", p1)
+    assert rp_planar["via_cost"] > rp_short["via_cost"] * 3.0
+    assert rp_3w["clearance_mm"] >= 0.30
+
+    # Slider clamping to [0, 100]
+    p2 = style_profile.save_style_profile({"via_aversion": 500, "spacing_3w": -20, "dfm_margin": 70})
+    assert p2["via_aversion"] == 100
+    assert p2["spacing_3w"] == 0
+    assert p2["dfm_margin"] == 70
+
+    # Implicit preference learning: accepting "dfm_grid" repeatedly promotes it to #1
+    style_profile.record_candidate_choice("placement", "dfm_grid")
+    style_profile.record_candidate_choice("placement", "dfm_grid")
+    p3 = style_profile.load_style_profile()
+    assert style_profile.ordered_placement_modes(p3)[0]["id"] == "dfm_grid"
+
+    # Reset preferences restores preset default order
+    p4 = style_profile.save_style_profile({"reset_preferences": True})
+    assert style_profile.ordered_placement_modes(p4)[0]["id"] == "electrical"
+
+
+def test_pareto_placement_cycling_enter_commit_and_esc_revert(tmp_path, monkeypatch) -> None:
+    """Tab cycles through Pareto placement candidates (1/N -> 2/N -> ...), Esc restores originals, Enter commits."""
+    from tools import style_profile
+
+    monkeypatch.setenv("KICAD_PILOT_DATA_DIR", str(tmp_path))
+    board = _build_ldo_board()
+    fp_c5 = next(f for f in board.get_footprints() if f.reference_field.text.value == "C5")
+    fp_c6 = next(f for f in board.get_footprints() if f.reference_field.text.value == "C7")
+    orig_c5 = (to_mm(fp_c5.position.x), to_mm(fp_c5.position.y))
+    orig_c6 = (to_mm(fp_c6.position.x), to_mm(fp_c6.position.y))
+
+    # Predict should classify U2 as LDO Power and synthesize >= 2 distinct Pareto placement candidates
+    pred = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    assert pred["has_suggestion"] is True
+    assert pred["archetype"] == "LDO Power"
+    assert pred["candidate_count"] >= 2
+    sid = pred["suggestion_id"]
+
+    # 1st Tab: previews Candidate 1 (index 0)
+    c1 = ghost_tab.cycle_tab_candidate(suggestion_id=sid, selected_refs=["U2"], board=board)
+    assert c1["ok"] is True and c1["stage"] == "previewed"
+    assert c1["candidate_index"] == 0
+    pos1_c5 = (to_mm(fp_c5.position.x), to_mm(fp_c5.position.y))
+    assert pos1_c5 != orig_c5
+
+    # 2nd Tab: cycles to Candidate 2 (index 1) with a distinct layout while keeping original_poses intact
+    c2 = ghost_tab.cycle_tab_candidate(suggestion_id=sid, selected_refs=["U2"], board=board)
+    assert c2["ok"] is True and c2["stage"] == "previewed"
+    assert c2["candidate_index"] == 1
+    pos2_c5 = (to_mm(fp_c5.position.x), to_mm(fp_c5.position.y))
+    pos2_c6 = (to_mm(fp_c6.position.x), to_mm(fp_c6.position.y))
+    assert (pos2_c5, pos2_c6) != (pos1_c5, orig_c6)
+
+    # Esc reverts footprints to exact pre-preview off-board coordinates
+    dis = ghost_tab.dismiss_ghost_suggestion(suggestion_id=sid, board=board)
+    assert dis["ok"] is True and dis["dismissed"] is True
+    assert math.isclose(to_mm(fp_c5.position.x), orig_c5[0], abs_tol=0.05)
+    assert math.isclose(to_mm(fp_c6.position.x), orig_c6[0], abs_tol=0.05)
+
+    # Re-predict (fresh board), cycle to Candidate 2, and press Enter (`commit_tab_preview`) -> commits Candidate 2!
+    ghost_tab.reset_ghost_state()
+    pred2 = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    sid2 = pred2["suggestion_id"]
+    ghost_tab.cycle_tab_candidate(suggestion_id=sid2, selected_refs=["U2"], board=board)
+    c2b = ghost_tab.cycle_tab_candidate(suggestion_id=sid2, selected_refs=["U2"], board=board)
+    chosen_mode = c2b["candidate_mode"]
+    committed = ghost_tab.commit_tab_preview(suggestion_id=sid2, board=board)
+    assert committed["ok"] is True
+    assert committed["action"] == "commit_place"
+    assert committed["stage"] == "placed"
+    assert math.isclose(to_mm(fp_c5.position.x), pos2_c5[0], abs_tol=0.05)
+    # Implicit preference counter incremented for the accepted Pareto mode
+    prof = style_profile.load_style_profile()
+    assert prof["preferences"]["placement"].get(chosen_mode, 0) > 0
+
+
+def test_selecting_two_channels_prioritizes_duplication_on_first_tab() -> None:
+    """Selecting parts spanning >= 2 sibling channels makes Channel Replication Candidate #1 on first Tab (even unrouted)."""
+    board = _MockBoard(width_mm=100.0, height_mm=80.0)
+    # Channel 1: J3 + D5 + R7 placed cleanly on-board (NO tracks routed yet!)
+    j3, j3_bb = _make_fp("J3", "PUMP_1", 15.0, 20.0, [("1", 1.0, -1.0, "+12V"), ("2", 1.0, 1.0, "CH1_DRV")], w_mm=4.0, h_mm=4.0, locked=True)
+    d5, d5_bb = _make_fp("D5", "SS14", 22.0, 20.0, [("1", -1.0, 0.0, "CH1_DRV"), ("2", 1.0, 0.0, "+12V")], w_mm=2.5, h_mm=1.5)
+    r7, r7_bb = _make_fp("R7", "10k", 27.0, 20.0, [("1", -0.8, 0.0, "CH1_DRV"), ("2", 0.8, 0.0, "GND")], w_mm=2.0, h_mm=1.2)
+
+    # Channel 2: J4 placed on-board; D6 + R8 still off-board in ratsnest
+    j4, j4_bb = _make_fp("J4", "PUMP_2", 15.0, 45.0, [("1", 1.0, -1.0, "+12V"), ("2", 1.0, 1.0, "CH2_DRV")], w_mm=4.0, h_mm=4.0, locked=True)
+    d6, d6_bb = _make_fp("D6", "SS14", 125.0, 20.0, [("1", -1.0, 0.0, "CH2_DRV"), ("2", 1.0, 0.0, "+12V")], w_mm=2.5, h_mm=1.5)
+    r8, r8_bb = _make_fp("R8", "10k", 130.0, 20.0, [("1", -0.8, 0.0, "CH2_DRV"), ("2", 0.8, 0.0, "GND")], w_mm=2.0, h_mm=1.2)
+
+    for fp, bb in ((j3, j3_bb), (d5, d5_bb), (r7, r7_bb), (j4, j4_bb), (d6, d6_bb), (r8, r8_bb)):
+        board.add_fp(fp, bb)
+
+    # Selecting BOTH channel anchors ["J3", "J4"] immediately triggers channel_replication as Candidate #1!
+    pred = ghost_tab.predict_ghost_suggestion(selected_refs=["J3", "J4"], board=board, draw_overlay=False)
+    assert pred["has_suggestion"] is True
+    assert pred["kind"] == "channel_replication", f"Expected channel_replication, got {pred['kind']} ({pred['summary']})"
+    assert {"D6", "R8"}.issubset(set(pred["parts"]))
+    assert {m["ref"] for m in pred["moves"]} == {"D6", "R8"}
+
+
+def test_elastic_move_detects_broken_stubs_heals_reversibly_and_commits(tmp_path, monkeypatch) -> None:
+    """Elastic Move: dragging a routed footprint detects broken nets (both stateful & stateless),
+    rips local stubs on preview, restores exact ripped stubs on Esc, and commits cleanly on Enter."""
+    from tools import style_profile
+
+    monkeypatch.setenv("KICAD_PILOT_DATA_DIR", str(tmp_path))
+    board = _MockBoard(width_mm=80.0, height_mm=60.0)
+    u1, u1_bb = _make_fp("U1", "MCU", 20.0, 30.0, [("1", 2.0, -1.0, "SIG_A"), ("2", 2.0, 1.0, "SIG_B")], w_mm=5.0, h_mm=5.0, locked=True)
+    r1, r1_bb = _make_fp("R1", "10k", 30.0, 30.0, [("1", -0.8, 0.0, "SIG_A"), ("2", 0.8, 0.0, "SIG_B")], w_mm=2.0, h_mm=1.2)
+    board.add_fp(u1, u1_bb)
+    board.add_fp(r1, r1_bb)
+
+    # Route SIG_A (U1.1 -> R1.1) and SIG_B (U1.2 -> R1.2) while R1 is at (30, 30)
+    board.add_track(_make_track(22.0, 29.0, 29.2, 30.0, "SIG_A"))
+    board.add_track(_make_track(22.0, 31.0, 30.8, 30.0, "SIG_B"))
+
+    # Seed _LAST_KNOWN_FP_POSES via initial snapshot, then user drags R1 down by 4 mm to (30, 34)
+    ghost_tab._extract_board_snapshot(board)
+    r1.position = Vector2.from_xy_mm(30.0, 34.0)
+    for pad in r1.definition.pads:
+        pad.position = Vector2.from_xy_mm(to_mm(pad.position.x), to_mm(pad.position.y) + 4.0)
+    board._bboxes[r1.id.value] = Box2.from_xywh(from_mm(29.0), from_mm(33.4), from_mm(2.0), from_mm(1.2))
+
+    # 1) Stateful Elastic Move detection
+    pred = ghost_tab.predict_ghost_suggestion(selected_refs=["R1"], board=board, draw_overlay=False)
+    assert pred["has_suggestion"] is True
+    assert pred["kind"] == "elastic_heal"
+    assert set(pred["local_nets"]) == {"SIG_A", "SIG_B"}
+
+    # 2) Stateless Elastic Move detection (even after reset_ghost_state, dangling stub detector catches it!)
+    ghost_tab.reset_ghost_state()
+    pred_stateless = ghost_tab.predict_ghost_suggestion(selected_refs=["R1"], board=board, draw_overlay=False)
+    assert pred_stateless["has_suggestion"] is True
+    assert pred_stateless["kind"] == "elastic_heal"
+    sid = pred_stateless["suggestion_id"]
+
+    # Mock `_route_local_nets_detailed` so unit test doesn't invoke full Rust autorouter
+    def _fake_route(sugg, b, board_was_explicit, *, mode_params=None):
+        nets = list(sugg.get("local_nets") or [])
+        created = []
+        for idx, n in enumerate(nets):
+            t = _make_track(22.0, 29.0 + idx * 2.0, 29.2 + idx * 1.6, 34.0, n)
+            b.create_items([t])
+            created.append(t)
+        return {
+            "routed_nets": list(nets),
+            "failed_nets": [],
+            "tracks_created": len(created),
+            "vias_created": 0,
+            "engine": "mock",
+        }
+
+    monkeypatch.setattr(ghost_tab, "_route_local_nets_detailed", _fake_route)
+
+    # Preview Heal (`Shift+Tab` or `Tab`): rips old stubs inside heal_window and creates preview healed tracks
+    orig_tracks_count = len(board.get_tracks())
+    assert orig_tracks_count == 2
+    rp1 = ghost_tab.preview_route_candidate(suggestion_id=sid, selected_refs=["R1"], board=board)
+    assert rp1["ok"] is True
+    assert rp1["stage"] == "route_previewed"
+    assert rp1["ripped_stubs"] >= 1
+    assert rp1["candidate_index"] == 0
+    # Verify new healed tracks end at y=34.0
+    assert any(math.isclose(to_mm(t.end.y), 34.0, abs_tol=0.1) for t in board.get_tracks())
+
+    # Cycle to Route Candidate #2 (Shortest): previous preview tracks rolled back cleanly, no track accumulation!
+    rp2 = ghost_tab.preview_route_candidate(suggestion_id=sid, selected_refs=["R1"], board=board)
+    assert rp2["ok"] is True
+    assert rp2["candidate_index"] == 1
+    assert len(board.get_tracks()) == 2
+
+    # Esc (`dismiss_ghost_suggestion`): deletes preview tracks AND restores the exact original ripped stubs (y=30.0)!
+    dis = ghost_tab.dismiss_ghost_suggestion(suggestion_id=sid, board=board)
+    assert dis["ok"] is True and dis["dismissed"] is True
+    assert len(board.get_tracks()) == 2
+    assert all(math.isclose(to_mm(t.end.y), 30.0, abs_tol=0.1) for t in board.get_tracks())
+
+    # Re-predict, preview Heal, and press Enter (`commit_tab_preview`) -> keeps healed tracks permanently!
+    ghost_tab.reset_ghost_state()
+    pred3 = ghost_tab.predict_ghost_suggestion(selected_refs=["R1"], board=board, draw_overlay=False)
+    sid3 = pred3["suggestion_id"]
+    ghost_tab.preview_route_candidate(suggestion_id=sid3, selected_refs=["R1"], board=board)
+    done = ghost_tab.commit_tab_preview(suggestion_id=sid3, board=board)
+    assert done["ok"] is True
+    assert done["action"] == "commit_route"
+    assert done["stage"] == "done"
+    assert any(math.isclose(to_mm(t.end.y), 34.0, abs_tol=0.1) for t in board.get_tracks())

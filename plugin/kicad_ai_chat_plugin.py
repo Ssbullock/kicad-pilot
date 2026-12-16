@@ -1376,12 +1376,12 @@ class AIChatWebPanel(wx.Panel):
                     if isinstance(obj, dict) and obj.get("stage"):
                         self._active_ghost = obj
                         st = str(obj.get("stage") or "")
-                        if st == "previewed" and obj.get("moves"):
+                        if st == "previewed" and obj.get("moves") and bool(obj.get("cursor_attach", False)):
                             self._start_cursor_attach(
                                 obj.get("moves") or [],
-                                immediate=bool(obj.get("cursor_attach", False)),
+                                immediate=True,
                             )
-                        elif st == "route_previewed":
+                        elif st in ("previewed", "route_previewed"):
                             self._stop_cursor_attach()
                             self._preview_started_ts = time.monotonic()
                         else:
@@ -1912,13 +1912,13 @@ class AIChatWebPanel(wx.Panel):
                 "suggestion_id": data.get("suggestion_id") or sid,
             }
             self._active_ghost = nxt
-            if nxt.get("stage") == "previewed" and nxt.get("moves"):
+            if nxt.get("stage") == "previewed" and nxt.get("moves") and bool(nxt.get("cursor_attach", False)):
                 wx.CallAfter(
                     self._start_cursor_attach,
                     list(nxt.get("moves") or []),
-                    immediate=bool(nxt.get("cursor_attach", False)),
+                    immediate=True,
                 )
-            elif nxt.get("stage") == "route_previewed":
+            elif nxt.get("stage") in ("previewed", "route_previewed"):
                 wx.CallAfter(self._stop_cursor_attach)
                 self._preview_started_ts = time.monotonic()
             wx.CallAfter(self._push_ghost_to_webview, nxt)

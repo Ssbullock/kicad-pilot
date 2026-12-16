@@ -1376,7 +1376,13 @@ class AIChatWebPanel(wx.Panel):
                     if isinstance(obj, dict) and obj.get("stage"):
                         self._active_ghost = obj
                         st = str(obj.get("stage") or "")
-                        if st == "previewed" and obj.get("moves") and bool(obj.get("cursor_attach", False)):
+                        is_dup_carry = (
+                            st == "previewed"
+                            and obj.get("kind") == "channel_replication"
+                            and bool(obj.get("cursor_attach", False))
+                            and bool(obj.get("moves"))
+                        )
+                        if is_dup_carry:
                             self._start_cursor_attach(
                                 obj.get("moves") or [],
                                 immediate=True,
@@ -1908,11 +1914,12 @@ class AIChatWebPanel(wx.Panel):
             nxt = {
                 **(ghost or {}),
                 **data,
+                "cursor_attach": bool(data.get("cursor_attach", False)) and (data.get("kind") == "channel_replication"),
                 "has_suggestion": True,
                 "suggestion_id": data.get("suggestion_id") or sid,
             }
             self._active_ghost = nxt
-            if nxt.get("stage") == "previewed" and nxt.get("moves") and bool(nxt.get("cursor_attach", False)):
+            if nxt.get("stage") == "previewed" and nxt.get("moves") and nxt.get("cursor_attach"):
                 wx.CallAfter(
                     self._start_cursor_attach,
                     list(nxt.get("moves") or []),

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from kipy.board_types import LockedState, Track, Via, ViaType
+from kipy.board_types import BoardLayer, LockedState, Track, Via, ViaType
 from kipy.geometry import Angle, Vector2
 from kipy.util.units import from_mm, to_mm
 
@@ -145,6 +145,7 @@ def capture_board_snapshot(board: Any = None) -> dict[str, Any] | None:
                 round(to_mm(fp.position.y), 4),
                 round(fp.orientation.degrees, 3),
                 bool(fp.locked),
+                int(getattr(fp, "layer", BoardLayer.BL_F_Cu)),
             ]
             if fp.definition and fp.definition.pads:
                 pad_nets[ref] = {
@@ -784,10 +785,32 @@ def apply_revert_on_board(change: dict[str, Any], refill_zones: bool = True) -> 
     fp_restore = rev.get("fp_restore") or {}
     if fp_restore:
         by_ref = fp_by_ref(board)
+        to_flip_rev: list[tuple[Any, int]] = []
+        fp_rev_pairs: list[tuple[Any, list[Any]]] = []
         for ref, pose in fp_restore.items():
             fp = by_ref.get(ref)
             if fp is None:
                 continue
+            if len(pose) >= 5:
+                want_lid = int(pose[4])
+                cur_lid = int(getattr(fp, "layer", BoardLayer.BL_F_Cu))
+                if cur_lid != want_lid:
+                    to_flip_rev.append((fp, want_lid))
+            fp_rev_pairs.append((fp, pose))
+        if to_flip_rev:
+            flipped_ok = False
+            if hasattr(board, "flip_items"):
+                try:
+                    flipped_ok = bool(board.flip_items([f for f, _ in to_flip_rev]))
+                except Exception:
+                    flipped_ok = False
+            if not flipped_ok:
+                for fp, want_lid in to_flip_rev:
+                    try:
+                        fp.layer = want_lid
+                    except Exception:
+                        pass
+        for fp, pose in fp_rev_pairs:
             fp.position = Vector2.from_xy_mm(float(pose[0]), float(pose[1]))
             fp.orientation = Angle.from_degrees(float(pose[2]))
             fp.locked = bool(pose[3])

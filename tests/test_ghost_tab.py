@@ -227,6 +227,17 @@ class _MockBoard:
     def update_items(self, items: Sequence[Any]) -> list[Any]:
         return list(items)
 
+    def flip_items(self, items: Sequence[Any], direction: Any = None) -> list[Any]:
+        if not hasattr(self, "_flip_calls"):
+            self._flip_calls = 0
+        self._flip_calls += 1
+        out: list[Any] = []
+        for it in items:
+            cur = int(getattr(it, "layer", BoardLayer.BL_F_Cu))
+            it.layer = int(BoardLayer.BL_B_Cu) if cur == int(BoardLayer.BL_F_Cu) else int(BoardLayer.BL_F_Cu)
+            out.append(it)
+        return out
+
 
 @pytest.fixture(autouse=True)
 def _clean_ghost_state() -> None:
@@ -1699,12 +1710,15 @@ def test_bottom_layer_backside_pareto_flips_smd_and_esc_restores_layer(tmp_path,
         if step.get("candidate_mode") == "backside":
             seen_backside = True
             assert int(fp_c5.layer) == int(BoardLayer.BL_B_Cu)
+            assert getattr(board, "_flip_calls", 0) >= 1
             break
     assert seen_backside
 
-    # Esc must restore C5 back to F.Cu & its original off-board position!
+    # Esc must call flip_items again to restore C5 back to F.Cu & its original off-board position!
+    flips_before_esc = getattr(board, "_flip_calls", 0)
     ghost_tab.dismiss_ghost_suggestion(suggestion_id=sid, board=board)
     assert int(fp_c5.layer) == int(BoardLayer.BL_F_Cu)
+    assert getattr(board, "_flip_calls", 0) > flips_before_esc
 
 
 def test_commit_tab_preview_honors_cursor_dragged_final_poses(tmp_path, monkeypatch) -> None:

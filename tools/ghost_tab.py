@@ -3448,22 +3448,42 @@ def predict_ghost_suggestion(
 
 def _apply_moves_directly(board: Any, moves: list[dict[str, Any]], commit_msg: str) -> int:
     by_ref = fp_by_ref(board)
-    updated: list[Any] = []
+    to_flip: list[tuple[Any, int]] = []
+    move_pairs: list[tuple[Any, dict[str, Any]]] = []
     for m in moves:
         fp = by_ref.get(m["ref"])
         if fp is None:
             continue
-        fp.position = Vector2.from_xy_mm(float(m["x_mm"]), float(m["y_mm"]))
-        fp.orientation = Angle.from_degrees(float(m["rotation_deg"]))
         target_lyr = str(m.get("layer") or "").strip()
         if target_lyr in ("F.Cu", "B.Cu"):
             want_lid = int(BoardLayer.BL_B_Cu) if target_lyr == "B.Cu" else int(BoardLayer.BL_F_Cu)
             cur_lid = int(getattr(fp, "layer", BoardLayer.BL_F_Cu))
             if cur_lid != want_lid:
+                to_flip.append((fp, want_lid))
+        move_pairs.append((fp, m))
+
+    # KiCad 10.0.6+ requires native `board.flip_items()` to truly flip footprints (pads, mask, paste,
+    # silkscreen, courtyard) between F.Cu and B.Cu; setting `fp.layer` alone is ignored by KiCad UpdateItems!
+    if to_flip:
+        flip_fps = [fp for fp, _ in to_flip]
+        flipped_ok = False
+        if hasattr(board, "flip_items"):
+            try:
+                res_fl = board.flip_items(flip_fps)
+                flipped_ok = bool(res_fl)
+            except Exception:
+                flipped_ok = False
+        if not flipped_ok:
+            for fp, want_lid in to_flip:
                 try:
                     fp.layer = want_lid
                 except Exception:
                     pass
+
+    updated: list[Any] = []
+    for fp, m in move_pairs:
+        fp.position = Vector2.from_xy_mm(float(m["x_mm"]), float(m["y_mm"]))
+        fp.orientation = Angle.from_degrees(float(m["rotation_deg"]))
         if getattr(fp, "locked", False):
             try:
                 fp.locked = False
@@ -3482,8 +3502,9 @@ def _apply_moves_helper(
     moves: list[dict[str, Any]],
     commit_msg: str,
 ) -> int:
-    """Apply moves via `tools.placement.move_footprints` when connected, falling back to `board` directly."""
-    if not board_was_explicit or os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip():
+    """Apply moves via `tools.placement.move_footprints` when connected (or `_apply_moves_directly` for layer flips)."""
+    has_layer_flip = any(str(m.get("layer") or "").strip() == "B.Cu" for m in moves)
+    if not has_layer_flip and (not board_was_explicit or os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip()):
         try:
             from tools.placement import move_footprints
 

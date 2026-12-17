@@ -36,33 +36,33 @@ _FAST_MODEL_BY_PROVIDER: dict[str, str] = {
 }
 
 _SMART_SYSTEM_PROMPT = (
-    "You are an expert PCB layout engineer. Given one anchor footprint, nearby fixed obstacles, "
-    "board bounds (Edge.Cuts), and a small list of unplaced/support parts, return optimal collision-free "
-    "placements in strict signal/power flow order.\n"
+    "You are a senior PCB layout engineer. Given an anchor footprint, nearby fixed obstacles, keepout/copper zones, "
+    "existing routed corridors, downstream net destinations across the board, and unplaced support parts, return "
+    "optimal collision-free placements in strict signal/power flow order.\n"
     "Rules:\n"
-    "1. Respect electrical signal flow (e.g. power jack -> fuse -> reverse-polarity diode -> TVS -> bulk cap; "
+    "1. Respect electrical signal flow (power jack -> fuse -> reverse-polarity diode -> TVS -> bulk cap; "
     "buck IC -> SW catch diode & inductor -> output caps; USB connector -> ESD -> series resistors).\n"
-    "2. Keep each part on the SAME side of the anchor as its matching pin; NEVER place a part across an IC's "
-    "body or thermal tab from its pin.\n"
-    "3. Rotate every 2/3-pin part (0, 90, 180, or 270 deg) so its connecting pad directly faces the mating pin "
-    "with shortest, non-crossing ratsnest.\n"
-    "4. Keep all part bounding boxes strictly inside Edge.Cuts (>= 0.8 mm margin) and clear of all obstacles "
-    "and each other (>= 0.5 mm gap).\n"
-    "5. Output ONLY valid JSON: {\"moves\":[{\"ref\":\"...\",\"x_mm\":0.0,\"y_mm\":0.0,\"rotation_deg\":0}]}."
+    "2. Orient & position parts along the flow toward `downstream_targets` (where each net eventually goes on the board) "
+    "so exit pads face directly toward their destination IC/connector without U-turns.\n"
+    "3. Keep each part on the SAME side of the anchor as its matching pin; NEVER place a part across an IC's body "
+    "or thermal tab from its pin, inside any `keepouts`, or straddling dense `routed_corridors`.\n"
+    "4. Rotate every 2/3-pin part (0, 90, 180, or 270 deg) so connecting pads face mating pins with zero crossings.\n"
+    "5. Keep all bboxes strictly inside Edge.Cuts (>= 0.8 mm margin) and clear of obstacles & each other (>= 0.5 mm gap).\n"
+    "6. Output ONLY valid JSON: {\"moves\":[{\"ref\":\"...\",\"x_mm\":0.0,\"y_mm\":0.0,\"rotation_deg\":0}]}."
 )
 
 
 _SMART_ROUTE_SYSTEM_PROMPT = (
-    "You are an expert PCB routing engineer. Given board bounds (Edge.Cuts), unrouted cluster nets with exact "
-    "pad coordinates/layers/widths, and nearby other-net obstacle pads/tracks, output a clean, DRC-safe routing plan.\n"
+    "You are a senior PCB routing engineer. Given board bounds, unrouted cluster nets with exact pad coordinates/widths, "
+    "downstream net targets, keepouts, existing routed corridors, and nearby obstacle pads, output a DRC-safe routing plan.\n"
     "Rules:\n"
-    "1. Use `manual_traces` for short, planar 45-deg/orthogonal ties and clean fine-pitch pad breakouts where direct "
-    "routing avoids unnecessary vias or awkward detours (staying strictly inside Edge.Cuts with >=0.35 mm margin).\n"
-    "2. Route tight local signal ties and coupled differential pairs FIRST, and wider power/supply nets LAST so wide "
-    "copper never builds a wall blocking adjacent signal pins.\n"
-    "3. Keep every manual trace segment strictly clear of ALL other-net pads, NPTH/mounting holes, and other-net tracks "
-    "on the same layer (>= width/2 + obstacle_r + clearance). Never loop outside Edge.Cuts.\n"
-    "4. Put any remaining longer or obstacle-dense nets in `autoroute_order` (ordered highest priority first) for Rust A*.\n"
+    "1. Use `manual_traces` for short planar 45-deg/orthogonal ties and clean fine-pitch pad breakouts where direct "
+    "routing avoids vias or awkward detours (staying strictly inside Edge.Cuts with >=0.35 mm margin and outside `keepouts`).\n"
+    "2. Route tight local signal ties and coupled differential pairs FIRST, wide power/supply nets LAST so wide copper "
+    "never builds a wall blocking signal escape.\n"
+    "3. Avoid crossing `existing_corridors` on the same layer; keep every segment clear of ALL other-net pads, NPTH/holes, "
+    "and other-net tracks (>= width/2 + obstacle_r + clearance). Point exit stubs toward `downstream_targets`.\n"
+    "4. Put remaining longer or obstacle-dense nets in `autoroute_order` (highest priority first) for Aggressive Rust A*.\n"
     "5. Output ONLY valid JSON: "
     "{\"manual_traces\":[{\"net\":\"...\",\"layer\":\"F.Cu\",\"width_mm\":0.25,\"waypoints\":[[x1,y1],[x2,y2]]}],"
     "\"autoroute_order\":[\"net1\",\"net2\"]}."
@@ -347,6 +347,129 @@ def _call_fast_cli_json(
     return None, last_reason
 
 
+def _compass_dir(dx: float, dy: float) -> str:
+    """Compact 8-point compass direction in KiCad screen coordinates (Y-down -> N is -Y, S is +Y)."""
+    if math.hypot(dx, dy) < 0.5:
+        return "HERE"
+    ang = math.degrees(math.atan2(dy, dx))
+    dirs = ("E", "SE", "S", "SW", "W", "NW", "N", "NE")
+    return dirs[int(round(ang / 45.0)) % 8]
+
+
+def _extract_board_routing_context(
+    snap: dict[str, Any],
+    focus_refs: set[str],
+    center_xy: tuple[float, float],
+    focus_nets: set[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collect compact downstream net destinations, keepout/copper zones, and nearby routed corridors."""
+    fp_meta = snap["fp_meta"]
+    net_to_refs = snap.get("net_to_refs") or {}
+    ax, ay = center_xy
+
+    # 1) Downstream net destinations (where nets leaving this cluster actually connect on the board!)
+    downstream: list[dict[str, Any]] = []
+    seen_dn: set[str] = set()
+    for net in sorted(focus_nets):
+        if net in seen_dn or ghost_tab._is_unconnected_net(net) or ghost_tab.is_gnd_net(net):
+            continue
+        best_dest: tuple[float, str, float, float] | None = None
+        for oref in net_to_refs.get(net, set()):
+            if oref in focus_refs or oref not in fp_meta:
+                continue
+            om = fp_meta[oref]
+            if om["is_offboard"] or om["is_mech"]:
+                continue
+            for p in om["pads"]:
+                if p["net"] == net:
+                    d = math.hypot(p["x_mm"] - ax, p["y_mm"] - ay)
+                    if best_dest is None or d < best_dest[0]:
+                        best_dest = (d, oref, p["x_mm"], p["y_mm"])
+        if best_dest is not None:
+            seen_dn.add(net)
+            d, oref, px, py = best_dest
+            downstream.append(
+                {
+                    "net": net,
+                    "to": oref,
+                    "x": round(px, 1),
+                    "y": round(py, 1),
+                    "dir": _compass_dir(px - ax, py - ay),
+                    "dist": round(d, 1),
+                }
+            )
+    downstream.sort(key=lambda item: item["dist"])
+
+    # 2) Keepout zones (board-wide, since boards typically have only 1-4 rule areas like antenna keepouts)
+    #    & nearby non-GND copper pours
+    zones_out: list[dict[str, Any]] = []
+    for ko in snap.get("keepouts") or []:
+        b = ko["bbox"]
+        zones_out.append(
+            {
+                "kind": "keepout",
+                "layers": sorted(ko.get("layers") or ["F.Cu", "B.Cu"]),
+                "bbox": [round(v, 1) for v in b],
+            }
+        )
+    board = snap.get("board")
+    if board is not None:
+        try:
+            from kipy.board_types import BoardLayer, ZoneType
+            from kipy.util.units import to_mm
+
+            for z in (board.get_zones() or [])[:24]:
+                try:
+                    is_rule = (hasattr(z, "type") and getattr(z, "type", None) == ZoneType.ZT_RULE_AREA)
+                    if is_rule:
+                        continue
+                    znet = str(getattr(getattr(z, "net", None), "name", "") or "").strip()
+                    if not znet or ghost_tab.is_gnd_net(znet):
+                        continue
+                    zbb = board.get_item_bounding_box(z)
+                    if zbb is None:
+                        continue
+                    zx0, zy0 = float(to_mm(zbb.pos.x)), float(to_mm(zbb.pos.y))
+                    zx1, zy1 = zx0 + float(to_mm(zbb.size.x)), zy0 + float(to_mm(zbb.size.y))
+                    if zx1 >= ax - 30.0 and zx0 <= ax + 30.0 and zy1 >= ay - 30.0 and zy0 <= ay + 30.0:
+                        zones_out.append(
+                            {
+                                "kind": "copper_zone",
+                                "net": znet,
+                                "bbox": [round(zx0, 1), round(zy0, 1), round(zx1, 1), round(zy1, 1)],
+                            }
+                        )
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    # 3) Nearby existing routed copper corridors (summarized per net+layer inside ±30 mm)
+    corridors: list[dict[str, Any]] = []
+    for net, trs in (snap.get("tracks_by_net") or {}).items():
+        if not trs or ghost_tab.is_gnd_net(net):
+            continue
+        by_lyr: dict[str, list[tuple[float, float, float, float]]] = {}
+        for tr in trs:
+            sx, sy, ex, ey = tr["sx"], tr["sy"], tr["ex"], tr["ey"]
+            if max(sx, ex) < ax - 30.0 or min(sx, ex) > ax + 30.0 or max(sy, ey) < ay - 30.0 or min(sy, ey) > ay + 30.0:
+                continue
+            by_lyr.setdefault(str(tr.get("layer") or "F.Cu"), []).append((sx, sy, ex, ey))
+        for lyr, segs in by_lyr.items():
+            xs = [v for s in segs for v in (s[0], s[2])]
+            ys = [v for s in segs for v in (s[1], s[3])]
+            corridors.append(
+                {
+                    "net": net,
+                    "layer": lyr,
+                    "segs": len(segs),
+                    "bbox": [round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)],
+                }
+            )
+    corridors.sort(key=lambda c: -c["segs"])
+    return downstream[:14], zones_out[:10], corridors[:12]
+
+
 def _build_compact_cluster_prompt(
     snap: dict[str, Any],
     anchor_ref: str,
@@ -374,8 +497,10 @@ def _build_compact_cluster_prompt(
 
     parts_desc = []
     seed_by_ref = {m["ref"]: m for m in seed_moves}
+    focus_nets: set[str] = set(anchor["nets"])
     for ref in part_refs:
         pm = fp_meta[ref]
+        focus_nets |= set(pm["nets"])
         pads_rel = [
             {
                 "pad": p["num"],
@@ -406,6 +531,13 @@ def _build_compact_cluster_prompt(
             }
         )
 
+    downstream, zones_ctx, corridors_ctx = _extract_board_routing_context(
+        snap,
+        skip_refs,
+        (ax, ay),
+        focus_nets,
+    )
+
     ctx = {
         "board_bbox_mm": [round(v, 1) for v in board_bbox] if board_bbox else None,
         "anchor": {
@@ -421,6 +553,9 @@ def _build_compact_cluster_prompt(
             ],
         },
         "parts_to_place": parts_desc,
+        "downstream_targets": downstream,
+        "keepouts_and_zones": zones_ctx,
+        "routed_corridors": corridors_ctx,
         "nearby_fixed_obstacles": nearby_obstacles[:24],
     }
     return "Place `parts_to_place` around `anchor` cleanly:\n" + json.dumps(ctx, separators=(",", ":"))
@@ -919,9 +1054,20 @@ def _build_compact_route_prompt(
                     }
                 )
 
+    cx_r = 0.5 * (roi[0] + roi[2])
+    cy_r = 0.5 * (roi[1] + roi[3])
+    downstream, zones_ctx, corridors_ctx = _extract_board_routing_context(
+        snap,
+        cluster_refs,
+        (cx_r, cy_r),
+        target_set,
+    )
     ctx = {
         "board_bbox_mm": [round(v, 1) for v in board_bbox] if board_bbox else None,
         "nets_to_route": nets_desc,
+        "downstream_targets": downstream,
+        "keepouts_and_zones": zones_ctx,
+        "existing_corridors": corridors_ctx,
         "obstacle_pads": obs_pads[:40],
     }
     return "Plan clean DRC-safe routing for `nets_to_route`:\n" + json.dumps(ctx, separators=(",", ":"))
@@ -1050,12 +1196,15 @@ def _validate_manual_traces(
                     trace_ok = False
                     break
             # 2) Clearance vs ALL other-net pads (incl. GND & NPTH)
+            # Allow slight fine-pitch neckout margin (0.14 mm) right next to a same-net pad center so valid
+            # IC/connector breakout stubs aren't rejected while still strictly blocking any pad short!
+            eff_pad_clr = min(rule_clr, 0.16) if (i == 0 or i == len(pts) - 2) else rule_clr
             for pnet, px, py, pr, pl, is_pth in all_pads:
                 if pnet == net:
                     continue
                 if not is_pth and pl != layer:
                     continue
-                if ghost_tab._pt_seg_dist(px, py, x1, y1, x2, y2) < half_w + pr + rule_clr:
+                if ghost_tab._pt_seg_dist(px, py, x1, y1, x2, y2) < half_w + pr + eff_pad_clr:
                     trace_ok = False
                     break
             if not trace_ok:

@@ -1105,6 +1105,7 @@ class AIChatWebPanel(wx.Panel):
         self._last_char_hook_key: tuple[int, float] = (0, 0.0)
         self._app_char_hook_bound: bool = False
         self._app_mouse_hooks_bound: bool = False
+        self._bound_canvas_wins: list[Any] = []
         self._ghost_pending_refs: list[str] | None = None
         self._ghost_pending_at: float = 0.0
         self._ghost_req_seq: int = 0
@@ -1157,6 +1158,10 @@ class AIChatWebPanel(wx.Panel):
                         app_inst.Bind(wx.EVT_LEFT_DOWN, self._on_canvas_left_down)
                         app_inst.Bind(wx.EVT_RIGHT_DOWN, self._on_canvas_right_down)
                         self._app_mouse_hooks_bound = True
+                except Exception:
+                    pass
+                try:
+                    wx.CallAfter(self._ensure_canvas_hooks)
                 except Exception:
                     pass
 
@@ -1213,6 +1218,19 @@ class AIChatWebPanel(wx.Panel):
                     app_inst.Unbind(wx.EVT_RIGHT_DOWN, handler=self._on_canvas_right_down)
             except Exception:
                 pass
+        for cw in list(self._bound_canvas_wins):
+            if _is_wx_alive(cw):
+                for ev_type, hfn in (
+                    (wx.EVT_CHAR_HOOK, self._on_char_hook),
+                    (wx.EVT_KEY_DOWN, self._on_char_hook),
+                    (wx.EVT_LEFT_DOWN, self._on_canvas_left_down),
+                    (wx.EVT_RIGHT_DOWN, self._on_canvas_right_down),
+                ):
+                    try:
+                        cw.Unbind(ev_type, handler=hfn)
+                    except Exception:
+                        pass
+        self._bound_canvas_wins.clear()
         if not self._destroyed:
             self._destroyed = True
             self._loaded = False
@@ -1620,8 +1638,59 @@ class AIChatWebPanel(wx.Panel):
             except Exception:
                 pass
 
+    def _ensure_canvas_hooks(self) -> None:
+        """Bind key & mouse hooks DIRECTLY on KiCad's PCB drawing canvas (`EDA_DRAW_PANEL_GAL` / `wxGLCanvas`).
+
+        In wxWidgets, mouse events (`EVT_LEFT_DOWN`/`EVT_RIGHT_DOWN`) do NOT propagate to `wx.App`,
+        and `EDA_DRAW_PANEL_GAL` intercepts `Esc` and `Enter` directly before `owner_frame` sees them.
+        Binding directly on the canvas window puts our handler FIRST in wx's event stack while
+        calling `evt.Skip()` immediately whenever no Tab preview is active.
+        """
+        if self._destroyed or _app_exiting or self._editor != "pcb" or not _is_wx_alive(self._owner_frame):
+            return
+        # Prune any destroyed windows
+        self._bound_canvas_wins = [w for w in self._bound_canvas_wins if _is_wx_alive(w)]
+        already = {id(w) for w in self._bound_canvas_wins}
+        stack = [self._owner_frame]
+        while stack:
+            w = stack.pop()
+            if not _is_wx_alive(w) or w is self or w is self._web:
+                continue
+            try:
+                children = list(w.GetChildren())
+            except Exception:
+                children = []
+            for ch in children:
+                if not _is_wx_alive(ch) or ch is self or ch is self._web:
+                    continue
+                stack.append(ch)
+                if id(ch) in already:
+                    continue
+                if not self._is_pcb_canvas_target(ch):
+                    continue
+                cls = (ch.GetClassName() or "").upper() if hasattr(ch, "GetClassName") else ""
+                try:
+                    sz = ch.GetSize()
+                    big_enough = sz.GetWidth() >= 180 and sz.GetHeight() >= 180
+                except Exception:
+                    big_enough = False
+                is_canvas_cls = any(tok in cls for tok in ("GAL", "GLCANVAS", "DRAW_PANEL", "CANVAS"))
+                if is_canvas_cls or (big_enough and "PANEL" in cls):
+                    try:
+                        ch.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+                        ch.Bind(wx.EVT_KEY_DOWN, self._on_char_hook)
+                        ch.Bind(wx.EVT_LEFT_DOWN, self._on_canvas_left_down)
+                        ch.Bind(wx.EVT_RIGHT_DOWN, self._on_canvas_right_down)
+                        self._bound_canvas_wins.append(ch)
+                        already.add(id(ch))
+                    except Exception:
+                        pass
+
     def _on_canvas_left_down(self, evt) -> None:
-        """Left-click on PCB canvas while previewing -> commit placement/duplicate/route right at cursor!"""
+        """Left-click on PCB canvas while previewing:
+        - Cursor-attached Channel Duplicate -> drop & commit right at cursor!
+        - Pinned Pareto Placement or Route preview -> cancel & restore cleanly!
+        """
         try:
             if (
                 not self._destroyed
@@ -1634,10 +1703,15 @@ class AIChatWebPanel(wx.Panel):
                 and (time.monotonic() - self._preview_started_ts) > 0.18
                 and self._is_pcb_canvas_target(evt.GetEventObject())
             ):
-                poses = list(self._cursor_live_poses) if (self._cursor_attach and self._cursor_attach.get("engaged") and self._cursor_live_poses) else None
+                if self._cursor_attach is not None and self._active_ghost.get("stage") == "previewed":
+                    poses = list(self._cursor_live_poses) if (self._cursor_attach.get("engaged") and self._cursor_live_poses) else None
+                    self._stop_cursor_attach()
+                    self._commit_tab_preview(final_poses=poses)
+                    return  # Swallow click so KiCad doesn't deselect or drag underneath!
+                # Pinned placement or route preview: clicking canvas cancels & restores!
                 self._stop_cursor_attach()
-                self._commit_tab_preview(final_poses=poses)
-                return  # Swallow click so KiCad doesn't deselect or drag underneath!
+                self._dismiss_active_ghost()
+                return
         except Exception:
             pass
         evt.Skip()
@@ -1672,6 +1746,8 @@ class AIChatWebPanel(wx.Panel):
         # Briefly pause board polling while the Save / Discard modal dialog is closing the frame
         if self._closing_ts and (time.time() - self._closing_ts) < 1.2:
             return
+        if not self._bound_canvas_wins and self._editor == "pcb":
+            self._ensure_canvas_hooks()
         if self._cursor_attach is not None:
             self._tick_cursor_attach()
             # Throttle heavy selection scan to ~300ms while ticking cursor-attach at 45ms
@@ -1928,13 +2004,18 @@ class AIChatWebPanel(wx.Panel):
             elif nxt.get("stage") in ("previewed", "route_previewed"):
                 wx.CallAfter(self._stop_cursor_attach)
                 self._preview_started_ts = time.monotonic()
+            if data.get("no_more_candidates"):
+                msg = str(data.get("message") or "Only 1 layout option — press Enter to place or Esc to cancel")
+                wx.CallAfter(self._push_ghost_to_webview, {**nxt, "toast_message": msg})
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {msg}")
+                return
             wx.CallAfter(self._push_ghost_to_webview, nxt)
             lbl = data.get("candidate_label") or ""
             idx = int(data.get("candidate_index") or 0) + 1
             cnt = int(data.get("candidate_count") or 1)
             wx.CallAfter(
                 self._set_kicad_status,
-                f"KiCad Pilot: {idx}/{cnt} {lbl} — Tab to cycle, Click/Enter to place, Right-Click/Esc to cancel",
+                f"KiCad Pilot: {idx}/{cnt} {lbl} — Tab to cycle, Enter to place, Click/Esc to cancel",
             )
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -2225,15 +2306,16 @@ class AIChatWebPanel(wx.Panel):
                 data = _post_json_response(
                     "/tab/smart",
                     {"suggestion_id": sid, "selected_refs": refs or None},
-                    timeout=22.0,
+                    timeout=35.0,
                 )
             finally:
                 self._tab_busy = False
             if self._destroyed or _app_exiting:
                 return
             if not isinstance(data, dict) or not data.get("ok"):
+                err_txt = str((data or {}).get("error") or "Smart Tab unavailable")
                 wx.CallAfter(self._push_ghost_to_webview, ghost)
-                wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Smart Tab unavailable")
+                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {err_txt}")
                 return
             if data.get("action") == "smart_route" or data.get("stage") == "done":
                 self._active_ghost = None
@@ -2243,6 +2325,8 @@ class AIChatWebPanel(wx.Panel):
                 return
             nxt = {
                 **(ghost or {}),
+                **data,
+                "cursor_attach": False,
                 "has_suggestion": True,
                 "suggestion_id": data.get("suggestion_id") or sid,
                 "stage": data.get("stage") or "previewed",
@@ -2253,8 +2337,9 @@ class AIChatWebPanel(wx.Panel):
                 "mode": data.get("mode") or "smart_llm",
             }
             self._active_ghost = nxt
+            self._preview_started_ts = time.monotonic()
             wx.CallAfter(self._push_ghost_to_webview, nxt)
-            wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Smart preview ready — Tab to place, Esc to cancel")
+            wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Smart preview ready — Enter to place, Esc/Click to cancel")
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2267,7 +2352,7 @@ class AIChatWebPanel(wx.Panel):
         wx.CallAfter(self._push_ghost_to_webview, None)
 
         def _worker():
-            _post_json_response("/tab/cancel", {"suggestion_id": sid}, timeout=2.0)
+            _post_json_response("/tab/cancel", {"suggestion_id": sid}, timeout=8.0)
 
         threading.Thread(target=_worker, daemon=True).start()
 

@@ -1628,30 +1628,34 @@ def test_elastic_move_detects_broken_stubs_heals_reversibly_and_commits(tmp_path
 
     monkeypatch.setattr(ghost_tab, "_route_local_nets_detailed", _fake_route)
 
-    # Preview Heal (`Shift+Tab` or `Tab`): rips old stubs inside heal_window and creates preview healed tracks
+    # Preview Heal (`Shift+Tab` or `Tab`): Tier 1 (`planar`) surgically stitches non-crossing `SIG_B`
+    # while safely refusing to short `SIG_A` across `SIG_B` (ripping ONLY `SIG_A`'s 1 stub for A*!)
     orig_tracks_count = len(board.get_tracks())
     assert orig_tracks_count == 2
     rp1 = ghost_tab.preview_route_candidate(suggestion_id=sid, selected_refs=["R1"], board=board)
     assert rp1["ok"] is True
     assert rp1["stage"] == "route_previewed"
-    assert rp1["ripped_stubs"] >= 1
+    assert rp1["ripped_stubs"] == 1  # SIG_B preserved intact; only crossing SIG_A stub ripped!
+    assert rp1["routed"] == 2
     assert rp1["candidate_index"] == 0
-    # Verify new healed tracks end at y=34.0
+    # Verify SIG_B's original segment was preserved AND stitched jogs reach y=34.0
+    assert any(t.net.name == "SIG_B" and math.isclose(to_mm(t.end.y), 30.0, abs_tol=0.1) for t in board.get_tracks())
     assert any(math.isclose(to_mm(t.end.y), 34.0, abs_tol=0.1) for t in board.get_tracks())
 
-    # Cycle to Route Candidate #2 (Shortest): previous preview tracks rolled back cleanly, no track accumulation!
+    # Cycle to Route Candidate #2 (`Direct`): rolls back surgical stitch, rips local stubs & previews fresh A* route!
     rp2 = ghost_tab.preview_route_candidate(suggestion_id=sid, selected_refs=["R1"], board=board)
     assert rp2["ok"] is True
     assert rp2["candidate_index"] == 1
+    assert rp2["ripped_stubs"] >= 1
     assert len(board.get_tracks()) == 2
 
-    # Esc (`dismiss_ghost_suggestion`): deletes preview tracks AND restores the exact original ripped stubs (y=30.0)!
-    dis = ghost_tab.dismiss_ghost_suggestion(suggestion_id=sid, board=board)
+    # Esc (`dismiss_ghost_suggestion`, even with suggestion_id=None!): deletes preview tracks AND restores exact originals!
+    dis = ghost_tab.dismiss_ghost_suggestion(suggestion_id=None, board=board)
     assert dis["ok"] is True and dis["dismissed"] is True
     assert len(board.get_tracks()) == 2
     assert all(math.isclose(to_mm(t.end.y), 30.0, abs_tol=0.1) for t in board.get_tracks())
 
-    # Re-predict, preview Heal, and press Enter (`commit_tab_preview`) -> keeps healed tracks permanently!
+    # Re-predict, preview Surgical Heal, and press Enter (`commit_tab_preview`) -> keeps stitched tracks permanently!
     ghost_tab.reset_ghost_state()
     pred3 = ghost_tab.predict_ghost_suggestion(selected_refs=["R1"], board=board, draw_overlay=False)
     sid3 = pred3["suggestion_id"]
@@ -1774,3 +1778,60 @@ def test_route_preview_auto_escalates_from_planar_to_aggressive(tmp_path, monkey
     assert rp["candidate_mode"] == "aggressive"
     assert rp["routed"] == 1
     assert len(seen_params) == 3  # tried planar -> direct -> aggressive automatically!
+
+
+def test_pareto_cycle_wraps_deterministically_and_2hop_route_plus_smart_board_context(tmp_path, monkeypatch) -> None:
+    """1) Cycling Tab N times wraps cleanly back to exact Candidate #0 (no progressive outward drift).
+    2) 2-hop placed clusters (J2 -> D4 -> R6) discover ALL local unrouted nets.
+    3) Smart Placement & Smart Routing prompts include downstream_targets, keepouts, and routed corridors."""
+    from tools import smart_tab, style_profile
+
+    monkeypatch.setenv("KICAD_PILOT_DATA_DIR", str(tmp_path))
+    board = _build_ldo_board()
+    fp_c5 = next(f for f in board.get_footprints() if f.reference_field.text.value == "C5")
+    pred = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=board, draw_overlay=False)
+    sid = pred["suggestion_id"]
+    n_cands = pred["candidate_count"]
+    assert n_cands >= 3
+
+    first = ghost_tab.cycle_tab_candidate(suggestion_id=sid, selected_refs=["U2"], board=board)
+    pos0 = (round(to_mm(fp_c5.position.x), 2), round(to_mm(fp_c5.position.y), 2), int(fp_c5.layer))
+    # Cycle through every remaining candidate and wrap back to index 0!
+    for _ in range(n_cands):
+        last = ghost_tab.cycle_tab_candidate(suggestion_id=sid, selected_refs=["U2"], board=board)
+    assert last["candidate_index"] == 0
+    pos_wrap = (round(to_mm(fp_c5.position.x), 2), round(to_mm(fp_c5.position.y), 2), int(fp_c5.layer))
+    assert pos_wrap == pos0, f"Candidate #0 drifted after full wrap: {pos0} vs {pos_wrap}"
+
+    # 2-hop route discovery (J2 -> D4 -> R6 -> U3) + Smart board-wide context
+    b2 = _MockBoard(width_mm=100.0, height_mm=80.0)
+    j2, j2_bb = _make_fp("J2", "USB_C", 85.0, 40.0, [("1", -1.5, -0.8, "USB_P"), ("2", -1.5, 0.8, "USB_N")], w_mm=5.0, h_mm=6.0, locked=True)
+    d4, d4_bb = _make_fp("D4", "USBLC6", 76.0, 40.0, [("1", 1.0, -0.8, "USB_P"), ("2", 1.0, 0.8, "USB_N"), ("3", -1.0, -0.8, "D4_R6"), ("4", -1.0, 0.8, "D4_R5")], w_mm=3.0, h_mm=3.0)
+    r6, r6_bb = _make_fp("R6", "22R", 70.0, 39.0, [("1", 0.8, 0.0, "D4_R6"), ("2", -0.8, 0.0, "USBD+")], w_mm=2.0, h_mm=1.2)
+    r5, r5_bb = _make_fp("R5", "22R", 70.0, 41.0, [("1", 0.8, 0.0, "D4_R5"), ("2", -0.8, 0.0, "USBD-")], w_mm=2.0, h_mm=1.2)
+    u3, u3_bb = _make_fp("U3", "ESP32", 30.0, 40.0, [("13", 4.0, -1.0, "USBD+"), ("14", 4.0, 1.0, "USBD-")], w_mm=10.0, h_mm=12.0, locked=True)
+    ko, ko_bb = _make_keepout(25.0, 20.0, 40.0, 30.0)
+    for fp, bb in ((j2, j2_bb), (d4, d4_bb), (r6, r6_bb), (r5, r5_bb), (u3, u3_bb)):
+        b2.add_fp(fp, bb)
+    b2.add_zone(ko, ko_bb)
+    b2.add_track(_make_track(60.0, 35.0, 60.0, 45.0, "BUSY_BUS"))
+
+    ghost_tab.reset_ghost_state()
+    p_route = ghost_tab.predict_ghost_suggestion(selected_refs=["J2"], board=b2, draw_overlay=False)
+    assert p_route["has_suggestion"] is True
+    assert p_route["kind"] == "cluster_route_ready"
+    # Must discover BOTH 1-hop (USB_P/USB_N) AND 2-hop (D4_R6/D4_R5) nets!
+    assert {"USB_P", "USB_N", "D4_R6", "D4_R5"}.issubset(set(p_route["local_nets"]))
+
+    # Verify Smart Placement & Smart Routing prompts include downstream_targets (pointing West to U3!), keepouts & corridors
+    snap2 = ghost_tab._extract_board_snapshot(b2)
+    cl_prompt = smart_tab._build_compact_cluster_prompt(snap2, "J2", ["D4", "R6", "R5"], [])
+    cl_json = json.loads(cl_prompt.split("\n", 1)[1])
+    assert any(dt["net"] == "USBD+" and dt["to"] == "U3" and dt["dir"] == "W" for dt in cl_json["downstream_targets"])
+    assert any(z["kind"] == "keepout" for z in cl_json["keepouts_and_zones"])
+    assert any(c["net"] == "BUSY_BUS" for c in cl_json["routed_corridors"])
+
+    rt_prompt = smart_tab._build_compact_route_prompt(snap2, {"J2", "D4", "R6", "R5"}, ["USB_P", "D4_R6", "USBD+"], {"USB_P": (0.25, 0.2), "D4_R6": (0.25, 0.2), "USBD+": (0.25, 0.2)}, {"USB_P", "USBD+"})
+    rt_json = json.loads(rt_prompt.split("\n", 1)[1])
+    assert any(dt["net"] == "USBD+" and dt["to"] == "U3" for dt in rt_json["downstream_targets"])
+    assert any(c["net"] == "BUSY_BUS" for c in rt_json["existing_corridors"])

@@ -4293,12 +4293,13 @@ async def tab_cancel_endpoint(request: Request) -> JSONResponse:
     if not isinstance(body, dict):
         return JSONResponse({"ok": False, "error": "JSON body must be an object."}, status_code=400)
     suggestion_id = str(body.get("suggestion_id") or "").strip() or None
-    if suggestion_id:
-        _tab_preview_before_snaps.pop(suggestion_id, None)
-    res = await asyncio.to_thread(_ghost_dismiss_sync, suggestion_id)
-    _broadcast_event({"type": "tab_status", "busy": False, "action": "cancel", "suggestion": None})
-    _broadcast_event({"type": "ghost_cleared", "suggestion_id": suggestion_id})
-    return JSONResponse(res, status_code=200 if res.get("ok", True) else 500)
+    async with _turn_lock:
+        if suggestion_id:
+            _tab_preview_before_snaps.pop(suggestion_id, None)
+        res = await asyncio.to_thread(_ghost_dismiss_sync, suggestion_id)
+        _broadcast_event({"type": "tab_status", "busy": False, "action": "cancel", "suggestion": None})
+        _broadcast_event({"type": "ghost_cleared", "suggestion_id": suggestion_id})
+        return JSONResponse(res, status_code=200 if res.get("ok", True) else 500)
 
 
 async def tab_step_endpoint(request: Request) -> JSONResponse:

@@ -4044,6 +4044,49 @@ def _select_refs_on_board(board: Any, refs: Iterable[str]) -> int:
     return len(fps)
 
 
+def _select_route_preview_items(
+    board: Any,
+    added_tr_uids: Iterable[str],
+    added_tr_sigs: Iterable[tuple[Any, ...]],
+    added_v_uids: Iterable[str],
+    added_v_sigs: Iterable[tuple[Any, ...]],
+) -> int:
+    """Select/highlight all newly previewed tracks & vias in KiCad (same highlight UX as clicking a diff in chat!)."""
+    tr_uid_set = {str(u) for u in added_tr_uids if u}
+    tr_sig_set = set(added_tr_sigs)
+    v_uid_set = {str(u) for u in added_v_uids if u}
+    v_sig_set = set(added_v_sigs)
+    items: list[Any] = []
+    try:
+        for t in board.get_tracks() or []:
+            uid = _item_uuid(t)
+            sig = (
+                str(getattr(getattr(t, "net", None), "name", "") or ""),
+                int(getattr(t, "layer", BoardLayer.BL_F_Cu)),
+                int(t.start.x),
+                int(t.start.y),
+                int(t.end.x),
+                int(t.end.y),
+            )
+            if (uid and uid in tr_uid_set) or sig in tr_sig_set:
+                items.append(t)
+        for v in board.get_vias() or []:
+            uid = _item_uuid(v)
+            sig = (str(getattr(getattr(v, "net", None), "name", "") or ""), int(v.position.x), int(v.position.y))
+            if (uid and uid in v_uid_set) or sig in v_sig_set:
+                items.append(v)
+        if hasattr(board, "clear_selection"):
+            board.clear_selection()
+        if items:
+            if hasattr(board, "add_to_selection"):
+                board.add_to_selection(items)
+            elif hasattr(board, "set_selection"):
+                board.set_selection(items)
+    except Exception:
+        pass
+    return len(items)
+
+
 def _restore_preview_poses(board: Any, suggestion: dict[str, Any]) -> int:
     """Restore footprints moved during Stage-1 Preview back to their exact pre-preview poses & layers."""
     orig_poses = suggestion.get("original_poses") or {}
@@ -4532,6 +4575,9 @@ def _route_local_nets_detailed(
                         ar_kwargs["layer_costs"] = list(mode_params["layer_costs"])
                     if mode_params.get("clearance_mm") is not None:
                         ar_kwargs["clearance_mm"] = float(mode_params["clearance_mm"])
+                    if mode_params.get("track_width_mm") is not None:
+                        ar_kwargs["track_width_mm"] = float(mode_params["track_width_mm"])
+                        ar_kwargs["respect_explicit_width"] = True
                 raw = autoroute_nets(wave_nets, **ar_kwargs)
                 parsed = json.loads(raw)
                 if parsed.get("status") == "ok":
@@ -4567,6 +4613,9 @@ def _route_local_nets_detailed(
         except Exception as exc:
             failed_list.extend(n for n in single_nets if n not in routed_names and n not in failed_list)
             errors.append(str(exc))
+
+    if hasattr(board, "_invalidate"):
+        board._invalidate()
 
     res: dict[str, Any] = {
         "routed_nets": routed_names,
@@ -5164,11 +5213,10 @@ def _start_route_precompute_async(
     if not local_nets:
         return
 
-    # Skip background precompute for diff-pair clusters (those use coupled Dubins router directly)
-    snap_dp = _extract_board_snapshot(board)
-    dps, _ = _split_diff_pairs(local_nets, fp_meta=snap_dp.get("fp_meta"), board=board)
-    if dps:
-        return
+    # Persist background precompute directly into _PERSISTENT_ROUTE_CACHE so ALL 3 deterministic
+    # profiles are ready in <25ms even if the user cancels and comes back later!
+    rkey_bg = _route_cache_key(board, cluster_refs, local_nets)
+    existing_bg = _PERSISTENT_ROUTE_CACHE.get(rkey_bg) or {}
 
     try:
         pcb_text = board.get_as_string()
@@ -5207,8 +5255,15 @@ def _start_route_precompute_async(
     suggestion["_precompute_started"] = True
     precomputed: dict[str, dict[str, Any]] = {}
     events: dict[str, threading.Event] = {m["id"]: threading.Event() for m in modes}
+    for m in modes:
+        if m["id"] in existing_bg:
+            precomputed[m["id"]] = existing_bg[m["id"]]
+            events[m["id"]].set()
     suggestion["precomputed_routes"] = precomputed
     suggestion["precompute_events"] = events
+    modes_to_solve = [m for m in modes if m["id"] not in existing_bg]
+    if not modes_to_solve:
+        return
     cancel_ev = threading.Event()
     suggestion["_precompute_cancel"] = cancel_ev
 
@@ -5220,7 +5275,7 @@ def _start_route_precompute_async(
             td = tempfile.mkdtemp(prefix="kp_route_pre_")
             snap_path = Path(td) / "snap.kicad_pcb"
             snap_path.write_text(pcb_text, encoding="utf-8")
-            for m in modes:
+            for m in modes_to_solve:
                 m_id = m["id"]
                 if cancel_ev.is_set():
                     events[m_id].set()
@@ -5240,13 +5295,16 @@ def _start_route_precompute_async(
                         stage2_retry_failed=bool(mp.get("allow_escalation", False)),
                         reuse_session=True,
                     )
-                    precomputed[m_id] = {
+                    entry = {
                         "mode": m_id,
                         "routed_nets": list(res.get("routed") or []),
                         "failed_nets": list(res.get("failed") or []),
                         "segments": list(res.get("segments") or []),
                         "vias": list(res.get("vias") or []),
                     }
+                    precomputed[m_id] = entry
+                    if entry["segments"] or entry["vias"]:
+                        cache_route_candidate(rkey_bg, m_id, entry)
                 except Exception:
                     pass
                 finally:
@@ -5333,6 +5391,11 @@ def _restore_route_preview(board: Any, suggestion: dict[str, Any]) -> int:
 
     suggestion["route_preview_undo"] = None
     suggestion["stage"] = "placed"
+    # Restore clean footprint selection so cancelled preview doesn't leave dead selection state
+    anchor_r = str(suggestion.get("anchor_ref") or "")
+    orig_sel = suggestion.get("original_selection") or ([anchor_r] if anchor_r else [])
+    if orig_sel:
+        _select_refs_on_board(board, orig_sel)
     return changed
 
 
@@ -5476,9 +5539,12 @@ def preview_route_candidate(
     suggestion["route_candidate_label"] = chosen_mode["label"]
     suggestion["route_candidate_hint"] = chosen_mode["hint"]
     visited = list(suggestion.get("visited_route_modes") or [])
-    if m_id not in visited:
+    already_visited_this_mode = m_id in visited
+    if not already_visited_this_mode:
         visited.append(m_id)
     suggestion["visited_route_modes"] = visited
+    if idx == 0:
+        suggestion["last_route_sig"] = None
 
     # Compute persistent route cache key (cluster + local obstacle poses)
     anchor_ref = str(suggestion.get("anchor_ref") or "")
@@ -5738,6 +5804,7 @@ def preview_route_candidate(
 
             need_escalate = (
                 not mode_id
+                and not already_visited_this_mode
                 and (not routed_nets or (prev_route_sig is not None and cur_sig == prev_route_sig and len(cand_added_tr) > 0))
             )
             next_idx = (idx + 1) % len(r_cands)
@@ -5807,8 +5874,13 @@ def preview_route_candidate(
     suggestion["preview_tracks_created"] = tracks_created or len(added_tr_sigs)
     suggestion["preview_vias_created"] = vias_created or len(added_v_sigs)
     suggestion["stage"] = "route_previewed"
+    if m_id == "smart":
+        suggestion["last_route_sig"] = None
     if sid:
         _store_active_ghost(sid, suggestion)
+    # Highlight all previewed tracks & vias in KiCad (exact same visual feedback as clicking a chat diff!)
+    if added_tr_uids or added_tr_sigs or added_v_uids or added_v_sigs:
+        _select_route_preview_items(board, added_tr_uids, added_tr_sigs, added_v_uids, added_v_sigs)
 
     return {
         "ok": True,
@@ -5854,30 +5926,32 @@ def cycle_tab_candidate(
 
     sid = str(suggestion_id) if suggestion_id else None
     sugg = _ACTIVE_GHOST.get(sid) if sid else None
-    # ALWAYS prefer an active staged preview (`previewed` / `route_previewed`) over a stale `ready` ID
-    # so cycling Tab is 100% deterministic and NEVER re-predicts on top of unconfirmed previewed footprints!
-    staged = _find_staged_suggestion()
-    if staged is not None:
-        st_sid, st_sugg = staged
-        st_stage = str(st_sugg.get("stage") or "")
-        if sugg is None or (st_stage in ("previewed", "route_previewed") and sugg.get("stage") not in ("previewed", "route_previewed")):
-            cl_refs = {str(st_sugg.get("anchor_ref") or "")} | {str(r) for r in (st_sugg.get("parts") or [])}
-            cl_refs.discard("")
-            sel_set = set(selected_refs or ())
-            matches = (not sel_set) or (
-                (sel_set == cl_refs) if st_sugg.get("kind") == "multiselect_route" else sel_set.issubset(cl_refs)
-            )
-            if matches:
-                sid, sugg = st_sid, st_sugg
-            elif st_stage in ("previewed", "route_previewed"):
-                # Selection genuinely moved to another part -> cleanly revert unconfirmed preview first!
-                if st_stage == "previewed":
-                    _restore_preview_poses(board, st_sugg)
-                else:
-                    _restore_route_preview(board, st_sugg)
-                _ACTIVE_GHOST.pop(st_sid, None)
-                if sid == st_sid:
-                    sid, sugg = None, None
+    # If an explicit staged preview (`previewed` / `route_previewed`) is ALREADY active for `sid`,
+    # ALWAYS cycle that exact suggestion deterministically without letting KiCad's temporary selection
+    # change (e.g. during B.Cu flip or highlighted preview traces!) knock it off-track!
+    if sugg is None or sugg.get("stage") not in ("previewed", "route_previewed"):
+        staged = _find_staged_suggestion()
+        if staged is not None:
+            st_sid, st_sugg = staged
+            st_stage = str(st_sugg.get("stage") or "")
+            if sugg is None or (st_stage in ("previewed", "route_previewed") and sugg.get("stage") not in ("previewed", "route_previewed")):
+                cl_refs = {str(st_sugg.get("anchor_ref") or "")} | {str(r) for r in (st_sugg.get("parts") or [])}
+                cl_refs.discard("")
+                sel_set = set(selected_refs or ())
+                matches = (not sel_set) or (
+                    (sel_set == cl_refs) if st_sugg.get("kind") == "multiselect_route" else sel_set.issubset(cl_refs)
+                )
+                if matches:
+                    sid, sugg = st_sid, st_sugg
+                elif st_stage in ("previewed", "route_previewed"):
+                    # Selection genuinely moved to another part -> cleanly revert unconfirmed preview first!
+                    if st_stage == "previewed":
+                        _restore_preview_poses(board, st_sugg)
+                    else:
+                        _restore_route_preview(board, st_sugg)
+                    _ACTIVE_GHOST.pop(st_sid, None)
+                    if sid == st_sid:
+                        sid, sugg = None, None
 
     # 1) Already previewing a Route candidate -> cycle to next Routing Pareto mode!
     if sugg is not None and sugg.get("stage") == "route_previewed":
@@ -6239,6 +6313,9 @@ def commit_tab_preview(
             except Exception:
                 pass
         _ACTIVE_GHOST.pop(sid, None)
+        # Clear preview track/via highlight so committed copper settles into normal layer color!
+        anchor_r = str(suggestion.get("anchor_ref") or "")
+        _select_refs_on_board(board, [anchor_r] if anchor_r else [])
         return {
             "ok": True,
             "action": "commit_route",

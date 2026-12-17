@@ -2071,6 +2071,9 @@ def test_persistent_caches_atomic_route_swap_and_respectful_reroute(tmp_path, mo
     r_p1 = ghost_tab.preview_route_candidate(selected_refs=["U1"], mode_id="planar", board=b_rt, data_dir=tmp_path)
     assert r_p1["ok"] is True
     assert len(b_rt.get_tracks()) == 1
+    # Previewed tracks MUST be selected/highlighted in KiCad (just like clicking a chat diff!)
+    sel_now = b_rt.get_selection()
+    assert len(sel_now) == 1 and sel_now[0].net.name == "SIG_1"
 
     # Switch to Smart Route -> old preview stays visible during LLM, then atomically swaps to Smart's 2 segments!
     r_sm1 = ghost_tab.preview_route_candidate(selected_refs=["U1"], suggestion_id=r_p1["suggestion_id"], mode_id="smart", board=b_rt, data_dir=tmp_path)
@@ -2078,6 +2081,17 @@ def test_persistent_caches_atomic_route_swap_and_respectful_reroute(tmp_path, mo
     assert saw_old_preview_during_llm is True, "Old preview was wiped before Smart Route finished loading!"
     assert llm_route_calls == 1
     assert len(b_rt.get_tracks()) == 2  # 2 segments from Smart Route, 0 stale planar tracks left behind!
+    assert len(b_rt.get_selection()) == 2  # Both previewed Smart Route segments highlighted!
+
+    # Cycle 4 more times via cycle_tab_candidate (even with empty footprint selection because tracks are highlighted!)
+    # and verify deterministic wrap: 0 (planar) -> 1 (direct) -> 2 (aggressive) -> 3 (smart) with 0 extra LLM calls!
+    wrap_modes = []
+    cur_sid = r_sm1["suggestion_id"]
+    for _ in range(4):
+        cw = ghost_tab.cycle_tab_candidate(suggestion_id=cur_sid, selected_refs=[], board=b_rt, data_dir=tmp_path)
+        wrap_modes.append(cw["candidate_mode"])
+    assert wrap_modes == ["planar", "direct", "aggressive", "smart"], f"Broken wrap order: {wrap_modes}"
+    assert llm_route_calls == 1  # Smart served from persistent cache on wrap!
 
     # Press Esc, then request Smart Route again on unchanged U1 -> instant persistent cache hit (0 LLM calls)!
     ghost_tab.dismiss_ghost_suggestion(suggestion_id=r_sm1["suggestion_id"], board=b_rt)
@@ -2087,10 +2101,11 @@ def test_persistent_caches_atomic_route_swap_and_respectful_reroute(tmp_path, mo
     assert llm_route_calls == 1, "Smart Route should have been served from persistent cache!"
     assert len(b_rt.get_tracks()) == 2
 
-    # Commit Smart Route so U1/R1 is now 100% routed (2 tracks on board)
+    # Commit Smart Route so U1/R1 is now 100% routed (2 tracks on board) & track highlight settles back to anchor U1
     cm = ghost_tab.commit_tab_preview(suggestion_id=r_sm2["suggestion_id"], board=b_rt, data_dir=tmp_path)
     assert cm["ok"] is True
     assert len(b_rt.get_tracks()) == 2
+    assert [f.reference_field.text.value for f in b_rt.get_selection()] == ["U1"]
 
     # Explicitly press Shift+Tab on already-routed U1 -> respectful reroute rips old 2 tracks, previews 1 clean new track,
     # and Esc restores the original 2 committed tracks losslessly!

@@ -2069,7 +2069,9 @@ class AIChatWebPanel(wx.Panel):
             return
         ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
         refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
-        if ghost and refs:
+        # While a preview (`previewed` / `route_previewed`) is actively staged, NEVER drop `ghost` due to
+        # KiCad's temporary selection shift (e.g. highlighted preview tracks/vias or B.Cu flip)!
+        if ghost and refs and ghost.get("stage") not in ("previewed", "route_previewed"):
             cluster_refs = {str(ghost.get("anchor_ref") or "")} | {str(r) for r in (ghost.get("parts") or [])}
             cluster_refs.discard("")
             sel_set = set(refs)
@@ -2093,7 +2095,7 @@ class AIChatWebPanel(wx.Panel):
                 data = _post_json_response(
                     "/tab/cycle",
                     {"suggestion_id": sid, "selected_refs": refs or None},
-                    timeout=18.0,
+                    timeout=28.0,
                 )
             finally:
                 self._tab_busy = False
@@ -2151,7 +2153,7 @@ class AIChatWebPanel(wx.Panel):
             return
         ghost = self._active_ghost if isinstance(self._active_ghost, dict) else None
         refs = list(selected_refs) if selected_refs else _get_live_selected_refs()
-        if ghost and refs:
+        if ghost and refs and ghost.get("stage") not in ("previewed", "route_previewed"):
             cluster_refs = {str(ghost.get("anchor_ref") or "")} | {str(r) for r in (ghost.get("parts") or [])}
             cluster_refs.discard("")
             if not set(refs).issubset(cluster_refs):
@@ -2168,7 +2170,7 @@ class AIChatWebPanel(wx.Panel):
                 data = _post_json_response(
                     "/tab/route-preview",
                     {"suggestion_id": sid, "selected_refs": refs or None},
-                    timeout=22.0,
+                    timeout=28.0,
                 )
             finally:
                 self._tab_busy = False

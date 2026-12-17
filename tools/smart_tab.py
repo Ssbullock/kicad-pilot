@@ -209,11 +209,20 @@ def _call_fast_llm_json(
         return None, f"llm_error:{exc}"
 
 
+# Cooldown failed/unauthenticated CLIs for 5 minutes so Smart Tab never burns 15s retrying a broken CLI!
+_CLI_FAIL_COOLDOWN_S = 300.0
+_CLI_FAILED_AT: dict[str, float] = {}
+
+
 def _pick_fast_agy_model(data_dir: Path | None = None) -> str:
     """Pick the fastest available Antigravity model (low-effort Flash / Carbon / Hydrogen) from cache."""
     candidates_files = []
     if data_dir is not None:
+        candidates_files.append(Path(data_dir) / "models_cache.json")
         candidates_files.append(Path(data_dir) / ".models_cache.json")
+    home_kp = Path.home() / ".kicad-pilot"
+    candidates_files.append(home_kp / "models_cache.json")
+    candidates_files.append(Path(__file__).resolve().parent.parent / "models_cache.json")
     candidates_files.append(Path(__file__).resolve().parent.parent / ".models_cache.json")
     for cf in candidates_files:
         if not cf.is_file():
@@ -248,11 +257,11 @@ def _call_fast_cli_json(
     prompt: str,
     preferred_provider: str | None = None,
     data_dir: Path | None = None,
-    timeout: float = 14.0,
+    timeout: float = 8.0,
     system_prompt: str = _SMART_SYSTEM_PROMPT,
     required_keys: tuple[str, ...] = ("moves",),
 ) -> tuple[dict[str, Any] | None, str]:
-    """Single-shot fast no-tool CLI fallback across Claude Code (Haiku), Antigravity (Gemini), and Codex (Mini)."""
+    """Single-shot fast no-tool CLI fallback across Antigravity (Gemini), Claude Code (Haiku), and Codex (Mini)."""
     pref = (preferred_provider or "").strip().lower()
     if pref.startswith("claude"):
         order = ("claude", "agy", "codex")
@@ -267,8 +276,12 @@ def _call_fast_cli_json(
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+    now_m = time.monotonic()
     last_reason = "no_cli"
     for prov in order:
+        failed_ts = _CLI_FAILED_AT.get(prov)
+        if failed_ts is not None and (now_m - failed_ts) < _CLI_FAIL_COOLDOWN_S:
+            continue
         if prov == "claude":
             bin_path = shutil.which("claude")
             if not bin_path:
@@ -338,9 +351,12 @@ def _call_fast_cli_json(
             if proc.returncode == 0 and proc.stdout:
                 parsed = _extract_json_object(proc.stdout)
                 if parsed and any(isinstance(parsed.get(rk), list) for rk in required_keys):
+                    _CLI_FAILED_AT.pop(prov, None)
                     return parsed, label
+            _CLI_FAILED_AT[prov] = time.monotonic()
             last_reason = f"{label}:rc={proc.returncode}"
         except Exception as exc:
+            _CLI_FAILED_AT[prov] = time.monotonic()
             last_reason = f"{label}:{exc}"
             continue
 
@@ -1384,6 +1400,24 @@ def smart_route_tab_suggestion(
     # Expand cluster_refs to include any placed 2-hop nearby parts sharing local nets with cluster_refs
     # so Smart Route NEVER misses a connected resistor/diode/cap in the subcircuit!
     snap_raw = ghost_tab._extract_board_snapshot(board)
+    # CRITICAL: Strip outgoing preview tracks from `snap_raw` BEFORE checking `_cluster_net_is_fully_routed`
+    # AND before building the LLM prompt! Otherwise Smart Route sees the previous preview's tracks,
+    # assumes those nets are already routed, skips them, and then `pre_swap_callback()` deletes them!
+    if isinstance(exclude_preview_undo, dict) and exclude_preview_undo.get("added_track_sigs"):
+        from kipy.util.units import from_mm as _fmm
+
+        excl_sigs = set(exclude_preview_undo.get("added_track_sigs") or ())
+        filtered_tracks_top: dict[str, list[dict[str, Any]]] = {}
+        for tnet, trs in (snap_raw.get("tracks_by_net") or {}).items():
+            kept = []
+            for tr in trs:
+                lid = 31 if tr.get("layer") == "B.Cu" else 0
+                sig = (tnet, lid, int(_fmm(tr["sx"])), int(_fmm(tr["sy"])), int(_fmm(tr["ex"])), int(_fmm(tr["ey"])))
+                if sig not in excl_sigs:
+                    kept.append(tr)
+            if kept:
+                filtered_tracks_top[tnet] = kept
+        snap_raw = {**snap_raw, "tracks_by_net": filtered_tracks_top}
     fp_raw = snap_raw["fp_meta"]
     net_to_refs_raw = snap_raw["net_to_refs"]
     if anchor_ref in fp_raw and sugg.get("kind") not in ("multiselect_route", "elastic_heal"):
@@ -1481,24 +1515,8 @@ def smart_route_tab_suggestion(
                 pass
         net_rules[n] = (w, c)
 
-    # Strip outgoing preview tracks from the snapshot passed to the LLM prompt so the old preview
-    # can stay 100% VISIBLE on screen while the LLM plans against the clean baseline!
+    # `snap_raw` already has outgoing preview tracks stripped so the old preview stays visible while LLM plans!
     snap = snap_raw
-    if isinstance(exclude_preview_undo, dict) and exclude_preview_undo.get("added_track_sigs"):
-        from kipy.util.units import from_mm as _fmm
-
-        excl_sigs = set(exclude_preview_undo.get("added_track_sigs") or ())
-        filtered_tracks: dict[str, list[dict[str, Any]]] = {}
-        for tnet, trs in (snap_raw.get("tracks_by_net") or {}).items():
-            kept = []
-            for tr in trs:
-                lid = 31 if tr.get("layer") == "B.Cu" else 0
-                sig = (tnet, lid, int(_fmm(tr["sx"])), int(_fmm(tr["sy"])), int(_fmm(tr["ex"])), int(_fmm(tr["ey"])))
-                if sig not in excl_sigs:
-                    kept.append(tr)
-            if kept:
-                filtered_tracks[tnet] = kept
-        snap = {**snap_raw, "tracks_by_net": filtered_tracks}
 
     dps, _ = ghost_tab._split_diff_pairs(local_nets, fp_meta=snap.get("fp_meta"), board=board)
     dp_net_set = {n for _, p, q in dps for n in (p, q)}
@@ -1632,14 +1650,15 @@ def smart_route_tab_suggestion(
         vias_created += int(r_res.get("vias_created") or 0)
         route_err = str(r_res.get("error") or "")
 
-        # Pass-2 Full-Budget / Under-Body Rescue on any stubborn congested nets (e.g. 0.5mm Type-C pitch!)
+        # Pass-2 Full-Budget / Fine-Pitch Neck-Down Rescue on any stubborn congested nets (e.g. 0.5mm Type-C pitch!)
         if failed_nets:
             rescue_params = {
                 **agg_params,
                 "fast": False,
                 "body_keepouts": False,
-                "clearance_mm": round(max(0.15, base_clr * 0.85), 3),
-                "via_cost": min(120, int(agg_params.get("via_cost") or 180)),
+                "track_width_mm": 0.15,
+                "clearance_mm": round(max(0.13, min(base_clr * 0.75, 0.15)), 3),
+                "via_cost": min(100, int(agg_params.get("via_cost") or 180)),
                 "allow_blocker_shove": True,
                 "allow_escalation": True,
                 "negotiate": True,

@@ -1404,6 +1404,8 @@ class AIChatWebPanel(wx.Panel):
                             self._start_cursor_attach(
                                 obj.get("moves") or [],
                                 immediate=True,
+                                snap_anchors=obj.get("snap_anchors") or [],
+                                anchor_pose=obj.get("anchor_pose"),
                             )
                         elif st in ("previewed", "route_previewed"):
                             self._stop_cursor_attach()
@@ -1488,8 +1490,16 @@ class AIChatWebPanel(wx.Panel):
         except Exception:
             return False
 
-    def _start_cursor_attach(self, moves: list[dict], *, immediate: bool = False) -> None:
-        """Attach previewed footprints to the KiCad cursor for smooth live carry + Left-Click drop."""
+    def _start_cursor_attach(
+        self,
+        moves: list[dict],
+        *,
+        immediate: bool = False,
+        snap_anchors: list[dict] | None = None,
+        anchor_pose: dict | None = None,
+    ) -> None:
+        """Attach previewed channel footprints to the KiCad cursor for smooth live carry,
+        magnetic snap-to-locked-anchor, R rotate, F flip, and Left-Click stamp."""
         if not moves:
             self._stop_cursor_attach()
             return
@@ -1503,7 +1513,7 @@ class AIChatWebPanel(wx.Panel):
                     "x_mm": float(m["x_mm"]),
                     "y_mm": float(m["y_mm"]),
                     "rotation_deg": float(m.get("rotation_deg", 0.0)) % 360.0,
-                    **({"layer": str(m["layer"])} if m.get("layer") else {}),
+                    "layer": str(m.get("layer") or "F.Cu"),
                 }
             )
         if not base_poses:
@@ -1511,17 +1521,26 @@ class AIChatWebPanel(wx.Panel):
             return
         cx = sum(p["x_mm"] for p in base_poses) / len(base_poses)
         cy = sum(p["y_mm"] for p in base_poses) / len(base_poses)
+        ap = dict(anchor_pose) if isinstance(anchor_pose, dict) else None
+        pivot_x = float(ap["x_mm"]) if (ap and "x_mm" in ap) else cx
+        pivot_y = float(ap["y_mm"]) if (ap and "y_mm" in ap) else cy
         cur = self._read_kicad_cursor_mm()
         self._cursor_attach = {
             "base_poses": base_poses,
             "centroid": (cx, cy),
+            "pivot": (pivot_x, pivot_y),
+            "anchor_pose": ap,
+            "snap_anchors": [dict(a) for a in (snap_anchors or []) if isinstance(a, dict) and a.get("ref")],
+            "snapped_ref": None,
             "start_cursor": cur,
             "immediate": bool(immediate),
             "engaged": bool(immediate and cur is not None),
             "rot_offset_deg": 0.0,
+            "flipped": False,
             "last_dx": 0.0,
             "last_dy": 0.0,
             "last_rot": 0.0,
+            "last_flipped": False,
         }
         self._cursor_live_poses = [dict(p) for p in base_poses]
         self._preview_started_ts = time.monotonic()
@@ -1541,7 +1560,7 @@ class AIChatWebPanel(wx.Panel):
                 pass
 
     def _rotate_cursor_preview_90(self) -> None:
-        """Rotate cursor-attached preview group 90 deg CCW around its centroid (R key while carrying)."""
+        """Rotate cursor-attached channel group 90 deg CCW around its pivot (R key while carrying)."""
         st = self._cursor_attach
         if not st:
             return
@@ -1549,8 +1568,19 @@ class AIChatWebPanel(wx.Panel):
         st["engaged"] = True
         self._tick_cursor_attach(force=True)
 
+    def _flip_cursor_preview(self) -> None:
+        """Mirror/flip cursor-attached channel group between F.Cu and B.Cu (F key while carrying)."""
+        st = self._cursor_attach
+        if not st:
+            return
+        st["flipped"] = not bool(st.get("flipped", False))
+        st["engaged"] = True
+        self._tick_cursor_attach(force=True)
+        side_lbl = "B.Cu (flipped)" if st["flipped"] else "F.Cu"
+        self._set_kicad_status(f"KiCad Pilot: Channel on {side_lbl} — Click/Enter stamp · R rotate · F flip · Esc cancel")
+
     def _tick_cursor_attach(self, force: bool = False) -> None:
-        """Translate/rotate previewed footprints smoothly in-process to follow KiCad's live cursor."""
+        """Translate/rotate/flip previewed footprints smoothly in-process with magnetic snap-to-anchor."""
         st = self._cursor_attach
         if not st or self._tab_busy or not isinstance(self._active_ghost, dict):
             return
@@ -1560,6 +1590,7 @@ class AIChatWebPanel(wx.Panel):
         cur = self._read_kicad_cursor_mm()
         if cur is None and not force:
             return
+        px, py = st["pivot"]
         cx, cy = st["centroid"]
         if cur is not None:
             if st["immediate"]:
@@ -1585,12 +1616,55 @@ class AIChatWebPanel(wx.Panel):
         else:
             dx, dy = float(st.get("last_dx") or 0.0), float(st.get("last_dy") or 0.0)
 
+        # Magnetic snap-to-locked-anchor (6.5 mm capture radius, 8.0 mm sticky release hysteresis)
+        snapped_now: str | None = None
+        snap_anchors = st.get("snap_anchors") or []
+        if snap_anchors and cur is not None:
+            import math as _math_s
+
+            prev_snap = st.get("snapped_ref")
+            best_sa = None
+            best_d = 1e9
+            for sa in snap_anchors:
+                sx_a, sy_a = float(sa["x_mm"]), float(sa["y_mm"])
+                # Compare cursor against both anchor center and snapped group centroid!
+                d_anchor = _math_s.hypot(cur[0] - sx_a, cur[1] - sy_a)
+                d_cent = _math_s.hypot((cx + dx) - cx, (cy + dy) - cy) if (st.get("anchor_pose") and st["anchor_pose"].get("ref") == sa["ref"]) else 1e9
+                d = min(d_anchor, d_cent)
+                thresh = 8.0 if prev_snap == sa["ref"] else 6.5
+                if d <= thresh and d < best_d:
+                    best_d = d
+                    best_sa = sa
+            if best_sa is not None:
+                snapped_now = str(best_sa["ref"])
+                dx = round(float(best_sa["x_mm"]) - px, 3)
+                dy = round(float(best_sa["y_mm"]) - py, 3)
+                st["engaged"] = True
+        if snapped_now != st.get("snapped_ref"):
+            st["snapped_ref"] = snapped_now
+            if snapped_now:
+                self._set_kicad_status(
+                    f"KiCad Pilot: Snapped to {snapped_now} — Left-Click/Enter stamp · R rotate · F flip · Right-Click/Esc cancel"
+                )
+            else:
+                self._set_kicad_status(
+                    "KiCad Pilot: Carrying channel — Left-Click/Enter stamp · R rotate · F flip · Right-Click/Esc cancel"
+                )
+
         rot_off = float(st.get("rot_offset_deg") or 0.0)
-        if not force and abs(dx - st["last_dx"]) < 0.05 and abs(dy - st["last_dy"]) < 0.05 and abs(rot_off - st["last_rot"]) < 0.5:
+        flipped = bool(st.get("flipped", False))
+        if (
+            not force
+            and abs(dx - st["last_dx"]) < 0.05
+            and abs(dy - st["last_dy"]) < 0.05
+            and abs(rot_off - st["last_rot"]) < 0.5
+            and flipped == bool(st.get("last_flipped", False))
+        ):
             return
         st["last_dx"] = dx
         st["last_dy"] = dy
         st["last_rot"] = rot_off
+        st["last_flipped"] = flipped
 
         board = _safe_get_board()
         if board is None:
@@ -1612,20 +1686,28 @@ class AIChatWebPanel(wx.Panel):
         moved_any = False
         for bp in st["base_poses"]:
             ref = bp["ref"]
-            ox = bp["x_mm"] - cx
-            oy = bp["y_mm"] - cy
+            ox = bp["x_mm"] - px
+            oy = bp["y_mm"] - py
+            if flipped:
+                ox = -ox
             rx = ox * cos_r - oy * sin_r
             ry = ox * sin_r + oy * cos_r
-            nx = round(cx + rx + dx, 3)
-            ny = round(cy + ry + dy, 3)
-            nrot = round((bp["rotation_deg"] + rot_off) % 360.0, 2)
-            rec = {"ref": ref, "x_mm": nx, "y_mm": ny, "rotation_deg": nrot}
-            if bp.get("layer"):
-                rec["layer"] = bp["layer"]
+            nx = round(px + rx + dx, 3)
+            ny = round(py + ry + dy, 3)
+            base_rot = float(bp["rotation_deg"])
+            if flipped:
+                base_rot = (180.0 - base_rot) % 360.0
+            nrot = round((base_rot + rot_off) % 360.0, 2)
+            base_lyr = str(bp.get("layer") or "F.Cu")
+            nlyr = ("B.Cu" if base_lyr == "F.Cu" else "F.Cu") if flipped else base_lyr
+            rec = {"ref": ref, "x_mm": nx, "y_mm": ny, "rotation_deg": nrot, "layer": nlyr}
             new_live.append(rec)
             fp = fp_map.get(ref)
             if fp is not None:
                 try:
+                    want_back = nlyr == "B.Cu"
+                    if hasattr(fp, "IsFlipped") and hasattr(fp, "Flip") and bool(fp.IsFlipped()) != want_back:
+                        fp.Flip(fp.GetPosition(), False)
                     fp.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(nx), pcbnew.FromMM(ny)))
                     fp.SetOrientationDegrees(nrot)
                     moved_any = True
@@ -1847,6 +1929,24 @@ class AIChatWebPanel(wx.Panel):
                         else:
                             self._cycle_tab_candidate(live_refs)
                     return
+                # Space+D -> Duplicate sibling channel (Stamp-and-Chain cursor carry; plain D = KiCad Drag!)
+                if (
+                    code in (ord("D"), ord("d"))
+                    and not evt.CmdDown()
+                    and not evt.AltDown()
+                    and not evt.ShiftDown()
+                    and not is_ctrl
+                ):
+                    space_held_d = False
+                    try:
+                        space_held_d = bool(wx.GetKeyState(wx.WXK_SPACE))
+                    except Exception:
+                        space_held_d = False
+                    if space_held_d:
+                        self._last_char_hook_key = (code, now_ts)
+                        live_refs = _get_live_selected_refs()
+                        self._run_duplicate_tab(live_refs)
+                        return
                 if (
                     code in (ord("R"), ord("r"))
                     and self._cursor_attach is not None
@@ -1858,6 +1958,18 @@ class AIChatWebPanel(wx.Panel):
                 ):
                     self._last_char_hook_key = (code, now_ts)
                     self._rotate_cursor_preview_90()
+                    return
+                if (
+                    code in (ord("F"), ord("f"))
+                    and self._cursor_attach is not None
+                    and isinstance(self._active_ghost, dict)
+                    and self._active_ghost.get("stage") == "previewed"
+                    and not evt.CmdDown()
+                    and not evt.AltDown()
+                    and not is_ctrl
+                ):
+                    self._last_char_hook_key = (code, now_ts)
+                    self._flip_cursor_preview()
                     return
                 if (
                     code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER)
@@ -2000,6 +2112,8 @@ class AIChatWebPanel(wx.Panel):
                     self._start_cursor_attach,
                     list(nxt.get("moves") or []),
                     immediate=True,
+                    snap_anchors=list(nxt.get("snap_anchors") or []),
+                    anchor_pose=nxt.get("anchor_pose"),
                 )
             elif nxt.get("stage") in ("previewed", "route_previewed"):
                 wx.CallAfter(self._stop_cursor_attach)
@@ -2109,7 +2223,34 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(self._push_ghost_to_webview, ghost)
                 wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Commit failed")
                 return
-            if data.get("stage") == "placed":
+            if data.get("stage") == "previewed" and data.get("action") == "stamp_and_chain":
+                # Auto-chain: previous channel stamped + routed; immediately attach NEXT sibling channel to cursor!
+                nxt = {
+                    **data,
+                    "has_suggestion": True,
+                    "suggestion_id": data.get("suggestion_id"),
+                    "stage": "previewed",
+                    "kind": "channel_replication",
+                    "cursor_attach": True,
+                }
+                self._active_ghost = nxt
+                self._preview_started_ts = time.monotonic()
+                if nxt.get("moves"):
+                    wx.CallAfter(
+                        self._start_cursor_attach,
+                        list(nxt.get("moves") or []),
+                        immediate=True,
+                        snap_anchors=list(nxt.get("snap_anchors") or []),
+                        anchor_pose=nxt.get("anchor_pose"),
+                    )
+                wx.CallAfter(self._push_ghost_to_webview, nxt)
+                rem_left = int(nxt.get("remaining_channels") or 0) + 1
+                stamped_s = str(data.get("stamped_summary") or "Stamped channel")
+                wx.CallAfter(
+                    self._set_kicad_status,
+                    f"KiCad Pilot: {stamped_s} — carrying next ({rem_left} left) · Click/Enter stamp · R rotate · F flip · Esc finish",
+                )
+            elif data.get("stage") == "placed":
                 nxt = {
                     **(ghost or {}),
                     **data,
@@ -2122,9 +2263,13 @@ class AIChatWebPanel(wx.Panel):
                 wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Placed — Shift+Tab to route candidates")
             else:
                 self._active_ghost = None
-                wx.CallAfter(self._push_ghost_to_webview, None)
+                toast_msg = str(data.get("toast_message") or "")
+                wx.CallAfter(self._push_ghost_to_webview, {"noop": True, "message": toast_msg} if toast_msg else None)
                 rn = len(data.get("routed_nets") or [])
-                wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: Committed ({rn} nets routed)" if is_route else "KiCad Pilot: Placement committed")
+                if data.get("action") == "stamp_complete":
+                    wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: {toast_msg or 'All sibling channels stamped!'}")
+                else:
+                    wx.CallAfter(self._set_kicad_status, f"KiCad Pilot: Committed ({rn} nets routed)" if is_route else "KiCad Pilot: Placement committed")
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2271,14 +2416,29 @@ class AIChatWebPanel(wx.Panel):
                 "summary": data.get("summary") or "",
                 "parts": data.get("parts") or [],
                 "moves": data.get("moves") or [],
+                "snap_anchors": data.get("snap_anchors") or [],
+                "anchor_pose": data.get("anchor_pose"),
+                "remaining_channels": data.get("remaining_channels"),
+                "channel_index": data.get("channel_index"),
+                "total_channels": data.get("total_channels"),
                 "cursor_attach": True,
                 "local_nets": data.get("local_nets") or [],
             }
             self._active_ghost = nxt
             if nxt.get("moves"):
-                wx.CallAfter(self._start_cursor_attach, list(nxt["moves"]), immediate=True)
+                wx.CallAfter(
+                    self._start_cursor_attach,
+                    list(nxt["moves"]),
+                    immediate=True,
+                    snap_anchors=list(nxt.get("snap_anchors") or []),
+                    anchor_pose=nxt.get("anchor_pose"),
+                )
             wx.CallAfter(self._push_ghost_to_webview, nxt)
-            wx.CallAfter(self._set_kicad_status, "KiCad Pilot: Carrying 1 channel — Left-Click/Enter to place, R to rotate, Right-Click/Esc to cancel")
+            rem_left = int(nxt.get("remaining_channels") or 0) + 1
+            wx.CallAfter(
+                self._set_kicad_status,
+                f"KiCad Pilot: Carrying 1 channel ({rem_left} left) — Left-Click/Enter stamp · R rotate · F flip · Right-Click/Esc cancel",
+            )
 
         threading.Thread(target=_worker, daemon=True).start()
 

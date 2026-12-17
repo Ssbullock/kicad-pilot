@@ -501,8 +501,9 @@ def test_channel_replication_detects_routed_channel_and_stacks_siblings_inside_e
     assert len(res["moves"]) == 4  # 1 sibling channel * 4 parts
     assert set(res["parts"]) == {"J4", "Q2", "D6", "R8"}
     assert res.get("cursor_attach") is True
-    assert "1 sibling channel" in res["summary"]
-    assert "(4 parts)" in res["summary"]
+    assert "Stamp Ch 2/3" in res["summary"]
+    assert "4 parts" in res["summary"]
+    assert res["remaining_channels"] == 1
     assert res["routes_count"] >= 2
 
     # All replicated parts must fit strictly inside Edge.Cuts (0..100, 0..80) with zero overlaps
@@ -1835,3 +1836,154 @@ def test_pareto_cycle_wraps_deterministically_and_2hop_route_plus_smart_board_co
     rt_json = json.loads(rt_prompt.split("\n", 1)[1])
     assert any(dt["net"] == "USBD+" and dt["to"] == "U3" for dt in rt_json["downstream_targets"])
     assert any(c["net"] == "BUSY_BUS" for c in rt_json["existing_corridors"])
+
+
+def test_cross_board_channel_recognition_16pin_ics_shared_bus_and_tier2_structural() -> None:
+    """Verify board-agnostic channel detection handles:
+    1) Repeated 16-pin IC channels (NOT excluded as major_hubs!) connected to a singleton 24-pin MCU
+       AND sharing I2C_SDA/I2C_SCL AND an arbitrarily-named custom bus `MOTOR_EN_BUS`.
+    2) Tier-2 structural isomorphism where channels have different tuning resistor values & SI formats
+       (33k / 0.1uF vs 51k / 100nF 50V X7R vs 120k / 100n)."""
+    # Board A: 3 identical 16-pin gate driver channels sharing I2C + custom MOTOR_EN_BUS + singleton 24-pin MCU
+    ba = _MockBoard(width_mm=120.0, height_mm=90.0)
+    mcu_pads = [(str(i), -4.0 + (i % 6) * 1.5, -4.0 + (i // 6) * 2.0, f"GPIO_{i}") for i in range(1, 22)]
+    mcu_pads += [("22", 4.0, -2.0, "I2C_SDA"), ("23", 4.0, 0.0, "I2C_SCL"), ("24", 4.0, 2.0, "MOTOR_EN_BUS")]
+    mcu, mcu_bb = _make_fp("U1", "STM32", 20.0, 45.0, mcu_pads, w_mm=12.0, h_mm=12.0, locked=True)
+    ba.add_fp(mcu, mcu_bb)
+
+    for idx, (ux, uy) in enumerate(((50.0, 25.0), (145.0, 25.0), (145.0, 50.0)), start=1):
+        drv_pads = [
+            ("1", -2.0, -2.0, f"CH{idx}_GH"),
+            ("2", -2.0, -1.0, f"CH{idx}_GL"),
+            ("3", -2.0, 0.0, "I2C_SDA"),
+            ("4", -2.0, 1.0, "I2C_SCL"),
+            ("5", -2.0, 2.0, "MOTOR_EN_BUS"),
+            ("6", 2.0, -2.0, "GND"),
+            ("7", 2.0, -1.0, "+12V"),
+            ("8", 2.0, 0.0, f"CH{idx}_CS"),
+        ] + [(str(p), 2.0, 1.0 + (p - 9) * 0.2, "GND") for p in range(9, 17)]
+        drv, drv_bb = _make_fp(f"U1{idx}", "DRV8701", ux, uy, drv_pads, w_mm=5.0, h_mm=5.0)
+        rg, rg_bb = _make_fp(f"R1{idx}", "10R", ux + 5.0, uy - 2.0, [("1", -0.8, 0.0, f"CH{idx}_GH"), ("2", 0.8, 0.0, f"CH{idx}_GATE")], w_mm=2.0, h_mm=1.2)
+        q, q_bb = _make_fp(f"Q1{idx}", "NMOS", ux + 9.0, uy - 1.0, [("1", -1.0, 0.0, f"CH{idx}_GATE"), ("2", 1.0, -1.0, f"CH{idx}_OUT"), ("3", 1.0, 1.0, f"CH{idx}_CS")], w_mm=3.5, h_mm=3.0)
+        for fp, bb in ((drv, drv_bb), (rg, rg_bb), (q, q_bb)):
+            ba.add_fp(fp, bb)
+
+    snap_a = ghost_tab._extract_board_snapshot(ba)
+    groups_a = ghost_tab._detect_repeated_channel_groups_fast(snap_a)
+    assert len(groups_a) == 1, f"Expected 1 group of 3 16-pin IC channels, got {groups_a}"
+    assert len(groups_a[0]) == 3
+    assert all(len(ch) == 3 for ch in groups_a[0])
+
+    # Explicit duplicate works even BEFORE routing Ch 1 (placement-only duplication)!
+    ghost_tab.reset_ghost_state()
+    dup_a = ghost_tab.duplicate_tab_suggestion(selected_refs=["R11"], board=ba)
+    assert dup_a["ok"] is True
+    assert dup_a["stage"] == "previewed"
+    assert dup_a["kind"] == "channel_replication"
+    assert dup_a["cursor_attach"] is True
+    assert set(dup_a["parts"]) == {"U12", "R12", "Q12"}
+
+    # Board B: Tier-2 structural isomorphism (3 bucks with different tuning R values & SI cap strings)
+    bb_b = _MockBoard(width_mm=120.0, height_mm=90.0)
+    tuning = [
+        (1, 30.0, 25.0, "33k 1%", "0.1uF 50V X7R", "OUT_3V3"),
+        (2, 145.0, 25.0, "51k", "100nF", "OUT_5V0"),
+        (3, 145.0, 50.0, "120K", "100n", "OUT_12V"),
+    ]
+    for idx, x0, y0, rval, cval, onet in tuning:
+        ic, ic_bb = _make_fp(f"U{idx}", "TPS54302", x0, y0, [("1", -1.5, -1.0, "+24V"), ("2", -1.5, 1.0, "GND"), ("3", 1.5, -1.0, f"SW_{idx}"), ("4", 1.5, 1.0, f"FB_{idx}")], w_mm=4.0, h_mm=4.0)
+        ind, ind_bb = _make_fp(f"L{idx}", "10uH", x0 + 6.0, y0 - 1.0, [("1", -1.5, 0.0, f"SW_{idx}"), ("2", 1.5, 0.0, onet)], w_mm=4.0, h_mm=4.0)
+        rfb, rfb_bb = _make_fp(f"R{idx}", rval, x0 + 6.0, y0 + 3.0, [("1", -0.8, 0.0, f"FB_{idx}"), ("2", 0.8, 0.0, onet)], w_mm=2.0, h_mm=1.2)
+        cb, cb_bb = _make_fp(f"C{idx}", cval, x0 - 4.0, y0, [("1", 0.8, 0.0, f"FB_{idx}"), ("2", -0.8, 0.0, "GND")], w_mm=2.0, h_mm=1.2)
+        for fp, bb in ((ic, ic_bb), (ind, ind_bb), (rfb, rfb_bb), (cb, cb_bb)):
+            bb_b.add_fp(fp, bb)
+
+    snap_b = ghost_tab._extract_board_snapshot(bb_b)
+    groups_b = ghost_tab._detect_repeated_channel_groups_fast(snap_b)
+    assert len(groups_b) == 1, f"Expected Tier-2 structural match across 3 differently-tuned bucks, got {groups_b}"
+    assert len(groups_b[0]) == 3
+
+
+def test_channel_stamp_and_chain_magnetic_snap_affine_copper_flip_and_cancel() -> None:
+    """End-to-end Stamp-and-Chain UX:
+    1) Space+D on any part in Ch 1 loads Ch 2 onto cursor with magnetic snap_anchors for locked J2 (rotated 180°).
+    2) Left-Click/Enter stamps Ch 2, clones Ch 1's copper rotated 180° onto Ch 2's nets, and auto-chains Ch 3 onto cursor.
+    3) Esc while carrying Ch 3 reverts ONLY Ch 3 (leaving stamped Ch 2 + its cloned copper untouched!).
+    4) Re-triggering duplicate and stamping Ch 3 flipped onto B.Cu clones Ch 3's tracks onto B.Cu & completes chain."""
+    board = _MockBoard(width_mm=100.0, height_mm=80.0)
+
+    # Channel 1 (placed & routed on F.Cu, left edge x=15, y=20)
+    j1, j1_bb = _make_fp("J1", "PUMP_1", 15.0, 20.0, [("1", 1.5, -1.0, "+12V"), ("2", 1.5, 1.0, "DRN_1")], w_mm=4.0, h_mm=5.0, locked=True)
+    q1, q1_bb = _make_fp("Q1", "NMOS", 23.0, 20.0, [("1", -1.2, -0.8, "GATE_1"), ("2", -1.2, 0.8, "DRN_1"), ("3", 1.2, 0.0, "GND")], w_mm=3.0, h_mm=3.0)
+    r1, r1_bb = _make_fp("R1", "10k", 23.0, 14.0, [("1", 0.0, 0.8, "GATE_1"), ("2", 0.0, -0.8, "GND")], w_mm=1.6, h_mm=2.2)
+
+    # Channel 2 (J2 locked on right edge x=85, y=20, rotated 180°; Q2/R2 off-board!)
+    j2, j2_bb = _make_fp("J2", "PUMP_2", 85.0, 20.0, [("1", -1.5, 1.0, "+12V"), ("2", -1.5, -1.0, "DRN_2")], w_mm=4.0, h_mm=5.0, rot_deg=180.0, locked=True)
+    q2, q2_bb = _make_fp("Q2", "NMOS", 130.0, 20.0, [("1", -1.2, -0.8, "GATE_2"), ("2", -1.2, 0.8, "DRN_2"), ("3", 1.2, 0.0, "GND")], w_mm=3.0, h_mm=3.0)
+    r2, r2_bb = _make_fp("R2", "10k", 136.0, 20.0, [("1", 0.0, 0.8, "GATE_2"), ("2", 0.0, -0.8, "GND")], w_mm=1.6, h_mm=2.2)
+
+    # Channel 3 (completely off-board)
+    j3, j3_bb = _make_fp("J3", "PUMP_3", 130.0, 45.0, [("1", 1.5, -1.0, "+12V"), ("2", 1.5, 1.0, "DRN_3")], w_mm=4.0, h_mm=5.0)
+    q3, q3_bb = _make_fp("Q3", "NMOS", 138.0, 45.0, [("1", -1.2, -0.8, "GATE_3"), ("2", -1.2, 0.8, "DRN_3"), ("3", 1.2, 0.0, "GND")], w_mm=3.0, h_mm=3.0)
+    r3, r3_bb = _make_fp("R3", "10k", 144.0, 45.0, [("1", 0.0, 0.8, "GATE_3"), ("2", 0.0, -0.8, "GND")], w_mm=1.6, h_mm=2.2)
+
+    for fp, bb in ((j1, j1_bb), (q1, q1_bb), (r1, r1_bb), (j2, j2_bb), (q2, q2_bb), (r2, r2_bb), (j3, j3_bb), (q3, q3_bb), (r3, r3_bb)):
+        board.add_fp(fp, bb)
+
+    # Route Channel 1 internal nets on F.Cu
+    board.add_track(_make_track(16.5, 21.0, 21.8, 20.8, "DRN_1", width_mm=0.4))
+    board.add_track(_make_track(21.8, 19.2, 23.0, 14.8, "GATE_1", width_mm=0.25))
+
+    ghost_tab.reset_ghost_state()
+    # 1) Trigger Duplicate by clicking just Q1 inside Channel 1
+    dup1 = ghost_tab.duplicate_tab_suggestion(selected_refs=["Q1"], board=board)
+    assert dup1["ok"] is True
+    assert dup1["stage"] == "previewed"
+    assert dup1["cursor_attach"] is True
+    # J2 is locked on-board -> J2 stays pinned and appears in snap_anchors!
+    assert any(sa["ref"] == "J2" and abs(sa["delta_rot_deg"] - 180.0) < 1.0 for sa in dup1.get("snap_anchors") or [])
+    assert "J2" not in dup1["parts"]
+    assert set(dup1["parts"]) == {"Q2", "R2"}
+    # Previewed Q2 should sit 8 mm West of J2 (since J2 is rotated 180°!)
+    assert abs(to_mm(q2.position.x) - 77.0) < 0.2
+    assert abs(to_mm(r2.position.y) - 26.0) < 0.2
+
+    # 2) Stamp Ch 2 -> clones rotated copper onto DRN_2 & GATE_2 AND auto-chains Ch 3 onto cursor!
+    st1 = ghost_tab.commit_tab_preview(suggestion_id=dup1["suggestion_id"], board=board)
+    assert st1["ok"] is True
+    assert st1["action"] == "stamp_and_chain"
+    assert st1["stage"] == "previewed"
+    assert st1["cursor_attach"] is True
+    assert st1["tracks_created"] == 2
+    assert {"DRN_2", "GATE_2"}.issubset(set(st1["routed_nets"]))
+    # Verify cloned DRN_2 track was rotated 180° to sit on right side (x ~ 78..84, y ~ 19)
+    drn2_tracks = [t for t in board.get_tracks() if t.net.name == "DRN_2"]
+    assert len(drn2_tracks) == 1
+    assert 76.0 <= to_mm(drn2_tracks[0].start.x) <= 85.0
+    assert set(st1["parts"]) == {"J3", "Q3", "R3"}
+
+    # 3) Press Esc while carrying Ch 3 -> reverts ONLY Ch 3 back off-board, Ch 2 stays stamped & routed!
+    canc = ghost_tab.dismiss_ghost_suggestion(suggestion_id=st1["suggestion_id"], board=board)
+    assert canc["ok"] is True
+    assert to_mm(j3.position.x) > 100.0  # Ch 3 reverted off-board
+    assert abs(to_mm(q2.position.x) - 77.0) < 0.2  # Ch 2 untouched!
+    assert len([t for t in board.get_tracks() if t.net.name == "DRN_2"]) == 1
+
+    # 4) Re-trigger Duplicate -> loads Ch 3; stamp Ch 3 flipped onto B.Cu (`F` key mirror)!
+    dup3 = ghost_tab.duplicate_tab_suggestion(selected_refs=["J1"], board=board)
+    assert set(dup3["parts"]) == {"J3", "Q3", "R3"}
+    flipped_poses = [
+        {"ref": "J3", "x_mm": 50.0, "y_mm": 55.0, "rotation_deg": 180.0, "layer": "B.Cu"},
+        {"ref": "Q3", "x_mm": 42.0, "y_mm": 55.0, "rotation_deg": 180.0, "layer": "B.Cu"},
+        {"ref": "R3", "x_mm": 42.0, "y_mm": 49.0, "rotation_deg": 180.0, "layer": "B.Cu"},
+    ]
+    st2 = ghost_tab.commit_tab_preview(suggestion_id=dup3["suggestion_id"], board=board, final_poses=flipped_poses)
+    assert st2["ok"] is True
+    assert st2["action"] == "stamp_complete"
+    assert st2["stage"] == "done"
+    assert st2["remaining_channels"] == 0
+    assert st2["tracks_created"] == 2
+    drn3_tracks = [t for t in board.get_tracks() if t.net.name == "DRN_3"]
+    assert len(drn3_tracks) == 1
+    assert int(drn3_tracks[0].layer) == int(BoardLayer.BL_B_Cu)
+    assert int(q3.layer) == int(BoardLayer.BL_B_Cu)

@@ -83,6 +83,26 @@ _GLOBAL_POWER_RE = re.compile(
     r"gnd.*|agnd.*|dgnd.*|pgnd.*|gnda.*|gndd.*|vss.*|earth.*|3v3.*|5v.*|12v.*|24v.*)$",
     re.IGNORECASE,
 )
+_SHARED_BUS_RAIL_RE = re.compile(
+    r"(^|[/_\-])("
+    r"sda|scl|i2c[_\-]?(?:sda|scl)|sck|sclk|mosi|miso|spi[_\-]?(?:clk|sck|mosi|miso)|"
+    r"can[_\-]?[hl]|rs485[_\-]?[ab]|swdio|swclk|nrst|nreset|reset|rst|"
+    r"vref|avdd|dvdd|pvdd|pvin|vmot|vmotor|vdrv|vgate|vreg|shield|earth|sync|mclk|bclk|lrclk"
+    r")([_\-]?\d*)?$",
+    re.IGNORECASE,
+)
+
+
+def _is_shared_bus_or_rail_net(net: str) -> bool:
+    """Return True for global power rails AND common shared board buses (I2C/SPI/CAN/VREF/RESET)."""
+    n = (net or "").strip()
+    if not n:
+        return False
+    # Strip optional leading KiCad hierarchical sheet prefix for base-name check
+    base = n.rsplit("/", 1)[-1]
+    if _is_global_power_net(n) or _is_global_power_net(base):
+        return True
+    return bool(_SHARED_BUS_RAIL_RE.search(n) or _SHARED_BUS_RAIL_RE.search(base))
 
 
 def reset_ghost_state() -> None:
@@ -405,6 +425,13 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
             continue
         vf = getattr(fp, "value_field", None)
         val = str(getattr(getattr(vf, "text", None), "value", "") or "").strip()
+        fp_name = ""
+        try:
+            fid = getattr(getattr(fp, "definition", None), "id", None)
+            if fid is not None:
+                fp_name = str(getattr(fid, "name", "") or fid).strip()
+        except Exception:
+            fp_name = ""
         fx = float(to_mm(fp.position.x))
         fy = float(to_mm(fp.position.y))
         rot = float(getattr(getattr(fp, "orientation", None), "degrees", 0.0) or 0.0) % 360.0
@@ -479,6 +506,7 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
         fp_meta[ref] = {
             "ref": ref,
             "value": val,
+            "fp_name": fp_name,
             "x_mm": fx,
             "y_mm": fy,
             "rotation_deg": rot,
@@ -498,6 +526,7 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
     # 4) Tracks, vias & pad-touch index
     tracks_by_net: dict[str, list[dict[str, Any]]] = defaultdict(list)
     vias_by_net: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
+    vias_by_net_full: dict[str, list[dict[str, float]]] = defaultdict(list)
     try:
         tracks = list(board.get_tracks() or [])
     except Exception:
@@ -541,8 +570,18 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
             if not net_name:
                 continue
             vx, vy = float(to_mm(v.position.x)), float(to_mm(v.position.y))
-            vd = float(to_mm(v.diameter)) * 0.5 if getattr(v, "diameter", None) else 0.35
+            v_diam = float(to_mm(v.diameter)) if getattr(v, "diameter", None) else 0.7
+            v_drill = float(to_mm(v.drill_diameter)) if getattr(v, "drill_diameter", None) else 0.3
+            vd = v_diam * 0.5
             vias_by_net[net_name].append((vx, vy, max(vd, 0.25)))
+            vias_by_net_full[net_name].append(
+                {
+                    "x_mm": vx,
+                    "y_mm": vy,
+                    "diameter_mm": round(max(v_diam, 0.45), 3),
+                    "drill_mm": round(max(v_drill, 0.2), 3),
+                }
+            )
         except Exception:
             continue
 
@@ -597,6 +636,7 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
         "net_to_refs": net_to_refs,
         "tracks_by_net": tracks_by_net,
         "vias_by_net": vias_by_net,
+        "vias_by_net_full": vias_by_net_full,
         "routed_pad_count": routed_pad_count,
     }
 
@@ -607,37 +647,132 @@ def _extract_board_snapshot(board: Any) -> dict[str, Any]:
 
 
 def _norm_channel_val(val: str) -> str:
+    """Canonicalize component values across channels (SI units + channel index stripping)."""
     s = (val or "").strip().upper()
     if not s:
         return ""
-    return re.sub(r"(?<=[A-Z_\-])\d+(?=[_\-]|$)", "#", s)[:16]
+    # Strip trailing tolerance / voltage / dielectric / package tokens (e.g. "10k 1% 0603", "100nF 50V X7R")
+    s = re.sub(r"\b(\d+(\.\d+)?\s*(%|V|W|MW|MA|A)|X[578][RS]|C0G|NP0|0201|0402|0603|0805|1206|1210)\b", "", s)
+    s = re.sub(r"[ΩΩ]", "R", s)
+    s = re.sub(r"[µμ]", "U", s)
+    s = " ".join(s.split())
+    # Canonicalize SI passive shorthand (4k7 -> 4.7K, 0.1uF -> 100NF, 10k -> 10K, 100n -> 100NF)
+    m_sh = re.fullmatch(r"(\d+)([RKMGUNPF])(\d+)", s)
+    if m_sh:
+        num = float(f"{m_sh.group(1)}.{m_sh.group(3)}")
+        unit = m_sh.group(2)
+    else:
+        m_si = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([PFNUMKGRH]{1,2})", s)
+        if m_si:
+            num = float(m_si.group(1))
+            unit = m_si.group(2)
+        else:
+            num = None
+            unit = ""
+    if num is not None:
+        if unit in ("PF", "P"):
+            pf = num
+            if pf >= 1_000_000.0:
+                return f"{pf / 1_000_000.0:g}UF"
+            if pf >= 1000.0:
+                return f"{pf / 1000.0:g}NF"
+            return f"{pf:g}PF"
+        if unit in ("NF", "N"):
+            nf = num
+            if nf >= 1000.0:
+                return f"{nf / 1000.0:g}UF"
+            return f"{nf:g}NF"
+        if unit in ("UF", "U"):
+            uf = num
+            if uf < 1.0:
+                return f"{uf * 1000.0:g}NF"
+            return f"{uf:g}UF"
+        if unit in ("K", "KR", "KΩ"):
+            return f"{num:g}K"
+        if unit in ("M", "MR"):
+            return f"{num:g}M"
+        if unit in ("R",):
+            if num >= 1000.0:
+                return f"{num / 1000.0:g}K"
+            return f"{num:g}R"
+        if unit in ("UH", "NH", "MH", "H"):
+            return f"{num:g}{unit}"
+    # Strip trailing channel indices: PUMP_1 / PUMP2 / CH_A / OUT_L -> PUMP_# / CH_# / OUT_#
+    s = re.sub(r"(?<=[A-Z_\-])\d+(?=[_\-]|$)", "#", s)
+    s = re.sub(r"(?<=[_\-])[A-HLR](?=$)", "#", s)
+    return s[:20]
+
+
+def _fp_family_key(m: dict[str, Any]) -> str:
+    """Stable footprint package signature for structural isomorphism across boards."""
+    fpn = str(m.get("fp_name") or "").strip()
+    if fpn:
+        if ":" in fpn:
+            fpn = fpn.split(":", 1)[1]
+        fpn = re.sub(r"(_HandSolder|_Pad[0-9.xX]+mm|_ThermalVias?)$", "", fpn, flags=re.IGNORECASE)
+        return fpn.upper()[:28]
+    # Fallback when footprint library ID is unavailable (e.g. minimal headless stubs): rounded sorted bbox
+    bw = float(m.get("bbox_w") or 0.0)
+    bh = float(m.get("bbox_h") or 0.0)
+    s0, s1 = sorted((round(bw, 1), round(bh, 1)))
+    return f"BB_{s0:.1f}x{s1:.1f}"
 
 
 def _detect_repeated_channel_groups_fast(snap: dict[str, Any]) -> list[list[list[str]]]:
-    """Fast pure-Python 1-hop/component isomorphism detector for repeated multi-channel circuits."""
+    """Fast board-agnostic multi-channel isomorphism detector (flat + hierarchical, IC/FET/connector channels).
+
+    Improvements over naive connected components:
+    - Singleton central hubs only (never excludes repeated 12+/16+/24+-pin channel ICs!).
+    - Automatic cross-channel shared bus/rail filtering (both named buses like I2C/SPI/CAN/VREF
+      and pure topological shared nets connecting >= 3 identical-role components).
+    - 2-tier edge-verified isomorphism: Tier 1 matches canonical values + graph edges; Tier 2
+      matches footprint package + graph edges (catches multi-channel circuits with custom connector
+      names or channel-specific tuning resistor values like 3.3V vs 5V bucks).
+    """
     fp_meta = snap["fp_meta"]
     net_to_refs = snap["net_to_refs"]
 
-    major_hubs = {
-        r
-        for r, m in fp_meta.items()
-        if len(m["pads"]) >= 12 and not m["is_mech"]
-    }
+    # Only exclude SINGLETON >= 12-pad central hubs (e.g. MCU/FPGA). Repeated 12+/16+/24+-pin ICs ARE channels!
+    hub_sig_counts: dict[tuple[str, int, str], int] = defaultdict(int)
+    for r, m in fp_meta.items():
+        if m["is_mech"]:
+            continue
+        k = (_ref_prefix(r), len(m["pads"]), _fp_family_key(m) or _norm_channel_val(m["value"]))
+        hub_sig_counts[k] += 1
+
+    central_hubs: set[str] = set()
+    for r, m in fp_meta.items():
+        if m["is_mech"]:
+            continue
+        if len(m["pads"]) >= 12:
+            k = (_ref_prefix(r), len(m["pads"]), _fp_family_key(m) or _norm_channel_val(m["value"]))
+            if hub_sig_counts[k] == 1:
+                central_hubs.add(r)
 
     adj: dict[str, set[str]] = defaultdict(set)
     for net_name, refs_on_net in net_to_refs.items():
-        if _is_unconnected_net(net_name) or _is_global_power_net(net_name):
+        if _is_unconnected_net(net_name) or _is_shared_bus_or_rail_net(net_name):
             continue
         valid_r = [
             r
             for r in refs_on_net
-            if r in fp_meta and not fp_meta[r]["is_mech"] and r not in major_hubs
+            if r in fp_meta and not fp_meta[r]["is_mech"] and r not in central_hubs
         ]
-        if 2 <= len(valid_r) <= 10:
-            for i, ra in enumerate(valid_r):
-                for rb in valid_r[i + 1 :]:
-                    adj[ra].add(rb)
-                    adj[rb].add(ra)
+        if len(valid_r) < 2 or len(valid_r) > 10:
+            continue
+        # Pure topological cross-channel bus detector: if a single net fans out to >= 3 parts
+        # of the exact same (prefix, pad_count) (e.g. 4 identical gate drivers sharing MOTOR_EN),
+        # treat it as a shared board bus rather than an intra-channel private net.
+        if len(valid_r) >= 3:
+            role_counts: dict[tuple[str, int], int] = defaultdict(int)
+            for r in valid_r:
+                role_counts[(_ref_prefix(r), len(fp_meta[r]["pads"]))] += 1
+            if max(role_counts.values()) >= 3:
+                continue
+        for i, ra in enumerate(valid_r):
+            for rb in valid_r[i + 1 :]:
+                adj[ra].add(rb)
+                adj[rb].add(ra)
 
     visited: set[str] = set()
     components: list[list[str]] = []
@@ -654,37 +789,67 @@ def _detect_repeated_channel_groups_fast(snap: dict[str, Any]) -> list[list[list
                 if nb not in visited:
                     visited.add(nb)
                     stack.append(nb)
-        if 2 <= len(comp) <= 10:
+        if 2 <= len(comp) <= 24:
             components.append(sorted(comp, key=_ref_sort_key))
 
-    def _comp_sig(comp: list[str]) -> tuple[tuple[str, int, str, int], ...]:
+    def _comp_sig(comp: list[str], *, use_fp_family: bool) -> tuple[Any, Any]:
         comp_set = set(comp)
-        rows = []
+        node_key: dict[str, tuple[str, int, str, int]] = {}
         for r in comp:
             m = fp_meta[r]
             internal_deg = len(adj.get(r, set()) & comp_set)
-            rows.append((_ref_prefix(r), len(m["pads"]), _norm_channel_val(m["value"]), internal_deg))
-        return tuple(sorted(rows))
+            tok = _fp_family_key(m) if use_fp_family else _norm_channel_val(m["value"])
+            node_key[r] = (_ref_prefix(r), len(m["pads"]), tok, internal_deg)
+        edges: list[tuple[tuple[str, int, str, int], tuple[str, int, str, int]]] = []
+        for u in comp:
+            for v in adj.get(u, ()):
+                if v in comp_set and u < v:
+                    ku, kv = node_key[u], node_key[v]
+                    edges.append((ku, kv) if ku <= kv else (kv, ku))
+        return (tuple(sorted(node_key.values())), tuple(sorted(edges)))
 
-    sig_groups: dict[tuple[tuple[str, int, str, int], ...], list[list[str]]] = defaultdict(list)
+    # Tier 1: Exact canonical value + edge-verified graph isomorphism
+    sig_groups_t1: dict[Any, list[list[str]]] = defaultdict(list)
     for comp in components:
-        sig_groups[_comp_sig(comp)].append(comp)
+        sig_groups_t1[_comp_sig(comp, use_fp_family=False)].append(comp)
 
     groups: list[list[list[str]]] = []
-    for ch_list in sig_groups.values():
+    grouped_comps: set[tuple[str, ...]] = set()
+    for ch_list in sig_groups_t1.values():
         if len(ch_list) >= 2:
             groups.append(sorted(ch_list, key=lambda c: _ref_sort_key(c[0])))
+            for c in ch_list:
+                grouped_comps.add(tuple(c))
+
+    # Tier 2: Structural / footprint-package isomorphism fallback (handles custom connector names
+    # or different tuning resistor values like 3.3V vs 5V bucks sharing identical topology!)
+    sig_groups_t2: dict[Any, list[list[str]]] = defaultdict(list)
+    for comp in components:
+        if tuple(comp) in grouped_comps:
+            continue
+        has_anchor = any(
+            len(fp_meta[r]["pads"]) >= 3 or _ref_prefix(r) in ("U", "Q", "J", "K", "T", "D", "VR")
+            for r in comp
+        )
+        if len(comp) < 3 and not has_anchor:
+            continue
+        sig_groups_t2[_comp_sig(comp, use_fp_family=True)].append(comp)
+
+    for ch_list in sig_groups_t2.values():
+        if len(ch_list) >= 2:
+            groups.append(sorted(ch_list, key=lambda c: _ref_sort_key(c[0])))
+
     return groups
 
 
 def _order_channel_refs(refs: list[str], fp_meta: dict[str, dict[str, Any]]) -> list[str]:
-    """Order channel parts with the primary anchor (connector/IC/FET, highest pad count) first."""
+    """Order channel parts with the primary anchor (locked edge connector / highest-pad IC/FET) first."""
     priority = {"J": 0, "U": 1, "Q": 2, "K": 3, "VR": 4, "D": 5, "L": 6, "R": 7, "C": 8}
 
-    def _key(r: str) -> tuple[int, int, tuple[str, int, str]]:
+    def _key(r: str) -> tuple[int, int, int, tuple[str, int, str]]:
         m = fp_meta[r]
         pfx = _ref_prefix(r)
-        return (-len(m["pads"]), priority.get(pfx, 10), _ref_sort_key(r))
+        return (0 if (m.get("locked") and pfx in ("J", "U")) else 1, -len(m["pads"]), priority.get(pfx, 10), _ref_sort_key(r))
 
     return sorted(refs, key=_key)
 
@@ -704,14 +869,14 @@ def _map_channel_1to1(
         m = fp_meta[r]
         nbs: set[str] = set()
         for n in m["nets"]:
-            if _is_global_power_net(n):
+            if _is_shared_bus_or_rail_net(n):
                 continue
             for other in members:
                 if other != r and n in fp_meta[other]["nets"]:
                     nbs.add(other)
         return sorted((_ref_prefix(o), len(fp_meta[o]["pads"])) for o in nbs)
 
-    def _role_sig(r: str, members: set[str]) -> tuple[str, int, str, tuple[tuple[str, int], ...]]:
+    def _role_sig_val(r: str, members: set[str]) -> tuple[str, int, str, tuple[tuple[str, int], ...]]:
         m = fp_meta[r]
         return (
             _ref_prefix(r),
@@ -720,20 +885,57 @@ def _map_channel_1to1(
             tuple(_internal_neighbors(r, members)),
         )
 
+    def _role_sig_fp(r: str, members: set[str]) -> tuple[str, int, str, tuple[tuple[str, int], ...]]:
+        m = fp_meta[r]
+        return (
+            _ref_prefix(r),
+            len(m["pads"]),
+            _fp_family_key(m),
+            tuple(_internal_neighbors(r, members)),
+        )
+
+    def _role_sig_topo(r: str, members: set[str]) -> tuple[str, int, tuple[tuple[str, int], ...]]:
+        m = fp_meta[r]
+        return (
+            _ref_prefix(r),
+            len(m["pads"]),
+            tuple(_internal_neighbors(r, members)),
+        )
+
     remaining = list(sorted(tgt_refs, key=_ref_sort_key))
     mapped: list[str] = []
     for sref in src_ordered:
-        s_sig = _role_sig(sref, src_set)
-        match = next((t for t in remaining if _role_sig(t, tgt_set) == s_sig), None)
+        sm = fp_meta[sref]
+        # 1) Exact value + neighbor roles
+        s_sig = _role_sig_val(sref, src_set)
+        match = next((t for t in remaining if _role_sig_val(t, tgt_set) == s_sig), None)
+        # 2) Footprint family + neighbor roles (Tier 2 structural channels)
         if match is None:
-            # Relax neighbor signature tie-breaker to (prefix, pad_count, norm_val)
-            sm = fp_meta[sref]
+            s_fp = _role_sig_fp(sref, src_set)
+            match = next((t for t in remaining if _role_sig_fp(t, tgt_set) == s_fp), None)
+        # 3) Exact value (relaxed neighbors)
+        if match is None:
             s_basic = (_ref_prefix(sref), len(sm["pads"]), _norm_channel_val(sm["value"]))
             match = next(
                 (
                     t
                     for t in remaining
                     if (_ref_prefix(t), len(fp_meta[t]["pads"]), _norm_channel_val(fp_meta[t]["value"])) == s_basic
+                ),
+                None,
+            )
+        # 4) Pure prefix + pad count + neighbor roles
+        if match is None:
+            s_topo = _role_sig_topo(sref, src_set)
+            match = next((t for t in remaining if _role_sig_topo(t, tgt_set) == s_topo), None)
+        # 5) Last resort: prefix + pad count + footprint family
+        if match is None:
+            s_fb = (_ref_prefix(sref), len(sm["pads"]), _fp_family_key(sm))
+            match = next(
+                (
+                    t
+                    for t in remaining
+                    if (_ref_prefix(t), len(fp_meta[t]["pads"]), _fp_family_key(fp_meta[t])) == s_fb
                 ),
                 None,
             )
@@ -794,18 +996,36 @@ def _build_channel_net_map_and_swaps(
 def _detect_channel_replication(
     snap: dict[str, Any],
     selected_refs: list[str],
+    *,
+    explicit_duplicate: bool = False,
+    exclude_target_keys: set[tuple[str, ...]] | None = None,
 ) -> dict[str, Any] | None:
-    """Detector A: Isomorphic multi-channel replication when selected channel is placed & routed."""
+    """Detector A: Board-agnostic isomorphic multi-channel replication (1 channel at a time, cursor-attached).
+
+    When `explicit_duplicate=True` (Space+D / Duplicate button / stamp chaining):
+    - Allows duplicating ANY placed channel (routed OR placement-only!).
+    - Even if the user selected an unplaced/off-board channel, automatically grabs a placed sibling
+      as the template source and loads the selected channel onto the cursor.
+    - Respects `exclude_target_keys` so stamp-and-chain cleanly walks Ch 2 -> Ch 3 -> Ch 4.
+    """
     fp_meta = snap["fp_meta"]
     board_bbox = snap["board_bbox"]
     keepouts = snap["keepouts"]
     tracks_by_net = snap["tracks_by_net"]
+    vias_by_net_full = snap.get("vias_by_net_full") or {}
     routed_pad_count = snap["routed_pad_count"]
+    excluded_keys = set(exclude_target_keys or ())
 
     sel_set = set(selected_refs)
     groups = _detect_repeated_channel_groups_fast(snap)
     if not groups:
         return None
+
+    def _ch_score(item: tuple[int, list[str]]) -> tuple[int, int, int]:
+        _i, c = item
+        onboard_n = sum(1 for r in c if not fp_meta[r]["is_offboard"])
+        routed_n = sum(routed_pad_count.get(r, 0) for r in c)
+        return (1 if onboard_n == len(c) else 0, routed_n, onboard_n)
 
     chosen_group: list[list[str]] | None = None
     source_ch: list[str] | None = None
@@ -820,17 +1040,26 @@ def _detect_channel_replication(
         touched = [(idx, ch) for idx, ch in enumerate(grp, 1) if sel_set & set(ch)]
         if len(touched) == 1:
             chosen_group = grp
-            source_ch_idx, source_ch = touched[0]
+            t_idx, t_ch = touched[0]
+            if any(fp_meta[r]["is_offboard"] for r in t_ch):
+                # User selected an unplaced sibling channel! If explicit_duplicate, pick the best
+                # placed sibling in this group as template source and target the selected channel!
+                if not explicit_duplicate:
+                    continue
+                placed_candidates = [
+                    (idx, ch)
+                    for idx, ch in enumerate(grp, 1)
+                    if ch != t_ch and all(not fp_meta[r]["is_offboard"] for r in ch)
+                ]
+                if not placed_candidates:
+                    continue
+                source_ch_idx, source_ch = max(placed_candidates, key=_ch_score)
+                selected_target_channels = [t_ch]
+            else:
+                source_ch_idx, source_ch = t_idx, t_ch
             break
         elif len(touched) >= 2:
             # User explicitly selected >= 2 sibling channels (e.g. Ch 1 + Ch 2) -> FIRST Tab duplicates!
-            # Pick the best placed & most-routed channel among touched channels as the template source.
-            def _ch_score(item: tuple[int, list[str]]) -> tuple[int, int, int]:
-                _i, c = item
-                onboard_n = sum(1 for r in c if not fp_meta[r]["is_offboard"])
-                routed_n = sum(routed_pad_count.get(r, 0) for r in c)
-                return (1 if onboard_n == len(c) else 0, routed_n, onboard_n)
-
             best_item = max(touched, key=_ch_score)
             chosen_group = grp
             source_ch_idx, source_ch = best_item
@@ -841,49 +1070,63 @@ def _detect_channel_replication(
     if chosen_group is None or source_ch is None:
         return None
 
-    # Source channel must be placed on-board; single-channel auto-detect also requires >= 1 routed pad,
-    # whereas explicitly selecting >= 2 sibling channels allows placement-only duplication immediately!
+    # Source channel must be fully placed on-board.
+    # Auto-detect (plain Tab on 1 channel) requires >= 1 routed pad so Tab routes before duplicating;
+    # explicit Duplicate (Space+D / button) or selecting >= 2 channels works for placement-only too!
     if any(fp_meta[r]["is_offboard"] for r in source_ch):
         return None
     src_routed_pads = sum(routed_pad_count.get(r, 0) for r in source_ch)
-    if not multi_channel_selected and src_routed_pads < 1:
+    if not explicit_duplicate and not multi_channel_selected and src_routed_pads < 1:
         return None
 
     # Find sibling channels to replicate onto
     target_channels_raw: list[list[str]] = []
-    if multi_channel_selected and selected_target_channels:
-        # Replicate onto the other selected sibling channel(s) plus any off-board/unrouted siblings
+
+    def _ch_key(ch: list[str]) -> tuple[str, ...]:
+        return tuple(sorted(ch))
+
+    def _is_eligible_target(ch: list[str]) -> bool:
+        if ch == source_ch or _ch_key(ch) in excluded_keys:
+            return False
+        has_offboard = any(fp_meta[r]["is_offboard"] for r in ch)
+        ch_routed = sum(routed_pad_count.get(r, 0) for r in ch)
+        is_unrouted = src_routed_pads > 0 and (ch_routed == 0 or ch_routed < max(1, src_routed_pads // 2))
+        return has_offboard or is_unrouted
+
+    if selected_target_channels:
         for ch in selected_target_channels:
-            if ch != source_ch and ch not in target_channels_raw:
+            if ch != source_ch and _ch_key(ch) not in excluded_keys and ch not in target_channels_raw:
                 target_channels_raw.append(ch)
         for ch in chosen_group:
-            if ch == source_ch or ch in target_channels_raw:
-                continue
-            has_offboard = any(fp_meta[r]["is_offboard"] for r in ch)
-            ch_routed = sum(routed_pad_count.get(r, 0) for r in ch)
-            is_unrouted = src_routed_pads > 0 and (ch_routed == 0 or ch_routed < max(1, src_routed_pads // 2))
-            if has_offboard or is_unrouted:
+            if ch not in target_channels_raw and _is_eligible_target(ch):
                 target_channels_raw.append(ch)
     else:
         for ch in chosen_group:
-            if ch == source_ch:
-                continue
-            has_offboard = any(fp_meta[r]["is_offboard"] for r in ch)
-            ch_routed = sum(routed_pad_count.get(r, 0) for r in ch)
-            is_unrouted = ch_routed == 0 or ch_routed < max(1, src_routed_pads // 2)
-            if has_offboard or is_unrouted:
+            if _is_eligible_target(ch):
                 target_channels_raw.append(ch)
+        # If user explicitly clicked Duplicate and all siblings are already on-board unrouted
+        # (e.g. dumped on-board in a pile without routing yet), still allow duplicating non-excluded siblings!
+        if explicit_duplicate and not target_channels_raw:
+            for ch in chosen_group:
+                if ch != source_ch and _ch_key(ch) not in excluded_keys:
+                    ch_routed = sum(routed_pad_count.get(r, 0) for r in ch)
+                    if ch_routed == 0:
+                        target_channels_raw.append(ch)
 
     if not target_channels_raw:
         return None
 
-    # Duplicate ONE sibling channel at a time (keeps cursor-attached placement surgical!)
+    # Duplicate ONE sibling channel at a time (keeps cursor-attached stamp surgical & chainable!)
     total_target_channels = len(target_channels_raw)
+    total_channels_in_group = len(chosen_group)
     target_channels_raw = target_channels_raw[:1]
 
     src_ordered = _order_channel_refs(source_ch, fp_meta)
     src_anchor = src_ordered[0]
-    sax, say = fp_meta[src_anchor]["x_mm"], fp_meta[src_anchor]["y_mm"]
+    sm_anchor = fp_meta[src_anchor]
+    sax, say = sm_anchor["x_mm"], sm_anchor["y_mm"]
+    sarot = sm_anchor["rotation_deg"]
+    salayer = sm_anchor["layer"]
 
     # Collective bounding box of source channel
     sc_x0 = min(fp_meta[r]["bbox"][0] for r in src_ordered)
@@ -893,14 +1136,15 @@ def _detect_channel_replication(
     cw = max(sc_x1 - sc_x0, 2.0)
     ch_h = max(sc_y1 - sc_y0, 2.0)
 
-    # Extract relative internal source copper segments for ghost preview
+    # Extract relative internal source copper segments & vias for fast affine cloning on stamp!
     src_nets: set[str] = set()
     for r in src_ordered:
         src_nets |= fp_meta[r]["nets"]
     exp_x0, exp_y0, exp_x1, exp_y1 = sc_x0 - 2.0, sc_y0 - 2.0, sc_x1 + 2.0, sc_y1 + 2.0
     src_rel_segs: list[dict[str, Any]] = []
+    src_rel_vias: list[dict[str, Any]] = []
     for net in sorted(src_nets):
-        is_global = _is_global_power_net(net)
+        is_global = _is_shared_bus_or_rail_net(net)
         for tr in tracks_by_net.get(net, ()):
             s_in = exp_x0 <= tr["sx"] <= exp_x1 and exp_y0 <= tr["sy"] <= exp_y1
             e_in = exp_x0 <= tr["ex"] <= exp_x1 and exp_y0 <= tr["ey"] <= exp_y1
@@ -909,14 +1153,26 @@ def _detect_channel_replication(
             src_rel_segs.append(
                 {
                     "src_net": net,
-                    "rx1": tr["sx"] - sax,
-                    "ry1": tr["sy"] - say,
-                    "rx2": tr["ex"] - sax,
-                    "ry2": tr["ey"] - say,
+                    "rx1": round(tr["sx"] - sax, 4),
+                    "ry1": round(tr["sy"] - say, 4),
+                    "rx2": round(tr["ex"] - sax, 4),
+                    "ry2": round(tr["ey"] - say, 4),
                     "layer": tr["layer"],
                     "width_mm": tr["width_mm"],
                 }
             )
+        for v in vias_by_net_full.get(net, ()):
+            vx, vy = v["x_mm"], v["y_mm"]
+            if exp_x0 <= vx <= exp_x1 and exp_y0 <= vy <= exp_y1:
+                src_rel_vias.append(
+                    {
+                        "src_net": net,
+                        "rx": round(vx - sax, 4),
+                        "ry": round(vy - say, 4),
+                        "diameter_mm": v["diameter_mm"],
+                        "drill_mm": v["drill_mm"],
+                    }
+                )
 
     # Fixed obstacles: all placed on-board footprints NOT belonging to target sibling channels
     all_target_refs = {r for tch in target_channels_raw for r in tch}
@@ -930,11 +1186,21 @@ def _detect_channel_replication(
     pitch_x = cw + 1.5
     pitch_y = ch_h + 1.5
 
-    def _offset_valid(dx: float, dy: float) -> bool:
+    def _offset_valid(dx: float, dy: float, rot_delta_deg: float = 0.0) -> bool:
+        rad = math.radians(-rot_delta_deg)
+        cr, sr = math.cos(rad), math.sin(rad)
         for sref in src_ordered:
             sm = fp_meta[sref]
-            b = sm["bbox"]
-            cand_bb = (b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy)
+            ox = sm["x_mm"] - sax
+            oy = sm["y_mm"] - say
+            rx = ox * cr - oy * sr
+            ry = ox * sr + oy * cr
+            cx_n = sax + dx + rx
+            cy_n = say + dy + ry
+            bw, bh = sm["bbox_w"], sm["bbox_h"]
+            if abs(rot_delta_deg % 180.0 - 90.0) < 15.0:
+                bw, bh = bh, bw
+            cand_bb = (cx_n - bw * 0.5, cy_n - bh * 0.5, cx_n + bw * 0.5, cy_n + bh * 0.5)
             if not _pose_is_clear(
                 cand_bb,
                 sm["sides"],
@@ -948,7 +1214,7 @@ def _detect_channel_replication(
         return True
 
     # Generate deterministic candidate stacking offsets inside Edge.Cuts
-    def _find_best_offset(tgt_anchor_ref: str, preferred_axis: str | None) -> tuple[float, float] | None:
+    def _find_best_offset(tgt_anchor_ref: str, preferred_axis: str | None) -> tuple[float, float, float] | None:
         candidates: list[tuple[float, float]] = []
         seen_off: set[tuple[int, int]] = set()
 
@@ -959,13 +1225,18 @@ def _detect_channel_replication(
                 candidates.append((round(dx, 3), round(dy, 3)))
 
         # If target anchor is already placed on-board (e.g. a locked edge connector J4),
-        # lock the replication offset directly onto its existing position if valid!
+        # snap directly onto its existing position & relative rotation delta!
         tam = fp_meta[tgt_anchor_ref]
         if not tam["is_offboard"]:
             exact_dx = round(tam["x_mm"] - sax, 3)
             exact_dy = round(tam["y_mm"] - say, 3)
-            if (abs(exact_dx) > 0.2 or abs(exact_dy) > 0.2) and _offset_valid(exact_dx, exact_dy):
-                return (exact_dx, exact_dy)
+            delta_rot = round((tam["rotation_deg"] - sarot) % 360.0, 2)
+            if (abs(exact_dx) > 0.2 or abs(exact_dy) > 0.2):
+                if _offset_valid(exact_dx, exact_dy, delta_rot):
+                    return (exact_dx, exact_dy, delta_rot)
+                # Even if tight on edge, locked anchor still defines exact snap offset for cursor carry!
+                if tam["locked"] or explicit_duplicate:
+                    return (exact_dx, exact_dy, delta_rot)
             if tam["locked"]:
                 return None
 
@@ -998,7 +1269,7 @@ def _detect_channel_replication(
 
         best: tuple[float, tuple[float, float]] | None = None
         for dx, dy in candidates:
-            if not _offset_valid(dx, dy):
+            if not _offset_valid(dx, dy, 0.0):
                 continue
             dist = math.hypot(dx, dy)
             aligned_x = abs(dy) < 0.05
@@ -1010,44 +1281,82 @@ def _detect_channel_replication(
                 axis_bonus -= 2.0
             elif preferred_axis == "y" and aligned_y:
                 axis_bonus -= 2.0
-            # Mild preference for +X / +Y progression
             if dx > 0 or dy > 0:
                 axis_bonus -= 0.25
             score = dist + axis_bonus
             if best is None or score < best[0]:
                 best = (score, (dx, dy))
-        return best[1] if best is not None else None
+        return (best[1][0], best[1][1], 0.0) if best is not None else None
 
     moves: list[dict[str, Any]] = []
     routes: list[dict[str, Any]] = []
     channel_plan_targets: list[dict[str, Any]] = []
+    snap_anchors: list[dict[str, Any]] = []
+    anchor_pose: dict[str, Any] | None = None
     preferred_axis: str | None = None
+    target_ch_idx = 2
 
     for raw_tch in target_channels_raw:
         tgt_ordered = _map_channel_1to1(src_ordered, raw_tch, fp_meta)
         if not tgt_ordered:
             continue
+        try:
+            target_ch_idx = chosen_group.index(raw_tch) + 1
+        except ValueError:
+            target_ch_idx = 2
         off = _find_best_offset(tgt_ordered[0], preferred_axis)
         if off is None:
             continue
-        dx, dy = off
+        dx, dy, delta_rot = off
         if preferred_axis is None:
             if abs(dy) < 0.05:
                 preferred_axis = "x"
             elif abs(dx) < 0.05:
                 preferred_axis = "y"
 
+        rad_d = math.radians(-delta_rot)
+        cos_d, sin_d = math.cos(rad_d), math.sin(rad_d)
         src_to_tgt_net, swapped_tgt_refs = _build_channel_net_map_and_swaps(src_ordered, tgt_ordered, fp_meta)
+
+        # Record locked/on-board target anchor for magnetic snap-to-anchor in cursor carry!
+        tgt_anchor_ref = tgt_ordered[0]
+        tam = fp_meta[tgt_anchor_ref]
+        if not tam["is_offboard"]:
+            snap_anchors.append(
+                {
+                    "ref": tgt_anchor_ref,
+                    "x_mm": round(tam["x_mm"], 3),
+                    "y_mm": round(tam["y_mm"], 3),
+                    "rotation_deg": round(tam["rotation_deg"], 2),
+                    "delta_rot_deg": round((tam["rotation_deg"] - sarot) % 360.0, 2),
+                    "locked": bool(tam["locked"]),
+                }
+            )
+        anchor_pose = {
+            "ref": tgt_anchor_ref,
+            "x_mm": round(sax + dx, 3),
+            "y_mm": round(say + dy, 3),
+            "rotation_deg": round((sarot + delta_rot) % 360.0, 2),
+            "layer": salayer,
+            "pinned": bool(not tam["is_offboard"]),
+        }
+
         for sref, tref in zip(src_ordered, tgt_ordered):
             sm = fp_meta[sref]
             tm = fp_meta[tref]
-            tx = round(sm["x_mm"] + dx, 3)
-            ty = round(sm["y_mm"] + dy, 3)
-            trot = round((sm["rotation_deg"] + (180.0 if tref in swapped_tgt_refs else 0.0)) % 360.0, 2)
-            sb = sm["bbox"]
-            placed_bb = (sb[0] + dx, sb[1] + dy, sb[2] + dx, sb[3] + dy)
+            ox = sm["x_mm"] - sax
+            oy = sm["y_mm"] - say
+            rx = ox * cos_d - oy * sin_d
+            ry = ox * sin_d + oy * cos_d
+            tx = round(sax + dx + rx, 3)
+            ty = round(say + dy + ry, 3)
+            trot = round((sm["rotation_deg"] + delta_rot + (180.0 if tref in swapped_tgt_refs else 0.0)) % 360.0, 2)
+            bw, bh = sm["bbox_w"], sm["bbox_h"]
+            if abs(delta_rot % 180.0 - 90.0) < 15.0:
+                bw, bh = bh, bw
+            placed_bb = (tx - bw * 0.5, ty - bh * 0.5, tx + bw * 0.5, ty + bh * 0.5)
             occupied.append((placed_bb[0], placed_bb[1], placed_bb[2], placed_bb[3], set(sm["sides"])))
-            # Skip redundant move if target part is already at this exact pose (e.g. locked edge connector J4)
+            # Keep already-placed/locked anchor pinned at its exact board pose (don't drag J4 off edge!)
             if (
                 not tm["is_offboard"]
                 and math.hypot(tx - tm["x_mm"], ty - tm["y_mm"]) <= 0.05
@@ -1060,22 +1369,27 @@ def _detect_channel_replication(
                     "x_mm": tx,
                     "y_mm": ty,
                     "rotation_deg": trot,
-                    "bbox_w": round(placed_bb[2] - placed_bb[0], 3),
-                    "bbox_h": round(placed_bb[3] - placed_bb[1], 3),
+                    "layer": sm["layer"],
+                    "bbox_w": round(bw, 3),
+                    "bbox_h": round(bh, 3),
                 }
             )
 
         for seg in src_rel_segs:
-            tnet = src_to_tgt_net.get(seg["src_net"], seg["src_net"] if _is_global_power_net(seg["src_net"]) else "")
+            tnet = src_to_tgt_net.get(seg["src_net"], seg["src_net"] if _is_shared_bus_or_rail_net(seg["src_net"]) else "")
             if not tnet:
                 continue
+            r1x = seg["rx1"] * cos_d - seg["ry1"] * sin_d
+            r1y = seg["rx1"] * sin_d + seg["ry1"] * cos_d
+            r2x = seg["rx2"] * cos_d - seg["ry2"] * sin_d
+            r2y = seg["rx2"] * sin_d + seg["ry2"] * cos_d
             routes.append(
                 {
                     "net": tnet,
-                    "x1": round(sax + dx + seg["rx1"], 3),
-                    "y1": round(say + dy + seg["ry1"], 3),
-                    "x2": round(sax + dx + seg["rx2"], 3),
-                    "y2": round(say + dy + seg["ry2"], 3),
+                    "x1": round(sax + dx + r1x, 3),
+                    "y1": round(say + dy + r1y, 3),
+                    "x2": round(sax + dx + r2x, 3),
+                    "y2": round(say + dy + r2y, 3),
                     "layer": seg["layer"],
                     "width_mm": seg["width_mm"],
                 }
@@ -1085,24 +1399,30 @@ def _detect_channel_replication(
             {
                 "source_refs": list(src_ordered),
                 "target_refs": list(tgt_ordered),
+                "target_key": list(_ch_key(raw_tch)),
                 "anchor_offset_mm": [round(dx, 3), round(dy, 3)],
+                "delta_rot_deg": round(delta_rot, 2),
+                "src_to_tgt_net": dict(src_to_tgt_net),
             }
         )
 
     if not moves:
         return None
 
-    n_sib = len(channel_plan_targets)
-    sib_word = "sibling channel" if n_sib == 1 else "sibling channels"
-    src_preview = ", ".join(src_ordered[:5])
-    if len(src_ordered) > 5:
-        src_preview += f", +{len(src_ordered) - 5}"
-    summary = f"Replicate Ch {source_ch_idx} ({src_preview}) → {n_sib} {sib_word} ({len(moves)} parts)"
+    rem_after = max(0, total_target_channels - 1)
+    src_preview = ", ".join(src_ordered[:4])
+    if len(src_ordered) > 4:
+        src_preview += f", +{len(src_ordered) - 4}"
+    tgt_anchor_lbl = channel_plan_targets[0]["target_refs"][0] if channel_plan_targets else ""
+    summary = (
+        f"Stamp Ch {target_ch_idx}/{total_channels_in_group} ({tgt_anchor_lbl or len(moves)} · "
+        f"{len(moves)} parts from {src_preview})"
+    )
     target_refs_all = [m["ref"] for m in moves]
 
     return {
         "kind": "channel_replication",
-        "title": "Channel Replication",
+        "title": "Channel Duplicate",
         "summary": summary,
         "anchor_ref": src_anchor,
         "anchor_xy": (sax, say),
@@ -1112,9 +1432,22 @@ def _detect_channel_replication(
         "local_nets": sorted({r["net"] for r in routes if not is_gnd_net(r["net"])}),
         "channel_plan": {
             "source_refs": list(src_ordered),
+            "src_anchor_xy": [round(sax, 3), round(say, 3)],
+            "src_anchor_rot": round(sarot, 2),
+            "src_anchor_layer": salayer,
+            "src_rel_segs": src_rel_segs,
+            "src_rel_vias": src_rel_vias,
             "target_channels": channel_plan_targets,
-            "remaining_channels": max(0, total_target_channels - 1),
+            "remaining_channels": rem_after,
+            "channel_index": target_ch_idx,
+            "total_channels": total_channels_in_group,
+            "stamped_keys": [list(k) for k in excluded_keys],
         },
+        "snap_anchors": snap_anchors,
+        "anchor_pose": anchor_pose,
+        "remaining_channels": rem_after,
+        "channel_index": target_ch_idx,
+        "total_channels": total_channels_in_group,
         "cursor_attach": True,
         "dismissal_key": _make_dismissal_key("channel_replication", target_refs_all, (sax, say)),
     }
@@ -3337,6 +3670,18 @@ def _suggestion_public_payload(s: dict[str, Any], elapsed_ms: float) -> dict[str
         payload["archetype"] = s["archetype"]
     if s.get("cursor_attach"):
         payload["cursor_attach"] = True
+    if s.get("snap_anchors"):
+        payload["snap_anchors"] = list(s["snap_anchors"])
+    if s.get("anchor_pose"):
+        payload["anchor_pose"] = dict(s["anchor_pose"])
+    if s.get("remaining_channels") is not None:
+        payload["remaining_channels"] = int(s["remaining_channels"])
+    if s.get("channel_index") is not None:
+        payload["channel_index"] = int(s["channel_index"])
+    if s.get("total_channels") is not None:
+        payload["total_channels"] = int(s["total_channels"])
+    if s.get("has_channel_duplicate"):
+        payload["has_channel_duplicate"] = True
     if s.get("broken_nets"):
         payload["broken_nets"] = list(s["broken_nets"])
     if c_cnt > 0:
@@ -3438,12 +3783,28 @@ def predict_ghost_suggestion(
         break
 
     if chosen is None:
-        if draw_overlay and (_GHOST_ITEM_IDS or _GHOST_ITEMS_BY_BOARD.get(id(board))):
-            clear_ghost_overlay(board=board)
-        return {
-            "has_suggestion": False,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+        # Even when normal Tab has no placement/route suggestion (e.g. channel is already placed & routed,
+        # or user selected a part of a repeatable channel), check if explicit Duplicate (Space+D) is available!
+        dup_probe = _detect_channel_replication(snap, resolved_refs, explicit_duplicate=True)
+        if dup_probe is not None and dup_probe.get("moves"):
+            chosen = dup_probe
+        else:
+            if draw_overlay and (_GHOST_ITEM_IDS or _GHOST_ITEMS_BY_BOARD.get(id(board))):
+                clear_ghost_overlay(board=board)
+            return {
+                "has_suggestion": False,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    if chosen.get("kind") != "channel_replication":
+        try:
+            dup_hint = _detect_channel_replication(snap, resolved_refs, explicit_duplicate=True)
+            if dup_hint is not None and dup_hint.get("moves"):
+                chosen["has_channel_duplicate"] = True
+        except Exception:
+            pass
+    else:
+        chosen["has_channel_duplicate"] = True
 
     sid = uuid.uuid4().hex[:10]
     chosen["suggestion_id"] = sid
@@ -3821,12 +4182,12 @@ def duplicate_tab_suggestion(
         return {
             "ok": True,
             "stage": "noop",
-            "message": "Select a placed channel component to duplicate (Tab+D)",
+            "message": "Select any part in a placed channel to duplicate (Space+D)",
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
     snap = _extract_board_snapshot(board)
-    cand = _detect_channel_replication(snap, resolved_refs)
+    cand = _detect_channel_replication(snap, resolved_refs, explicit_duplicate=True)
     if cand is None or not cand.get("moves"):
         lbl = ", ".join(resolved_refs[:3])
         return {
@@ -3876,6 +4237,13 @@ def preview_tab_suggestion(
             "summary": suggestion["summary"],
             "anchor_ref": suggestion["anchor_ref"],
             "parts": list(suggestion.get("parts") or []),
+            "moves": list(suggestion.get("moves") or []),
+            "cursor_attach": bool(suggestion.get("cursor_attach", False)),
+            **({"snap_anchors": list(suggestion["snap_anchors"])} if suggestion.get("snap_anchors") else {}),
+            **({"anchor_pose": dict(suggestion["anchor_pose"])} if suggestion.get("anchor_pose") else {}),
+            **({"remaining_channels": int(suggestion["remaining_channels"])} if suggestion.get("remaining_channels") is not None else {}),
+            **({"channel_index": int(suggestion["channel_index"])} if suggestion.get("channel_index") is not None else {}),
+            **({"total_channels": int(suggestion["total_channels"])} if suggestion.get("total_channels") is not None else {}),
             "local_nets": list(suggestion.get("local_nets") or []),
             "moved": len(suggestion.get("moves") or []),
             **({
@@ -3926,6 +4294,11 @@ def preview_tab_suggestion(
         "parts": list(suggestion.get("parts") or []),
         "moves": list(moves),
         "cursor_attach": bool(suggestion.get("cursor_attach", False)),
+        **({"snap_anchors": list(suggestion["snap_anchors"])} if suggestion.get("snap_anchors") else {}),
+        **({"anchor_pose": dict(suggestion["anchor_pose"])} if suggestion.get("anchor_pose") else {}),
+        **({"remaining_channels": int(suggestion["remaining_channels"])} if suggestion.get("remaining_channels") is not None else {}),
+        **({"channel_index": int(suggestion["channel_index"])} if suggestion.get("channel_index") is not None else {}),
+        **({"total_channels": int(suggestion["total_channels"])} if suggestion.get("total_channels") is not None else {}),
         "local_nets": list(suggestion.get("local_nets") or []),
         "moved": moved_count,
         **({
@@ -5018,13 +5391,200 @@ def cycle_tab_candidate(
     return prev
 
 
+def _clone_channel_copper_transformed(
+    board: Any,
+    suggestion: dict[str, Any],
+) -> tuple[int, int, list[str]]:
+    """Fast (<50ms) affine copper cloner for stamped channel duplicates.
+
+    Fits the exact rigid 2D transform (translation + rotation + optional mirror/layer-flip)
+    directly from the committed source -> target footprint coordinates, then clones every
+    mapped internal source track segment & via with a foreign-copper clearance guard.
+    """
+    plan = suggestion.get("channel_plan") or {}
+    targets = plan.get("target_channels") or []
+    src_rel_segs = list(plan.get("src_rel_segs") or [])
+    src_rel_vias = list(plan.get("src_rel_vias") or [])
+    if not targets or (not src_rel_segs and not src_rel_vias):
+        return 0, 0, []
+
+    tgt_info = targets[0]
+    src_refs = list(tgt_info.get("source_refs") or [])
+    tgt_refs = list(tgt_info.get("target_refs") or [])
+    src_to_tgt_net = dict(tgt_info.get("src_to_tgt_net") or {})
+    if not src_refs or len(src_refs) != len(tgt_refs):
+        return 0, 0, []
+
+    by_ref = fp_by_ref(board)
+    s0_fp = by_ref.get(src_refs[0])
+    t0_fp = by_ref.get(tgt_refs[0])
+    if s0_fp is None or t0_fp is None:
+        return 0, 0, []
+
+    sax, say = float(to_mm(s0_fp.position.x)), float(to_mm(s0_fp.position.y))
+    tax, tay = float(to_mm(t0_fp.position.x)), float(to_mm(t0_fp.position.y))
+    s_layer = "B.Cu" if int(getattr(s0_fp, "layer", BoardLayer.BL_F_Cu)) == int(BoardLayer.BL_B_Cu) else "F.Cu"
+    t_layer = "B.Cu" if int(getattr(t0_fp, "layer", BoardLayer.BL_F_Cu)) == int(BoardLayer.BL_B_Cu) else "F.Cu"
+    flipped = t_layer != s_layer
+
+    # Fit exact (mirror_x, mirror_y, cos_t, sin_t) from source -> committed target footprint positions
+    pairs_xy: list[tuple[float, float, float, float]] = []
+    for sref, tref in zip(src_refs[1:], tgt_refs[1:]):
+        sfp, tfp = by_ref.get(sref), by_ref.get(tref)
+        if sfp is None or tfp is None:
+            continue
+        ux = float(to_mm(sfp.position.x)) - sax
+        uy = float(to_mm(sfp.position.y)) - say
+        vx = float(to_mm(tfp.position.x)) - tax
+        vy = float(to_mm(tfp.position.y)) - tay
+        if math.hypot(ux, uy) > 0.2 and math.hypot(vx, vy) > 0.2:
+            pairs_xy.append((ux, uy, vx, vy))
+
+    # Default rigid parameters from anchor orientation delta
+    sarot = float(getattr(getattr(s0_fp, "orientation", None), "degrees", 0.0) or 0.0) % 360.0
+    tarot = float(getattr(getattr(t0_fp, "orientation", None), "degrees", 0.0) or 0.0) % 360.0
+    d_rad = math.radians(-((tarot - sarot) % 360.0))
+    best_cfg = (1.0, 1.0, math.cos(d_rad), math.sin(d_rad))
+
+    if pairs_xy:
+        # Use longest lever arm to compute angle for candidate mirror axes and pick lowest residual!
+        far = max(pairs_xy, key=lambda p: p[0] * p[0] + p[1] * p[1])
+        mirror_modes = [(-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] if flipped else [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0)]
+        best_err = 1e9
+        for mx, my in mirror_modes:
+            umx, umy = far[0] * mx, far[1] * my
+            theta = math.atan2(umx * far[3] - umy * far[2], umx * far[2] + umy * far[3])
+            ct, st = math.cos(theta), math.sin(theta)
+            err = 0.0
+            for ux, uy, vx, vy in pairs_xy:
+                px = (ux * mx) * ct - (uy * my) * st
+                py = (ux * mx) * st + (uy * my) * ct
+                err += math.hypot(px - vx, py - vy)
+            if err < best_err:
+                best_err = err
+                best_cfg = (mx, my, ct, st)
+                if err < 0.08:
+                    break
+
+    mx, my, ct, st = best_cfg
+
+    def _xform(rx: float, ry: float) -> tuple[float, float]:
+        x_m, y_m = rx * mx, ry * my
+        return (round(tax + x_m * ct - y_m * st, 3), round(tay + x_m * st + y_m * ct, 3))
+
+    def _flip_lyr(lyr: str) -> str:
+        if not flipped:
+            return lyr
+        if lyr == "F.Cu":
+            return "B.Cu"
+        if lyr == "B.Cu":
+            return "F.Cu"
+        return lyr
+
+    # Collect existing tracks on board for foreign-copper collision guard
+    existing_tracks: list[tuple[str, str, float, float, float, float, float]] = []
+    try:
+        for tr in (board.get_tracks() or []):
+            t_net = str(getattr(getattr(tr, "net", None), "name", "") or "").strip()
+            t_lid = int(getattr(tr, "layer", BoardLayer.BL_F_Cu))
+            t_lname = "B.Cu" if t_lid == int(BoardLayer.BL_B_Cu) else "F.Cu"
+            tw = float(to_mm(tr.width)) if getattr(tr, "width", None) else 0.25
+            existing_tracks.append(
+                (
+                    t_net,
+                    t_lname,
+                    float(to_mm(tr.start.x)),
+                    float(to_mm(tr.start.y)),
+                    float(to_mm(tr.end.x)),
+                    float(to_mm(tr.end.y)),
+                    tw,
+                )
+            )
+    except Exception:
+        pass
+
+    def _seg_conflicts_foreign(net: str, lyr: str, x1: float, y1: float, x2: float, y2: float, w: float) -> bool:
+        for e_net, e_lyr, sx, sy, ex, ey, ew in existing_tracks:
+            if e_lyr != lyr or e_net == net:
+                continue
+            min_d = 0.5 * (w + ew) + 0.14
+            if max(x1, x2) + min_d < min(sx, ex) or min(x1, x2) - min_d > max(sx, ex):
+                continue
+            if max(y1, y2) + min_d < min(sy, ey) or min(y1, y2) - min_d > max(sy, ey):
+                continue
+            if _segments_distance(x1, y1, x2, y2, sx, sy, ex, ey) < min_d:
+                return True
+        return False
+
+    from kipy.board_types import Track, Via
+
+    nets_by_name = {n.name: n for n in (board.get_nets() or []) if n and n.name}
+    to_create: list[Any] = []
+    tr_cnt = 0
+    via_cnt = 0
+    routed_nets: set[str] = set()
+
+    for seg in src_rel_segs:
+        snet = str(seg.get("src_net") or "")
+        tnet = src_to_tgt_net.get(snet, snet if _is_shared_bus_or_rail_net(snet) else "")
+        nobj = nets_by_name.get(tnet)
+        if nobj is None:
+            continue
+        x1, y1 = _xform(float(seg["rx1"]), float(seg["ry1"]))
+        x2, y2 = _xform(float(seg["rx2"]), float(seg["ry2"]))
+        if math.hypot(x2 - x1, y2 - y1) < 0.02:
+            continue
+        lyr = _flip_lyr(str(seg.get("layer") or "F.Cu"))
+        w = float(seg.get("width_mm") or 0.25)
+        if _seg_conflicts_foreign(tnet, lyr, x1, y1, x2, y2, w):
+            continue
+        t = Track()
+        t.net = nobj
+        t.layer = int(BoardLayer.BL_B_Cu) if lyr == "B.Cu" else int(BoardLayer.BL_F_Cu)
+        t.width = from_mm(w)
+        t.start = Vector2.from_xy_mm(x1, y1)
+        t.end = Vector2.from_xy_mm(x2, y2)
+        to_create.append(t)
+        tr_cnt += 1
+        routed_nets.add(tnet)
+
+    for v in src_rel_vias:
+        snet = str(v.get("src_net") or "")
+        tnet = src_to_tgt_net.get(snet, snet if _is_shared_bus_or_rail_net(snet) else "")
+        nobj = nets_by_name.get(tnet)
+        if nobj is None:
+            continue
+        vx, vy = _xform(float(v["rx"]), float(v["ry"]))
+        vo = Via()
+        vo.net = nobj
+        vo.position = Vector2.from_xy_mm(vx, vy)
+        vo.diameter = from_mm(float(v.get("diameter_mm") or 0.7))
+        vo.drill_diameter = from_mm(float(v.get("drill_mm") or 0.3))
+        to_create.append(vo)
+        via_cnt += 1
+        routed_nets.add(tnet)
+
+    if to_create:
+        with live_commit(board, f"KiCad Pilot Stamp Route: {suggestion.get('summary', 'channel')}"):
+            board.create_items(to_create)
+        if hasattr(board, "_invalidate"):
+            board._invalidate()
+
+    return tr_cnt, via_cnt, sorted(routed_nets)
+
+
 def commit_tab_preview(
     suggestion_id: str | None = None,
     board: Any = None,
     data_dir: Path | None = None,
     final_poses: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Enter / Left-Click behavior: accept & commit whichever Placement, Duplicate, Heal, or Route candidate is previewed!"""
+    """Enter / Left-Click behavior: accept & commit whichever Placement, Duplicate, Heal, or Route candidate is previewed!
+
+    For `channel_replication` previews:
+    - Stamps the carried channel at `final_poses`, immediately clones its transformed internal
+      routing/vias, and auto-chains the NEXT unplaced sibling channel straight onto the cursor!
+    """
     from tools.style_profile import record_candidate_choice
 
     t0 = time.perf_counter()
@@ -5088,7 +5648,90 @@ def commit_tab_preview(
         res["action"] = "commit_route"
         return res
 
-    # Placement or Duplicate preview -> commit footprints & record placement Pareto preference!
+    # Channel Duplication Stamp-and-Chain:
+    # 1) Commit exact carried/snapped/rotated/flipped footprint poses
+    # 2) Immediately clone transformed source copper tracks & vias
+    # 3) Auto-load the NEXT unplaced sibling channel onto the cursor until all siblings are stamped!
+    if suggestion.get("kind") == "channel_replication":
+        plan = dict(suggestion.get("channel_plan") or {})
+        src_refs = list(plan.get("source_refs") or [])
+        stamped_keys: set[tuple[str, ...]] = {tuple(k) for k in (plan.get("stamped_keys") or []) if k}
+        for tc in (plan.get("target_channels") or []):
+            tk = tc.get("target_key") or sorted(tc.get("target_refs") or [])
+            if tk:
+                stamped_keys.add(tuple(sorted(str(x) for x in tk)))
+
+        place_res = place_tab_suggestion(suggestion_id=sid, board=board, final_poses=final_poses)
+        if not place_res.get("ok"):
+            return place_res
+
+        # Clear active suggestion entry for this stamped channel before cloning & chaining
+        _ACTIVE_GHOST.pop(sid, None)
+        tr_cnt, via_cnt, cloned_nets = _clone_channel_copper_transformed(board, suggestion)
+        placed_n = int(place_res.get("moved") or len(place_res.get("parts") or []))
+        stamped_summary = (
+            f"Stamped {placed_n} parts + {tr_cnt} tracks"
+            if tr_cnt > 0
+            else f"Stamped {placed_n} parts"
+        )
+
+        # Auto-chain next unplaced sibling channel onto cursor!
+        next_cand = None
+        if src_refs:
+            try:
+                next_snap = _extract_board_snapshot(board)
+                next_cand = _detect_channel_replication(
+                    next_snap,
+                    src_refs,
+                    explicit_duplicate=True,
+                    exclude_target_keys=stamped_keys,
+                )
+            except Exception:
+                next_cand = None
+
+        if next_cand is not None and next_cand.get("moves"):
+            next_sid = uuid.uuid4().hex[:10]
+            next_cand["suggestion_id"] = next_sid
+            next_cand["selection_key"] = tuple(sorted(set(src_refs)))
+            next_cand["stage"] = "ready"
+            _store_active_ghost(next_sid, next_cand)
+            next_prev = preview_tab_suggestion(suggestion_id=next_sid, board=board)
+            next_prev["action"] = "stamp_and_chain"
+            next_prev["stamped_summary"] = stamped_summary
+            next_prev["stamped_parts"] = list(place_res.get("parts") or [])
+            next_prev["tracks_created"] = tr_cnt
+            next_prev["vias_created"] = via_cnt
+            next_prev["routed_nets"] = cloned_nets
+            next_prev["routed"] = len(cloned_nets)
+            next_prev["toast_message"] = (
+                f"{stamped_summary} — carrying next channel "
+                f"({int(next_cand.get('remaining_channels') or 0) + 1} left, Esc to finish)"
+            )
+            next_prev["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            return next_prev
+
+        return {
+            "ok": True,
+            "action": "stamp_complete",
+            "stage": "done",
+            "suggestion_id": sid,
+            "kind": "channel_replication",
+            "summary": suggestion["summary"],
+            "stamped_summary": stamped_summary,
+            "toast_message": f"{stamped_summary} — all sibling channels stamped",
+            "anchor_ref": suggestion["anchor_ref"],
+            "parts": list(place_res.get("parts") or []),
+            "refs": list(place_res.get("parts") or []),
+            "moved": placed_n,
+            "routed": len(cloned_nets),
+            "routed_nets": cloned_nets,
+            "tracks_created": tr_cnt,
+            "vias_created": via_cnt,
+            "remaining_channels": 0,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    # Placement preview -> commit footprints & record placement Pareto preference!
     chosen_mode = str(suggestion.get("candidate_mode") or "")
     visited = list(suggestion.get("visited_placement_modes") or [])
     if chosen_mode and len(visited) > 1:
@@ -5182,7 +5825,7 @@ def place_tab_suggestion(
     suggestion["stage"] = next_stage
     if next_stage == "done":
         _ACTIVE_GHOST.pop(sid, None)
-    else:
+    elif suggestion.get("kind") != "channel_replication":
         # Immediately pre-compute Planar / Direct / Aggressive routes in background while user prepares Shift+Tab!
         _start_route_precompute_async(suggestion, board, board_was_explicit)
 

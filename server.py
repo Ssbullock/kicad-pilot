@@ -4566,16 +4566,7 @@ async def tab_duplicate_endpoint(request: Request) -> JSONResponse:
             while len(_tab_preview_before_snaps) > 16:
                 _tab_preview_before_snaps.pop(next(iter(_tab_preview_before_snaps)), None)
 
-        sugg_pub = {
-            "has_suggestion": True,
-            "suggestion_id": sid,
-            "stage": res.get("stage", "previewed"),
-            "kind": res.get("kind", "channel_replication"),
-            "summary": res.get("summary"),
-            "anchor_ref": res.get("anchor_ref"),
-            "parts": res.get("parts") or [],
-            "local_nets": res.get("local_nets") or [],
-        }
+        sugg_pub = _build_tab_sugg_pub(res, sid)
         _broadcast_event({"type": "tab_status", "busy": False, "action": "duplicate", "suggestion": sugg_pub})
         return JSONResponse(res)
 
@@ -4724,6 +4715,14 @@ def _build_tab_sugg_pub(res: dict[str, Any], sid: str) -> dict[str, Any]:
         "candidate_hint",
         "archetype",
         "cursor_attach",
+        "snap_anchors",
+        "anchor_pose",
+        "remaining_channels",
+        "channel_index",
+        "total_channels",
+        "has_channel_duplicate",
+        "stamped_summary",
+        "toast_message",
         "routed_nets",
         "failed_nets",
         "tracks_created",
@@ -4931,21 +4930,24 @@ async def tab_commit_endpoint(request: Request) -> JSONResponse:
             if (conversation_id and conversation_id in _conversations)
             else _ensure_active_convo()
         )
-        is_route = res.get("action") == "commit_route" or res.get("stage") == "done"
+        is_stamp = res.get("action") in ("stamp_and_chain", "stamp_complete")
+        is_route = (not is_stamp) and (res.get("action") == "commit_route" or res.get("stage") == "done")
         is_heal = res.get("kind") == "elastic_heal"
         added_changes, pub = _record_tab_changes(
             convo,
-            action_key="autoroute_nets" if is_route else "move_footprints",
-            badge="Heal" if is_heal else ("Route" if is_route else "Place"),
-            label_prefix="Elastic Heal" if is_heal else ("Tab Route" if is_route else "Tab Place"),
+            action_key="replicate_channel" if is_stamp else ("autoroute_nets" if is_route else "move_footprints"),
+            badge="Duplicate" if is_stamp else ("Heal" if is_heal else ("Route" if is_route else "Place")),
+            label_prefix="Channel Stamp" if is_stamp else ("Elastic Heal" if is_heal else ("Tab Route" if is_route else "Tab Place")),
             suggestion_id=res.get("suggestion_id") or suggestion_id,
             res=res,
             rev=rev,
         )
         sid = str(res.get("suggestion_id") or suggestion_id or "")
         next_stage = str(res.get("stage") or "done")
-        next_sugg = _build_tab_sugg_pub(res, sid) if next_stage == "placed" else None
-        _broadcast_event({"type": "tab_status", "busy": False, "action": "commit", "suggestion": next_sugg})
+        next_sugg = _build_tab_sugg_pub(res, sid) if next_stage in ("placed", "previewed") else None
+        _broadcast_event({"type": "tab_status", "busy": False, "action": res.get("action") or "commit", "suggestion": next_sugg})
+        if res.get("toast_message"):
+            _broadcast_event({"type": "tab_toast", "message": str(res["toast_message"]), "is_error": False})
         return JSONResponse(
             {
                 **res,

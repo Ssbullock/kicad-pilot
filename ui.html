@@ -2321,7 +2321,7 @@
         <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Preview / cycle candidates (Tab)"><span id="ghostAcceptLabel">Preview</span><span class="ghost-kbd">Tab</span></button>
         <button id="tabRouteBtn" type="button" class="ghost-act-btn smart" title="Route &amp; cycle routing candidates (Shift + Tab)"><span id="tabRouteLabel">Route</span><span class="ghost-kbd">Shift+Tab</span></button>
         <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart Place / Smart Route (Space + Tab or Cmd/Ctrl+.)"><span id="tabSmartLabel">Smart</span><span class="ghost-kbd">Space+Tab</span></button>
-        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" style="display:none;" title="Duplicate repeated channel"><span>Duplicate</span></button>
+        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" style="display:none;" title="Duplicate repeated channel (Space + D)"><span>Duplicate</span><span class="ghost-kbd">Space+D</span></button>
         <button id="tabStyleBtn" type="button" class="ghost-act-btn smart" title="Physics routing &amp; placement style weights"><span>Style</span></button>
       </div>
       <div id="tabStylePanel" class="tab-style-panel">
@@ -5452,6 +5452,13 @@ function renderGhostBanner() {
   }
 
   let summary = String(g.summary || g.description || g.label || 'Ready');
+  const dupBtn = document.getElementById('tabDupBtn');
+  if (dupBtn) {
+    const showDup = Boolean(g.has_channel_duplicate || g.kind === 'channel_replication')
+      && stage !== 'previewed'
+      && stage !== 'route_previewed';
+    dupBtn.style.display = showDup ? 'inline-flex' : 'none';
+  }
   if (stage === 'route_previewed') {
     el.classList.add('stage-previewed');
     if (tagEl) tagEl.textContent = cTag || (g.kind === 'elastic_heal' ? 'Heal' : 'Route');
@@ -5471,18 +5478,25 @@ function renderGhostBanner() {
     if (smartLbl) smartLbl.textContent = 'Smart Route';
   } else if (stage === 'previewed') {
     el.classList.add('stage-previewed');
-    if (tagEl) tagEl.textContent = cTag || (g.kind === 'channel_replication' ? 'Duplicate' : 'Preview');
-    summary = g.cursor_attach
-      ? `Carrying ${partsCount} ${partsCount === 1 ? 'part' : 'parts'} — Click/Enter to place · R rotate · Right-Click/Esc cancel`
+    if (tagEl) tagEl.textContent = cTag || (g.kind === 'channel_replication' ? 'Stamp' : 'Preview');
+    const isStamp = g.kind === 'channel_replication' && g.cursor_attach;
+    const remCh = Number.isFinite(Number(g.remaining_channels)) ? Number(g.remaining_channels) : null;
+    const chTag = (g.channel_index && g.total_channels) ? `Ch ${g.channel_index}/${g.total_channels} · ` : '';
+    const snapHint = (Array.isArray(g.snap_anchors) && g.snap_anchors.length)
+      ? ` (snaps to ${g.snap_anchors[0].ref})`
+      : '';
+    const remHint = (remCh !== null && remCh > 0) ? ` · +${remCh} more` : '';
+    summary = isStamp
+      ? `${chTag}${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${snapHint}${remHint} — Click/Enter stamp · R rotate · F flip · Esc cancel`
       : (partsCount
           ? `${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''}${g.candidate_hint ? ' · ' + g.candidate_hint : ''} — Enter to place · Click/Esc cancel`
           : summary);
     if (commitBtn) commitBtn.style.display = 'inline-flex';
-    if (commitLbl) commitLbl.textContent = 'Place';
+    if (commitLbl) commitLbl.textContent = isStamp ? 'Stamp' : 'Place';
     if (accBtn) { accBtn.className = 'ghost-act-btn smart'; accBtn.style.display = cCnt > 1 ? 'inline-flex' : 'none'; }
     if (accLbl) accLbl.textContent = 'Next';
     if (routeBtn) routeBtn.style.display = 'none';
-    if (smartBtn) smartBtn.style.display = 'inline-flex';
+    if (smartBtn) smartBtn.style.display = isStamp ? 'none' : 'inline-flex';
     if (smartLbl) smartLbl.textContent = 'Smart';
   } else if (stage === 'placed') {
     el.classList.add('stage-placed');
@@ -5525,6 +5539,8 @@ function syncTabStateToPlugin(g) {
           anchor_ref: g.anchor_ref || null,
           parts: Array.isArray(g.parts) ? g.parts : [],
           moves: Array.isArray(g.moves) ? g.moves : [],
+          snap_anchors: Array.isArray(g.snap_anchors) ? g.snap_anchors : [],
+          anchor_pose: g.anchor_pose || null,
           cursor_attach: Boolean(g.cursor_attach),
         })
       : 'null';
@@ -5745,7 +5761,17 @@ async function commitTabPreview() {
       state.changes = data.changes;
       renderReviewTray();
     }
-    if (data.stage === 'placed') {
+    if (data.stage === 'previewed' && data.action === 'stamp_and_chain') {
+      state.ghostSuggestion = {
+        ...data,
+        has_suggestion: true,
+        stage: 'previewed',
+        kind: 'channel_replication',
+        cursor_attach: true,
+      };
+      renderGhostBanner();
+      showHighlightToast(data.toast_message || 'Stamped channel — carrying next sibling', false);
+    } else if (data.stage === 'placed') {
       state.ghostSuggestion = { ...(g || {}), ...data, has_suggestion: true, stage: 'placed' };
       renderGhostBanner();
       showHighlightToast(`Placed ${data.moved || 0} parts — Shift+Tab to route`, false);
@@ -5754,7 +5780,7 @@ async function commitTabPreview() {
       renderGhostBanner();
       const rn = Array.isArray(data.routed_nets) ? data.routed_nets.length : (data.routed || 0);
       const tr = data.tracks_created || 0;
-      showHighlightToast(isRoute ? `Committed ${rn} ${rn === 1 ? 'net' : 'nets'} (${tr} segs)` : 'Placement committed', false);
+      showHighlightToast(data.toast_message || (isRoute ? `Committed ${rn} ${rn === 1 ? 'net' : 'nets'} (${tr} segs)` : 'Placement committed'), false);
     }
     loadBoardEntities();
   } catch (err) {
@@ -5977,10 +6003,17 @@ async function runDuplicateTab() {
       anchor_ref: data.anchor_ref || anchor,
       summary: data.summary || '',
       parts: data.parts || [],
+      moves: data.moves || [],
+      snap_anchors: data.snap_anchors || [],
+      anchor_pose: data.anchor_pose || null,
+      remaining_channels: data.remaining_channels,
+      channel_index: data.channel_index,
+      total_channels: data.total_channels,
+      cursor_attach: true,
       local_nets: data.local_nets || [],
     };
     renderGhostBanner();
-    showHighlightToast('Channel duplicate preview ready — Tab to place, Esc to cancel', false);
+    showHighlightToast('Carrying 1 channel — Click/Enter stamp · R rotate · F flip · Esc cancel', false);
   } catch (err) {
     stopTabProcessing();
     renderGhostBanner();

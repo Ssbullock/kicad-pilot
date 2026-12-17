@@ -1,8 +1,8 @@
 {
   "$schema": "https://go.kicad.org/pcm/schemas/v1",
   "name": "KiCad Pilot (AI Chat)",
-  "description": "Docked AI Chat & 100-tool engineering copilot inside KiCad PCB and Schematic editors.",
-  "description_full": "KiCad Pilot plugs Claude Code, OpenAI Codex, and Antigravity directly into KiCad 9/10 with a native docked AI Chat panel inside both PCB Editor and Schematic Editor.\n\nFeatures:\n- Cursor-style live Review Changes with 1-click Accept / Reject and atomic rollback\n- Plan Mode interactive floorplanning with User.Drawings board overlay\n- Rust A* autorouting & Dubins differential-pair routing (via prebuilt cp39-abi3 wheels — no Rust compiler needed)\n- Native soft-cost component-body avoidance, fine-pitch pad neck-down, and via-in-SMD-pad protection\n- Multi-channel placement & routing replication, decoupling/power-rail/GND-island audits, and datasheet-backed MCU pin swapping\n- Cross-platform: macOS (arm64/x64), Windows (WebView2), and Linux\n\nOn first launch after installing from PCM, KiCad Pilot automatically creates a self-contained virtual environment in ~/.kicad-pilot/.venv and installs its Python dependencies and prebuilt Rust router wheel. All chat history and rollback state are stored in ~/.kicad-pilot/ so PCM upgrades never wipe your data.",
+  "description": "Cursor-style Tab Assist, Cmd+K inline edits, docked AI Chat & 55-tool engineering copilot for KiCad 9/10.",
+  "description_full": "KiCad Pilot brings Cursor-style Tab autocomplete, Cmd+K inline edits, Stamp-and-Chain channel replication, and a 55-tool MCP engineering copilot directly into KiCad 9/10 PCB and Schematic editors.\n\nFeatures:\n- Sub-second Tab Assist: Tab cycles 3 deterministic EE-grade placements (including Bottom Layer B.Cu) + Smart placement; Shift+Tab cycles 4 routing profiles (Planar, Direct, Aggressive, Smart Route) with highlighted preview copper, atomic zero-blank swaps, and persistent per-component caching\n- Stamp-and-Chain Channel Replication (Shift+D): cursor-attached 1-channel-at-a-time carry with magnetic snap onto locked board-edge connectors, R rotate, F flip (F.Cu <-> B.Cu), and affine copper/via cloning\n- Elastic Move: surgically stitches/nudges broken trace stubs after moving a routed component while preserving existing trace geometry\n- Cmd+K inline edit bar + Physics Style Profile sliders + Cursor-style Review Changes with 1-click Accept / Reject and atomic rollback\n- Direct API (BYOK) for Gemini, Anthropic, OpenAI, and OpenRouter (no CLI required) alongside Claude Code, OpenAI Codex, and Antigravity\n- Rust A* autorouting & Dubins differential-pair routing via prebuilt cp39-abi3 wheels (no Rust compiler needed)\n- Cross-platform: macOS (arm64/x64), Windows (WebView2), and Linux\n\nOn first launch after installing from PCM, KiCad Pilot automatically creates a self-contained virtual environment in ~/.kicad-pilot/.venv and installs its Python dependencies and prebuilt Rust router wheel. All chat history and rollback state are stored in ~/.kicad-pilot/ so PCM upgrades never wipe your data.",
   "identifier": "com.github.ssbullock.kicad-pilot",
   "type": "plugin",
   "author": {
@@ -28,7 +28,7 @@
   ],
   "versions": [
     {
-      "version": "0.2.0",
+      "version": "0.3.0",
       "status": "testing",
       "kicad_version": "9.0",
       "runtime": "swig",
@@ -37,7 +37,7 @@
         "macos",
         "windows"
       ],
-      "download_url": "https://github.com/Ssbullock/kicad-pilot/releases/download/v0.2.0/kicad-pilot-0.2.0.zip",
+      "download_url": "https://github.com/Ssbullock/kicad-pilot/releases/download/v0.3.0/kicad-pilot-0.3.0.zip",
       "download_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "download_size": 0,
       "install_size": 0

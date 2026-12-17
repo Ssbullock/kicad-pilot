@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import copy
 import fnmatch
 import hashlib
 import inspect
@@ -31,6 +32,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -957,7 +959,10 @@ def reset_autoroute_caches() -> None:
     _ROUTE_CACHE["last_refill_fp"] = None
     _ROUTE_CACHE["gate"] = collections.OrderedDict()
     _ROUTE_CACHE["fail_memo"] = collections.OrderedDict()
-    _ROUTER_SESSION_CACHE.clear()
+    with _ROUTER_CACHE_LOCK:
+        _ROUTER_SESSION_CACHE.clear()
+        _PCB_DATA_CACHE.clear()
+        _PCB_SHA_CACHE.clear()
 
 
 def _iu(v: Any) -> str:
@@ -2005,8 +2010,63 @@ def _router_failed_nets(summary: dict[str, Any]) -> list[str]:
 # In-process persistent Rust RouterSession bridge (Ssbullock/KiCadRoutingTools v0.25+)
 # ---------------------------------------------------------------------------
 
+_ROUTER_CACHE_LOCK = threading.RLock()
 _ROUTER_SESSION_CACHE: collections.OrderedDict[tuple[Any, ...], Any] = collections.OrderedDict()
+_PCB_DATA_CACHE: collections.OrderedDict[str, Any] = collections.OrderedDict()
+_PCB_SHA_CACHE: collections.OrderedDict[tuple[str, int, int], str] = collections.OrderedDict()
 _ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _fast_pcb_sha256(pcb_path: Path) -> str:
+    """Stat-cached SHA-256 of a `.kicad_pcb` file so repeated profile calls never re-hash identical bytes."""
+    if not pcb_path.exists():
+        return f"missing:{pcb_path}"
+    try:
+        st = pcb_path.stat()
+        skey = (str(pcb_path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+    with _ROUTER_CACHE_LOCK:
+        cached = _PCB_SHA_CACHE.get(skey)
+        if cached is not None:
+            _PCB_SHA_CACHE.move_to_end(skey)
+            return cached
+    digest = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+    with _ROUTER_CACHE_LOCK:
+        while len(_PCB_SHA_CACHE) >= 16:
+            _PCB_SHA_CACHE.popitem(last=False)
+        _PCB_SHA_CACHE[skey] = digest
+    return digest
+
+
+def _clone_parsed_pcb_data(base_pcb: Any) -> Any:
+    """Create a fast shallow copy of parsed `PCBData` sharing immutable geometry/caches with isolated mutable copper lists."""
+    cloned = copy.copy(base_pcb)
+    if hasattr(base_pcb, "segments") and isinstance(base_pcb.segments, list):
+        cloned.segments = list(base_pcb.segments)
+    if hasattr(base_pcb, "vias") and isinstance(base_pcb.vias, list):
+        cloned.vias = list(base_pcb.vias)
+    return cloned
+
+
+def _get_or_parse_pcb_data(pcb_path: Path, pcb_sha256: str) -> Any | None:
+    """Parse `.kicad_pcb` ONCE per content SHA-256 and return a fast isolated shallow clone for `RouterSession`."""
+    with _ROUTER_CACHE_LOCK:
+        cached = _PCB_DATA_CACHE.get(pcb_sha256)
+        if cached is not None:
+            _PCB_DATA_CACHE.move_to_end(pcb_sha256)
+            return _clone_parsed_pcb_data(cached)
+    try:
+        from kicad_parser import parse_kicad_pcb  # type: ignore
+
+        parsed = parse_kicad_pcb(str(pcb_path))
+    except Exception:
+        return None
+    with _ROUTER_CACHE_LOCK:
+        while len(_PCB_DATA_CACHE) >= 3:
+            _PCB_DATA_CACHE.popitem(last=False)
+        _PCB_DATA_CACHE[pcb_sha256] = parsed
+    return _clone_parsed_pcb_data(parsed)
 
 
 def build_soft_penalty_zones_from_body_infos(
@@ -2085,11 +2145,12 @@ def _make_router_session_cache_key(
     grid_step_mm: float,
     no_via_in_smd_pad: bool,
     layer_costs: list[float] | None = None,
+    pcb_sha256: str | None = None,
 ) -> tuple[Any, ...]:
-    pcb_sha256 = hashlib.sha256(pcb_path.read_bytes()).hexdigest() if pcb_path.exists() else f"missing:{pcb_path}"
+    digest = pcb_sha256 if pcb_sha256 is not None else _fast_pcb_sha256(pcb_path)
     lc_key = tuple(round(float(x), 4) for x in layer_costs) if layer_costs is not None else None
     return (
-        pcb_sha256,
+        digest,
         round(float(track_width_mm), 4),
         round(float(clearance_mm), 4),
         round(float(via_size_mm), 4),
@@ -2160,6 +2221,7 @@ def _get_or_create_router_session(
     neckdown_radius_mm: float = 0.8,
     layer_costs: list[float] | None = None,
     reuse_session: bool = True,
+    pcb_sha256: str | None = None,
 ) -> tuple[Any, bool]:
     krt_py = str(KRT_PY_ROUTER)
     krt_rs = str(KRT_ROOT / "rust_router")
@@ -2170,6 +2232,7 @@ def _get_or_create_router_session(
     from router_session import RouterSession  # type: ignore
 
     p = Path(pcb_path).resolve()
+    digest = pcb_sha256 if pcb_sha256 is not None else _fast_pcb_sha256(p)
     cache_key = _make_router_session_cache_key(
         p,
         layers=layers,
@@ -2180,22 +2243,34 @@ def _get_or_create_router_session(
         grid_step_mm=grid_step_mm,
         no_via_in_smd_pad=no_via_in_smd_pad,
         layer_costs=layer_costs,
+        pcb_sha256=digest,
     )
-    session = _ROUTER_SESSION_CACHE.get(cache_key) if reuse_session else None
-    cache_hit = session is not None
+    with _ROUTER_CACHE_LOCK:
+        session = _ROUTER_SESSION_CACHE.get(cache_key) if reuse_session else None
+        cache_hit = session is not None
+        if cache_hit:
+            _ROUTER_SESSION_CACHE.move_to_end(cache_key)
+
     if cache_hit:
-        _ROUTER_SESSION_CACHE.move_to_end(cache_key)
-        # Reset mutable per-call configuration so earlier calls never leak penalties or widths
-        if hasattr(session, "set_soft_penalty_zones"):
-            session.set_soft_penalty_zones(soft_penalty_zones or [])
-        if hasattr(session, "net_widths") and isinstance(session.net_widths, dict):
-            session.net_widths.clear()
-            if net_widths:
-                session.net_widths.update({str(k): float(v) for k, v in net_widths.items()})
-        if hasattr(session, "neckdown_radius_mm"):
-            session.neckdown_radius_mm = float(neckdown_radius_mm)
-        if hasattr(session, "config") and hasattr(session.config, "via_cost"):
-            session.config.via_cost = int(via_cost)
+        sess_lock = getattr(session, "_kp_lock", None)
+        if sess_lock is None:
+            sess_lock = threading.RLock()
+            try:
+                session._kp_lock = sess_lock
+            except Exception:
+                pass
+        with sess_lock:
+            # Reset mutable per-call configuration so earlier calls never leak penalties or widths
+            if hasattr(session, "set_soft_penalty_zones"):
+                session.set_soft_penalty_zones(soft_penalty_zones or [])
+            if hasattr(session, "net_widths") and isinstance(session.net_widths, dict):
+                session.net_widths.clear()
+                if net_widths:
+                    session.net_widths.update({str(k): float(v) for k, v in net_widths.items()})
+            if hasattr(session, "neckdown_radius_mm"):
+                session.neckdown_radius_mm = float(neckdown_radius_mm)
+            if hasattr(session, "config") and hasattr(session.config, "via_cost"):
+                session.config.via_cost = int(via_cost)
     else:
         init_kwargs: dict[str, Any] = {
             "layers": layers,
@@ -2217,11 +2292,20 @@ def _get_or_create_router_session(
                 init_params = {}
             if "layer_costs" in init_params:
                 init_kwargs["layer_costs"] = list(layer_costs)
-        session = RouterSession.from_pcb_file(str(p), **init_kwargs)
+        parsed_pcb = _get_or_parse_pcb_data(p, digest) if reuse_session else None
+        if parsed_pcb is not None and hasattr(RouterSession, "from_pcb_data"):
+            session = RouterSession.from_pcb_data(parsed_pcb, source_path=str(p), **init_kwargs)
+        else:
+            session = RouterSession.from_pcb_file(str(p), **init_kwargs)
+        try:
+            session._kp_lock = threading.RLock()
+        except Exception:
+            pass
         if reuse_session:
-            while len(_ROUTER_SESSION_CACHE) >= 4:
-                _ROUTER_SESSION_CACHE.popitem(last=False)
-            _ROUTER_SESSION_CACHE[cache_key] = session
+            with _ROUTER_CACHE_LOCK:
+                while len(_ROUTER_SESSION_CACHE) >= 8:
+                    _ROUTER_SESSION_CACHE.popitem(last=False)
+                _ROUTER_SESSION_CACHE[cache_key] = session
     return session, cache_hit
 
 
@@ -2247,6 +2331,7 @@ def route_nets_via_session(
     layer_costs: list[float] | None = None,
     pad_subsets: dict[str, list[str]] | None = None,
     negotiate: bool = True,
+    negotiate_budget_s: float | None = None,
     stage2_soft_penalty_zones: list[dict[str, Any]] | None = None,
     stage2_retry_failed: bool = False,
     reuse_session: bool = True,
@@ -2258,6 +2343,7 @@ def route_nets_via_session(
     pad neck-down, Rust path cleanup + zombie via pruning, and frontier diagnostics.
     """
     p = Path(pcb_path).resolve()
+    digest = _fast_pcb_sha256(p) if reuse_session else None
     cache_key = (
         _make_router_session_cache_key(
             p,
@@ -2269,6 +2355,7 @@ def route_nets_via_session(
             grid_step_mm=grid_step_mm,
             no_via_in_smd_pad=no_via_in_smd_pad,
             layer_costs=layer_costs,
+            pcb_sha256=digest,
         )
         if reuse_session
         else None
@@ -2288,6 +2375,7 @@ def route_nets_via_session(
         neckdown_radius_mm=neckdown_radius_mm,
         layer_costs=layer_costs,
         reuse_session=reuse_session,
+        pcb_sha256=digest,
     )
 
     extra_rn_kwargs: dict[str, Any] = {}
@@ -2301,78 +2389,94 @@ def route_nets_via_session(
         extra_rn_kwargs["pad_subsets"] = pad_subsets
     if "negotiate" in rn_params:
         extra_rn_kwargs["negotiate"] = bool(negotiate)
+    if negotiate_budget_s is not None and "negotiate_budget_s" in rn_params:
+        extra_rn_kwargs["negotiate_budget_s"] = float(negotiate_budget_s)
 
-    pre_snap = _snapshot_session_nets(session, list(net_names)) if reuse_session else None
-    try:
-        res = session.route_nets(
-            net_names,
-            rip_existing=rip_existing,
-            net_widths=net_widths,
-            soft_penalty_zones=soft_penalty_zones or [],
-            per_net_soft_penalty_zones=per_net_soft_penalty_zones,
-            bundle_buses=bundle_buses,
-            via_cost=via_cost,
-            cleanup=cleanup,
-            neckdown=True,
-            **extra_rn_kwargs,
-        )
-        # Fast in-process Stage-2 retry inside the same RouterSession for ONLY remaining failed net(s):
-        # relaxes soft IC/passive body penalties (keeping magnetic/inductor penalties!) + negotiate=True
-        # so a single soft-penalty-blocked net resolves in ~0.2-0.5s instead of spawning route.py (9s).
-        stage1_failed = list(res.get("failed") or [])
-        if stage1_failed and (stage2_retry_failed or stage2_soft_penalty_zones is not None):
-            s2_zones = list(stage2_soft_penalty_zones) if stage2_soft_penalty_zones is not None else []
-            s2_worth_trying = (
-                len(s2_zones) < len(soft_penalty_zones or [])
-                or (not negotiate and "negotiate" in rn_params)
-                or stage2_retry_failed
+    sess_lock = getattr(session, "_kp_lock", None) or contextlib.nullcontext()
+    with sess_lock:
+        if cache_hit:
+            if hasattr(session, "set_soft_penalty_zones"):
+                session.set_soft_penalty_zones(soft_penalty_zones or [])
+            if hasattr(session, "net_widths") and isinstance(session.net_widths, dict):
+                session.net_widths.clear()
+                if net_widths:
+                    session.net_widths.update({str(k): float(v) for k, v in net_widths.items()})
+            if hasattr(session, "neckdown_radius_mm"):
+                session.neckdown_radius_mm = float(neckdown_radius_mm)
+            if hasattr(session, "config") and hasattr(session.config, "via_cost"):
+                session.config.via_cost = int(via_cost)
+        pre_snap = _snapshot_session_nets(session, list(net_names)) if reuse_session else None
+        try:
+            res = session.route_nets(
+                net_names,
+                rip_existing=rip_existing,
+                net_widths=net_widths,
+                soft_penalty_zones=soft_penalty_zones or [],
+                per_net_soft_penalty_zones=per_net_soft_penalty_zones,
+                bundle_buses=bundle_buses,
+                via_cost=via_cost,
+                cleanup=cleanup,
+                neckdown=True,
+                **extra_rn_kwargs,
             )
-            if s2_worth_trying:
-                if hasattr(session, "set_soft_penalty_zones"):
-                    session.set_soft_penalty_zones(s2_zones)
-                s2_extra = dict(extra_rn_kwargs)
-                if "negotiate" in rn_params:
-                    s2_extra["negotiate"] = True
-                res2 = session.route_nets(
-                    stage1_failed,
-                    rip_existing=False,
-                    net_widths=net_widths,
-                    soft_penalty_zones=s2_zones,
-                    per_net_soft_penalty_zones=per_net_soft_penalty_zones,
-                    bundle_buses=bundle_buses,
-                    via_cost=via_cost,
-                    cleanup=cleanup,
-                    neckdown=True,
-                    **s2_extra,
+            # Fast in-process Stage-2 retry inside the same RouterSession for ONLY remaining failed net(s):
+            # relaxes soft IC/passive body penalties (keeping magnetic/inductor penalties!) + negotiate=True
+            # so a single soft-penalty-blocked net resolves in ~0.2-0.5s instead of spawning route.py (9s).
+            stage1_failed = list(res.get("failed") or [])
+            if stage1_failed and (stage2_retry_failed or stage2_soft_penalty_zones is not None):
+                s2_zones = list(stage2_soft_penalty_zones) if stage2_soft_penalty_zones is not None else []
+                s2_worth_trying = (
+                    len(s2_zones) < len(soft_penalty_zones or [])
+                    or (not negotiate and "negotiate" in rn_params)
+                    or stage2_retry_failed
                 )
-                s1_routed = list(res.get("routed") or [])
-                s2_routed = list(res2.get("routed") or [])
-                s2_failed = list(res2.get("failed") or [])
-                s2_recovered = [n for n in s2_routed if n not in s1_routed]
-                merged_routed = list(s1_routed)
-                for rn in s2_routed:
-                    if rn not in merged_routed:
-                        merged_routed.append(rn)
-                merged_diags = dict(res.get("diagnostics") or {})
-                for rn in s2_routed:
-                    merged_diags.pop(rn, None)
-                merged_diags.update(res2.get("diagnostics") or {})
-                res = dict(res)
-                res["routed"] = merged_routed
-                res["failed"] = s2_failed
-                res["segments"] = list(res.get("segments") or []) + list(res2.get("segments") or [])
-                res["vias"] = list(res.get("vias") or []) + list(res2.get("vias") or [])
-                res["diagnostics"] = merged_diags
-                res["elapsed_ms"] = round(
-                    float(res.get("elapsed_ms") or 0.0) + float(res2.get("elapsed_ms") or 0.0), 2
-                )
-                res["ok"] = len(s2_failed) == 0
-                res["stage2_retried_nets"] = stage1_failed
-                res["stage2_recovered_nets"] = s2_recovered
-    finally:
-        if reuse_session and cache_key is not None:
-            if pre_snap is None or not _restore_session_nets(session, pre_snap):
-                _ROUTER_SESSION_CACHE.pop(cache_key, None)
+                if s2_worth_trying:
+                    if hasattr(session, "set_soft_penalty_zones"):
+                        session.set_soft_penalty_zones(s2_zones)
+                    s2_extra = dict(extra_rn_kwargs)
+                    if "negotiate" in rn_params:
+                        s2_extra["negotiate"] = True
+                    res2 = session.route_nets(
+                        stage1_failed,
+                        rip_existing=False,
+                        net_widths=net_widths,
+                        soft_penalty_zones=s2_zones,
+                        per_net_soft_penalty_zones=per_net_soft_penalty_zones,
+                        bundle_buses=bundle_buses,
+                        via_cost=via_cost,
+                        cleanup=cleanup,
+                        neckdown=True,
+                        **s2_extra,
+                    )
+                    s1_routed = list(res.get("routed") or [])
+                    s2_routed = list(res2.get("routed") or [])
+                    s2_failed = list(res2.get("failed") or [])
+                    s2_recovered = [n for n in s2_routed if n not in s1_routed]
+                    merged_routed = list(s1_routed)
+                    for rn in s2_routed:
+                        if rn not in merged_routed:
+                            merged_routed.append(rn)
+                    merged_diags = dict(res.get("diagnostics") or {})
+                    for rn in s2_routed:
+                        merged_diags.pop(rn, None)
+                    merged_diags.update(res2.get("diagnostics") or {})
+                    res = dict(res)
+                    res["routed"] = merged_routed
+                    res["failed"] = s2_failed
+                    res["segments"] = list(res.get("segments") or []) + list(res2.get("segments") or [])
+                    res["vias"] = list(res.get("vias") or []) + list(res2.get("vias") or [])
+                    res["diagnostics"] = merged_diags
+                    res["elapsed_ms"] = round(
+                        float(res.get("elapsed_ms") or 0.0) + float(res2.get("elapsed_ms") or 0.0), 2
+                    )
+                    res["ok"] = len(s2_failed) == 0
+                    res["stage2_retried_nets"] = stage1_failed
+                    res["stage2_recovered_nets"] = s2_recovered
+        finally:
+            if reuse_session and cache_key is not None:
+                if pre_snap is None or not _restore_session_nets(session, pre_snap):
+                    with _ROUTER_CACHE_LOCK:
+                        _ROUTER_SESSION_CACHE.pop(cache_key, None)
 
     res["session_cache_hit"] = cache_hit
     res["session_init_ms"] = session.init_ms
@@ -2401,6 +2505,7 @@ def route_diff_pairs_via_session(
 ) -> dict[str, Any]:
     """Route coupled differential pairs in-process via persistent `RouterSession.route_diff_pairs`."""
     p = Path(pcb_path).resolve()
+    digest = _fast_pcb_sha256(p) if reuse_session else None
     cache_key = (
         _make_router_session_cache_key(
             p,
@@ -2411,6 +2516,7 @@ def route_diff_pairs_via_session(
             via_drill_mm=via_drill_mm,
             grid_step_mm=grid_step_mm,
             no_via_in_smd_pad=no_via_in_smd_pad,
+            pcb_sha256=digest,
         )
         if reuse_session
         else None
@@ -2427,39 +2533,43 @@ def route_diff_pairs_via_session(
         soft_penalty_zones=soft_penalty_zones,
         no_via_in_smd_pad=no_via_in_smd_pad,
         reuse_session=reuse_session,
+        pcb_sha256=digest,
     )
     if not hasattr(session, "route_diff_pairs"):
         raise AttributeError("RouterSession.route_diff_pairs is not available")
 
-    dp_snap: dict[str, tuple[list[Any], list[Any]]] | None = None
-    if reuse_session and hasattr(session, "_resolve_diff_pair_specs"):
-        try:
-            member_nets: list[str] = []
-            for _base, pn, nn in session._resolve_diff_pair_specs(pairs):
-                member_nets.extend([pn, nn])
-            dp_snap = _snapshot_session_nets(session, member_nets)
-        except Exception:
-            dp_snap = None
+    sess_lock = getattr(session, "_kp_lock", None) or contextlib.nullcontext()
+    with sess_lock:
+        dp_snap: dict[str, tuple[list[Any], list[Any]]] | None = None
+        if reuse_session and hasattr(session, "_resolve_diff_pair_specs"):
+            try:
+                member_nets: list[str] = []
+                for _base, pn, nn in session._resolve_diff_pair_specs(pairs):
+                    member_nets.extend([pn, nn])
+                dp_snap = _snapshot_session_nets(session, member_nets)
+            except Exception:
+                dp_snap = None
 
-    try:
-        res = session.route_diff_pairs(
-            pairs,
-            track_width=track_width_mm,
-            diff_pair_gap=diff_pair_gap_mm,
-            clearance=clearance_mm,
-            via_size=via_size_mm,
-            via_drill=via_drill_mm,
-            via_cost=via_cost,
-            turn_cost=turn_cost,
-            same_net_pad_clearance=same_net_pad_clearance_mm,
-            rip_existing=rip_existing,
-            soft_penalty_zones=soft_penalty_zones or [],
-            per_net_soft_penalty_zones=per_net_soft_penalty_zones,
-        )
-    finally:
-        if reuse_session and cache_key is not None:
-            if dp_snap is None or not _restore_session_nets(session, dp_snap):
-                _ROUTER_SESSION_CACHE.pop(cache_key, None)
+        try:
+            res = session.route_diff_pairs(
+                pairs,
+                track_width=track_width_mm,
+                diff_pair_gap=diff_pair_gap_mm,
+                clearance=clearance_mm,
+                via_size=via_size_mm,
+                via_drill=via_drill_mm,
+                via_cost=via_cost,
+                turn_cost=turn_cost,
+                same_net_pad_clearance=same_net_pad_clearance_mm,
+                rip_existing=rip_existing,
+                soft_penalty_zones=soft_penalty_zones or [],
+                per_net_soft_penalty_zones=per_net_soft_penalty_zones,
+            )
+        finally:
+            if reuse_session and cache_key is not None:
+                if dp_snap is None or not _restore_session_nets(session, dp_snap):
+                    with _ROUTER_CACHE_LOCK:
+                        _ROUTER_SESSION_CACHE.pop(cache_key, None)
 
     res["session_cache_hit"] = cache_hit
     res["session_init_ms"] = session.init_ms

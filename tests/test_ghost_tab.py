@@ -2118,3 +2118,133 @@ def test_persistent_caches_atomic_route_swap_and_respectful_reroute(tmp_path, mo
 
     ghost_tab.dismiss_ghost_suggestion(suggestion_id=rr["suggestion_id"], board=b_rt)
     assert len(b_rt.get_tracks()) == 2  # original drawn traces restored intact!
+
+
+def test_board_route_prewarmer_warms_dirty_skips_warm_and_cancels(tmp_path, monkeypatch):
+    """Board-wide event-driven dirty-cluster pre-warmer populates _PERSISTENT_ROUTE_CACHE, skips warm clusters, and cancels cleanly."""
+    import threading
+    import time as _time
+    import tools.autoroute as autoroute_mod
+
+    b = _MockBoard(width_mm=100.0, height_mm=80.0)
+    u1, u1_bb = _make_fp("U1", "MCU", 30.0, 40.0, [("1", 2.0, 0.0, "SIG_1"), ("2", -2.0, 0.0, "GND")], w_mm=4.0, h_mm=4.0, locked=True)
+    r1, r1_bb = _make_fp("R1", "10k", 40.0, 40.0, [("1", -1.0, 0.0, "SIG_1"), ("2", 1.0, 0.0, "GND")], w_mm=2.0, h_mm=1.2)
+    b.add_fp(u1, u1_bb)
+    b.add_fp(r1, r1_bb)
+    b.get_as_string = lambda: "(kicad_pcb (version 20241229))"  # type: ignore[attr-defined]
+
+    ghost_tab.reset_ghost_state()
+    ghost_tab._PERSISTENT_ROUTE_CACHE.clear()
+
+    calls: list[dict] = []
+    done_ev = threading.Event()
+
+    def _fake_route_via_session(snap_path, net_names, **kwargs):
+        calls.append({"nets": list(net_names), "via_cost": kwargs.get("via_cost"), "layers": kwargs.get("layers")})
+        if len(calls) >= 3:
+            done_ev.set()
+        return {
+            "ok": True,
+            "routed": list(net_names),
+            "failed": [],
+            "segments": [
+                {"net": net_names[0], "layer": "F.Cu", "width_mm": 0.25, "start_mm": [32.0, 40.0], "end_mm": [39.0, 40.0]}
+            ],
+            "vias": [],
+        }
+
+    monkeypatch.setattr(autoroute_mod, "route_nets_via_session", _fake_route_via_session)
+
+    started = ghost_tab.start_board_route_prewarmer(board=b, focus_refs=["U1"], data_dir=tmp_path, min_interval_s=0.0)
+    assert started is True
+    assert done_ev.wait(timeout=3.0), f"Pre-warmer did not finish 3 modes (got {len(calls)} calls)"
+    # Give worker a moment to finish storing the 3rd cache entry
+    deadline = _time.monotonic() + 1.0
+    while _time.monotonic() < deadline:
+        rkey = ghost_tab._route_cache_key(b, {"U1", "R1"}, ["SIG_1"])
+        if len(ghost_tab._PERSISTENT_ROUTE_CACHE.get(rkey) or {}) >= 3:
+            break
+        _time.sleep(0.01)
+
+    rkey = ghost_tab._route_cache_key(b, {"U1", "R1"}, ["SIG_1"])
+    warm_bucket = ghost_tab._PERSISTENT_ROUTE_CACHE.get(rkey) or {}
+    assert set(warm_bucket.keys()) >= {"planar", "direct", "aggressive"}
+    assert len(calls) == 3
+
+    # Second trigger on unchanged board skips all warm clusters -> returns False with 0 extra calls!
+    started2 = ghost_tab.start_board_route_prewarmer(board=b, focus_refs=["U1"], data_dir=tmp_path, min_interval_s=0.0)
+    assert started2 is False
+    assert len(calls) == 3
+
+    # Generation bump cancels an in-flight pre-warmer immediately after the current call
+    ghost_tab._PERSISTENT_ROUTE_CACHE.clear()
+    cancel_calls = {"n": 0}
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    def _slow_route(snap_path, net_names, **kwargs):
+        cancel_calls["n"] += 1
+        first_entered.set()
+        release_first.wait(timeout=2.0)
+        return {"ok": True, "routed": list(net_names), "failed": [], "segments": [], "vias": []}
+
+    monkeypatch.setattr(autoroute_mod, "route_nets_via_session", _slow_route)
+    assert ghost_tab.start_board_route_prewarmer(board=b, focus_refs=["U1"], data_dir=tmp_path, min_interval_s=0.0) is True
+    assert first_entered.wait(timeout=2.0)
+    ghost_tab.cancel_board_route_prewarmer()
+    release_first.set()
+    _time.sleep(0.15)
+    assert cancel_calls["n"] == 1, f"Cancelled pre-warmer should stop after 1 call, got {cancel_calls['n']}"
+
+
+def test_autoroute_pcb_data_cache_shares_parse_across_profiles(tmp_path, monkeypatch):
+    """Creating two RouterSessions with different layers/clearances parses the .kicad_pcb file ONCE and isolates mutable lists."""
+    import sys
+    import types
+    import tools.autoroute as autoroute_mod
+
+    pcb_file = tmp_path / "board.kicad_pcb"
+    pcb_file.write_text("(kicad_pcb (version 20241229))", encoding="utf-8")
+    autoroute_mod.reset_autoroute_caches()
+
+    parse_calls = {"n": 0}
+    init_calls: list[dict] = []
+
+    class _FakePCBData:
+        def __init__(self):
+            self.segments = ["s0"]
+            self.vias = ["v0"]
+
+    class _FakeRouterSession:
+        def __init__(self, pcb_data, **kwargs):
+            self.pcb_data = pcb_data
+            self.init_ms = 5.0
+            init_calls.append(kwargs)
+
+        @classmethod
+        def from_pcb_data(cls, pcb_data, **kwargs):
+            return cls(pcb_data, **kwargs)
+
+        @classmethod
+        def from_pcb_file(cls, path, **kwargs):
+            raise AssertionError("Should use cached from_pcb_data instead of from_pcb_file")
+
+    fake_parser = types.SimpleNamespace(
+        parse_kicad_pcb=lambda p: (parse_calls.__setitem__("n", parse_calls["n"] + 1) or _FakePCBData())
+    )
+    fake_rs = types.SimpleNamespace(RouterSession=_FakeRouterSession)
+    monkeypatch.setitem(sys.modules, "kicad_parser", fake_parser)
+    monkeypatch.setitem(sys.modules, "router_session", fake_rs)
+
+    s1, hit1 = autoroute_mod._get_or_create_router_session(pcb_file, layers=["F.Cu"], clearance_mm=0.2, reuse_session=True)
+    s2, hit2 = autoroute_mod._get_or_create_router_session(pcb_file, layers=["F.Cu", "B.Cu"], clearance_mm=0.12, reuse_session=True)
+    s3, hit3 = autoroute_mod._get_or_create_router_session(pcb_file, layers=["F.Cu"], clearance_mm=0.2, reuse_session=True)
+
+    assert hit1 is False and hit2 is False and hit3 is True
+    assert s3 is s1
+    assert parse_calls["n"] == 1, f"Expected exactly 1 parse_kicad_pcb across 2 profiles, got {parse_calls['n']}"
+    # Verify isolated mutable segment/via lists across cloned PCBData
+    s1.pcb_data.segments.append("s_mut")
+    assert s2.pcb_data.segments == ["s0"]
+    autoroute_mod.reset_autoroute_caches()
+

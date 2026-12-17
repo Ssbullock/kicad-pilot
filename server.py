@@ -2770,6 +2770,17 @@ async def update_selection(request: Request) -> JSONResponse:
     source = str(body.get("source") or "pcb")
     _shared_selection.update({"refs": refs, "copper": copper, "source": source, "updated_at": time.time()})
     _broadcast_event({"type": "selection", "refs": refs, "copper": copper, "source": source})
+    # Event-driven dirty-cluster route pre-warmer: wakes ONLY when PCB selection changes & idle!
+    if source == "pcb" and refs and not _turn_lock.locked():
+        def _kick_prewarm() -> None:
+            try:
+                import tools.ghost_tab as _gt
+
+                _gt.start_board_route_prewarmer(focus_refs=refs, data_dir=DATA_DIR, min_interval_s=3.0)
+            except Exception:
+                pass
+
+        asyncio.get_running_loop().run_in_executor(None, _kick_prewarm)
     return JSONResponse({"ok": True})
 
 

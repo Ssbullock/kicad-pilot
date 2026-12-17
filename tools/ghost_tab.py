@@ -65,6 +65,10 @@ _LAST_KNOWN_FP_POSES: dict[str, dict[str, tuple[float, float, float]]] = {}
 _MAX_PERSISTENT_CACHE = 64
 _PERSISTENT_PLACEMENT_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _PERSISTENT_ROUTE_CACHE: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
+# Singleton generation-guarded event-driven board-wide dirty-cluster route pre-warmer
+_BOARD_PREWARM_LOCK = threading.Lock()
+_BOARD_PREWARM_GEN: int = 0
+_BOARD_PREWARM_LAST_TS: float = 0.0
 
 _OVERLAY_LAYER_MAP: dict[str, int] = {
     "eco1.user": int(BoardLayer.BL_Eco1_User),
@@ -112,7 +116,7 @@ def _is_shared_bus_or_rail_net(net: str) -> bool:
 
 def reset_ghost_state() -> None:
     """Clear all in-memory ghost suggestion, dismissal, persistent caches, and overlay tracking state."""
-    global _DISMISSED_SELECTION
+    global _DISMISSED_SELECTION, _BOARD_PREWARM_GEN
     _ACTIVE_GHOST.clear()
     _DISMISSED_KEYS.clear()
     _DISMISSED_SELECTION = None
@@ -122,6 +126,8 @@ def reset_ghost_state() -> None:
     _LAST_KNOWN_FP_POSES.clear()
     _PERSISTENT_PLACEMENT_CACHE.clear()
     _PERSISTENT_ROUTE_CACHE.clear()
+    with _BOARD_PREWARM_LOCK:
+        _BOARD_PREWARM_GEN += 1
 
 
 def _placement_cache_key(
@@ -4657,6 +4663,7 @@ def duplicate_tab_suggestion(
     """Explicit `Tab+D` channel duplication: detect isomorphic sibling channels for `selected_refs`
     and immediately enter Stage-1 highlighted footprint preview (`Tab -> Place -> Route`, `Esc` to cancel)."""
     t0 = time.perf_counter()
+    board_was_explicit = board is not None
     if board is None:
         _, board = connect()
 
@@ -5323,6 +5330,210 @@ def _start_route_precompute_async(
     threading.Thread(target=_worker, daemon=True, name="kp-route-precompute").start()
 
 
+def _write_tmp_pcb_snapshot(td: str, pcb_text: str) -> Path:
+    snap_path = Path(td) / "snap.kicad_pcb"
+    snap_path.write_text(pcb_text, encoding="utf-8")
+    return snap_path
+
+
+def cancel_board_route_prewarmer() -> int:
+    """Bump the pre-warmer generation so any in-flight background scan aborts immediately."""
+    global _BOARD_PREWARM_GEN
+    with _BOARD_PREWARM_LOCK:
+        _BOARD_PREWARM_GEN += 1
+        return _BOARD_PREWARM_GEN
+
+
+def start_board_route_prewarmer(
+    board: Any = None,
+    *,
+    focus_refs: list[str] | None = None,
+    data_dir: Path | None = None,
+    max_clusters: int = 8,
+    min_interval_s: float = 2.0,
+) -> bool:
+    """Event-driven dirty-cluster background pre-warmer (zero idle CPU!).
+
+    Scans placed-but-unrouted clusters across the board (prioritizing `focus_refs` and nearest neighbors),
+    skips every cluster/profile already warm in `_PERSISTENT_ROUTE_CACHE`, and solves only dirty clusters
+    on 1 background thread reusing ONE shared Rust `RouterSession` over a single `/tmp` snapshot.
+    Cancels immediately if a newer board edit bumps `_BOARD_PREWARM_GEN`.
+    """
+    global _BOARD_PREWARM_GEN, _BOARD_PREWARM_LAST_TS
+
+    # Never compete with an active unconfirmed preview
+    if _find_staged_suggestion() is not None:
+        return False
+
+    now_m = time.monotonic()
+    with _BOARD_PREWARM_LOCK:
+        if min_interval_s > 0.0 and (now_m - _BOARD_PREWARM_LAST_TS) < min_interval_s:
+            return False
+
+    if board is None:
+        try:
+            _, board = connect()
+        except Exception:
+            return False
+    if not hasattr(board, "get_as_string"):
+        return False
+
+    try:
+        snap = _extract_board_snapshot(board)
+    except Exception:
+        return False
+    fp_meta = snap["fp_meta"]
+    focus_set = {str(r) for r in (focus_refs or ()) if str(r) in fp_meta}
+    # Determine spatial reference point for priority sorting (selected part or board center)
+    if focus_set:
+        fx = sum(fp_meta[r]["x_mm"] for r in focus_set) / len(focus_set)
+        fy = sum(fp_meta[r]["y_mm"] for r in focus_set) / len(focus_set)
+    elif snap.get("board_bbox"):
+        bx0, by0, bx1, by1 = snap["board_bbox"]
+        fx, fy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+    else:
+        fx = fy = 0.0
+
+    # Collect placed on-board anchors prioritized by focus_refs first, then distance to cursor/focus
+    anchor_refs = [
+        r
+        for r, m in fp_meta.items()
+        if not m["is_offboard"] and not m["is_mech"] and _ANCHOR_REF_RE.match(r)
+    ]
+    anchor_refs.sort(
+        key=lambda r: (
+            0 if r in focus_set else 1,
+            round(math.hypot(fp_meta[r]["x_mm"] - fx, fp_meta[r]["y_mm"] - fy), 1),
+            _ref_sort_key(r),
+        )
+    )
+
+    try:
+        copper_layers = int(board.get_copper_layer_count())
+    except Exception:
+        copper_layers = 2
+    from tools.style_profile import load_style_profile, ordered_routing_modes, routing_params_for_mode
+
+    prof = load_style_profile(data_dir)
+    modes = [m for m in ordered_routing_modes(prof, copper_layers=copper_layers) if m["id"] != "smart"]
+    if not modes:
+        return False
+
+    jobs: list[tuple[tuple[Any, ...], list[str], dict[str, list[str]], list[dict[str, str]]]] = []
+    seen_rkeys: set[tuple[Any, ...]] = set()
+    for aref in anchor_refs:
+        if len(jobs) >= max_clusters:
+            break
+        cand = _detect_cluster_route_ready(snap, [aref])
+        if not cand or not cand.get("local_nets"):
+            continue
+        cl_refs = {aref} | {str(r) for r in (cand.get("parts") or [])}
+        lnets = list(cand["local_nets"])
+        rkey = _route_cache_key(board, cl_refs, lnets)
+        if rkey in seen_rkeys:
+            continue
+        seen_rkeys.add(rkey)
+        cached_bucket = _PERSISTENT_ROUTE_CACHE.get(rkey) or {}
+        missing_modes = [m for m in modes if m["id"] not in cached_bucket]
+        if not missing_modes:
+            continue
+        psub = _build_cluster_pad_subsets(board, cl_refs)
+        psub = {n: psub[n] for n in lnets if n in psub}
+        jobs.append((rkey, lnets, psub, missing_modes))
+
+    if not jobs:
+        return False
+
+    try:
+        pcb_text = board.get_as_string()
+    except Exception:
+        return False
+    if not pcb_text or "(kicad_pcb" not in pcb_text:
+        return False
+
+    base_clr = 0.2
+    net_widths: dict[str, float] = {}
+    try:
+        from tools.design_rules import load_project_rules_dict, resolve_net_rule
+
+        pr = load_project_rules_dict(board)
+        base_clr = float((pr.get("rules") or {}).get("min_clearance_mm") or 0.2)
+        all_job_nets = {n for _, lnets, _, _ in jobs for n in lnets}
+        for n in all_job_nets:
+            try:
+                net_widths[n] = float(resolve_net_rule(pr, n).get("track_width_mm") or 0.2)
+            except Exception:
+                net_widths[n] = 0.2
+    except Exception:
+        pass
+
+    with _BOARD_PREWARM_LOCK:
+        _BOARD_PREWARM_GEN += 1
+        my_gen = _BOARD_PREWARM_GEN
+        _BOARD_PREWARM_LAST_TS = now_m
+
+    def _board_prewarm_worker() -> None:
+        td = None
+        try:
+            from tools.autoroute import route_nets_via_session
+
+            td = tempfile.mkdtemp(prefix="kp_board_prewarm_")
+            snap_path = _write_tmp_pcb_snapshot(td, pcb_text)
+            for rkey, lnets, psub, missing_modes in jobs:
+                if _BOARD_PREWARM_GEN != my_gen:
+                    return
+                for m in missing_modes:
+                    if _BOARD_PREWARM_GEN != my_gen:
+                        return
+                    m_id = m["id"]
+                    if get_cached_route_candidate(rkey, m_id) is not None:
+                        continue
+                    try:
+                        mp = routing_params_for_mode(m_id, prof, copper_layers=copper_layers, base_clearance_mm=base_clr)
+                        res = route_nets_via_session(
+                            snap_path,
+                            list(lnets),
+                            layers=mp.get("layers"),
+                            clearance_mm=float(mp.get("clearance_mm") or base_clr),
+                            via_cost=int(mp.get("via_cost") or 260),
+                            layer_costs=mp.get("layer_costs"),
+                            net_widths={n: net_widths[n] for n in lnets if n in net_widths} or None,
+                            pad_subsets=psub or None,
+                            negotiate=bool(mp.get("negotiate", True)),
+                            stage2_retry_failed=bool(mp.get("allow_escalation", False)),
+                            reuse_session=True,
+                        )
+                        segs = list(res.get("segments") or [])
+                        vias = list(res.get("vias") or [])
+                        if segs or vias:
+                            cache_route_candidate(
+                                rkey,
+                                m_id,
+                                {
+                                    "mode": m_id,
+                                    "routed_nets": list(res.get("routed") or []),
+                                    "failed_nets": list(res.get("failed") or []),
+                                    "segments": segs,
+                                    "vias": vias,
+                                },
+                            )
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        finally:
+            if td:
+                try:
+                    import shutil
+
+                    shutil.rmtree(td, ignore_errors=True)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_board_prewarm_worker, daemon=True, name="kp-board-prewarm").start()
+    return True
+
+
 def _restore_route_preview(board: Any, suggestion: dict[str, Any]) -> int:
     """Losslessly revert temporary previewed route copper (removes preview-added tracks/vias and
     restores any locally ripped Elastic Heal stubs)."""
@@ -5469,6 +5680,7 @@ def preview_route_candidate(
     board_was_explicit = board is not None
     if board is None:
         _, board = connect()
+    cancel_board_route_prewarmer()
 
     sid = str(suggestion_id) if suggestion_id else None
     suggestion = _ACTIVE_GHOST.get(sid) if sid else None
@@ -5921,6 +6133,7 @@ def cycle_tab_candidate(
     - If previewing Route (`route_previewed`) -> cycle to the next Pareto route candidate (Planar -> Shortest -> 3W -> Smart)!
     """
     t0 = time.perf_counter()
+    board_was_explicit = board is not None
     if board is None:
         _, board = connect()
 
@@ -6278,6 +6491,7 @@ def commit_tab_preview(
     from tools.style_profile import record_candidate_choice
 
     t0 = time.perf_counter()
+    board_was_explicit = board is not None
     if board is None:
         _, board = connect()
 
@@ -6313,9 +6527,20 @@ def commit_tab_preview(
             except Exception:
                 pass
         _ACTIVE_GHOST.pop(sid, None)
+        cancel_board_route_prewarmer()
         # Clear preview track/via highlight so committed copper settles into normal layer color!
         anchor_r = str(suggestion.get("anchor_ref") or "")
         _select_refs_on_board(board, [anchor_r] if anchor_r else [])
+        if not board_was_explicit:
+            threading.Thread(
+                target=lambda: start_board_route_prewarmer(
+                    focus_refs=[anchor_r] if anchor_r else None,
+                    data_dir=data_dir,
+                    min_interval_s=0.0,
+                ),
+                daemon=True,
+                name="kp-post-commit-prewarm",
+            ).start()
         return {
             "ok": True,
             "action": "commit_route",
@@ -6455,6 +6680,7 @@ def place_tab_suggestion(
     board_was_explicit = board is not None
     if board is None:
         _, board = connect()
+    cancel_board_route_prewarmer()
 
     try:
         clear_ghost_overlay(board=board)
@@ -6551,6 +6777,7 @@ def route_tab_suggestion(
     board_was_explicit = board is not None
     if board is None:
         _, board = connect()
+    cancel_board_route_prewarmer()
 
     # Ensure footprints are placed first if invoked directly from ready/previewed
     if suggestion.get("stage") in ("ready", "previewed"):
@@ -6638,6 +6865,7 @@ def accept_ghost_suggestion(
     board_was_explicit = board is not None
     if board is None:
         _, board = connect()
+    cancel_board_route_prewarmer()
 
     clear_ghost_overlay(board=board)
 

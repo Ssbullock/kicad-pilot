@@ -2321,7 +2321,7 @@
         <button id="ghostAcceptBtn" type="button" class="ghost-act-btn primary" title="Preview / cycle candidates (Tab)"><span id="ghostAcceptLabel">Preview</span><span class="ghost-kbd">Tab</span></button>
         <button id="tabRouteBtn" type="button" class="ghost-act-btn smart" title="Route &amp; cycle routing candidates (Shift + Tab)"><span id="tabRouteLabel">Route</span><span class="ghost-kbd">Shift+Tab</span></button>
         <button id="tabSmartBtn" type="button" class="ghost-act-btn smart" title="Smart Place / Smart Route (Space + Tab or Cmd/Ctrl+.)"><span id="tabSmartLabel">Smart</span><span class="ghost-kbd">Space+Tab</span></button>
-        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" style="display:none;" title="Duplicate repeated channel (Space + D)"><span>Duplicate</span><span class="ghost-kbd">Space+D</span></button>
+        <button id="tabDupBtn" type="button" class="ghost-act-btn smart" style="display:none;" title="Replicate sibling channel (Shift + D)"><span>Replicate</span><span class="ghost-kbd">Shift+D</span></button>
         <button id="tabStyleBtn" type="button" class="ghost-act-btn smart" title="Physics routing &amp; placement style weights"><span>Style</span></button>
       </div>
       <div id="tabStylePanel" class="tab-style-panel">
@@ -5455,8 +5455,7 @@ function renderGhostBanner() {
   const dupBtn = document.getElementById('tabDupBtn');
   if (dupBtn) {
     const showDup = Boolean(g.has_channel_duplicate || g.kind === 'channel_replication')
-      && stage !== 'previewed'
-      && stage !== 'route_previewed';
+      && !(stage === 'previewed' && g.kind === 'channel_replication');
     dupBtn.style.display = showDup ? 'inline-flex' : 'none';
   }
   if (stage === 'route_previewed') {
@@ -5478,7 +5477,7 @@ function renderGhostBanner() {
     if (smartLbl) smartLbl.textContent = 'Smart Route';
   } else if (stage === 'previewed') {
     el.classList.add('stage-previewed');
-    if (tagEl) tagEl.textContent = cTag || (g.kind === 'channel_replication' ? 'Stamp' : 'Preview');
+    if (tagEl) tagEl.textContent = cTag || (g.kind === 'channel_replication' ? 'Replicate' : 'Preview');
     const isStamp = g.kind === 'channel_replication' && g.cursor_attach;
     const remCh = Number.isFinite(Number(g.remaining_channels)) ? Number(g.remaining_channels) : null;
     const chTag = (g.channel_index && g.total_channels) ? `Ch ${g.channel_index}/${g.total_channels} · ` : '';
@@ -5487,9 +5486,9 @@ function renderGhostBanner() {
       : '';
     const remHint = (remCh !== null && remCh > 0) ? ` · +${remCh} more` : '';
     summary = isStamp
-      ? `${chTag}${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${snapHint}${remHint} — Click/Enter stamp · R rotate · F flip · Esc cancel`
+      ? `${chTag}${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${snapHint}${remHint} — Left-Click/Enter stamp · R rotate · F flip · Right-Click/Esc cancel`
       : (partsCount
-          ? `${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''}${g.candidate_hint ? ' · ' + g.candidate_hint : ''} — Enter to place · Click/Esc cancel`
+          ? `${partsCount} ${partsCount === 1 ? 'part' : 'parts'}${anchor ? ' around ' + anchor : ''}${g.candidate_hint ? ' · ' + g.candidate_hint : ''} — Left-Click/Enter place · Right-Click/Esc cancel`
           : summary);
     if (commitBtn) commitBtn.style.display = 'inline-flex';
     if (commitLbl) commitLbl.textContent = isStamp ? 'Stamp' : 'Place';
@@ -5513,10 +5512,10 @@ function renderGhostBanner() {
     if (smartBtn) smartBtn.style.display = 'inline-flex';
     if (smartLbl) smartLbl.textContent = 'Smart Route';
   } else {
-    if (tagEl) tagEl.textContent = g.kind === 'channel_replication' ? 'Duplicate' : (g.archetype || 'Tab');
+    if (tagEl) tagEl.textContent = g.kind === 'channel_replication' ? 'Replicate' : (g.archetype || 'Tab');
     if (commitBtn) commitBtn.style.display = 'none';
     if (accBtn) { accBtn.className = 'ghost-act-btn primary'; accBtn.style.display = 'inline-flex'; }
-    if (accLbl) accLbl.textContent = g.kind === 'channel_replication' ? 'Duplicate' : 'Preview';
+    if (accLbl) accLbl.textContent = g.kind === 'channel_replication' ? 'Replicate' : 'Preview';
     if (routeBtn) { routeBtn.className = 'ghost-act-btn smart'; routeBtn.style.display = 'none'; }
     if (smartBtn) smartBtn.style.display = 'inline-flex';
     if (smartLbl) smartLbl.textContent = 'Smart';
@@ -6013,7 +6012,7 @@ async function runDuplicateTab() {
       local_nets: data.local_nets || [],
     };
     renderGhostBanner();
-    showHighlightToast('Carrying 1 channel — Click/Enter stamp · R rotate · F flip · Esc cancel', false);
+    showHighlightToast('Carrying 1 channel — Left-Click/Enter stamp · R rotate · F flip · Right-Click/Esc cancel', false);
   } catch (err) {
     stopTabProcessing();
     renderGhostBanner();

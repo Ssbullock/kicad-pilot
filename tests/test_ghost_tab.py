@@ -1987,3 +1987,119 @@ def test_channel_stamp_and_chain_magnetic_snap_affine_copper_flip_and_cancel() -
     assert len(drn3_tracks) == 1
     assert int(drn3_tracks[0].layer) == int(BoardLayer.BL_B_Cu)
     assert int(q3.layer) == int(BoardLayer.BL_B_Cu)
+
+
+def test_persistent_caches_atomic_route_swap_and_respectful_reroute(tmp_path, monkeypatch) -> None:
+    """1) Fixed 3 deterministic placement candidates + cached Smart Placement persist across Esc (zero rerolling).
+    2) Atomic Route Swap keeps the old preview visible while Smart Route's LLM runs (never blanks canvas).
+    3) Smart Route is cached per unchanged cluster (2nd call hits cache with 0 LLM calls).
+    4) Rerouting an already-routed cluster (`cluster_reroute`) cleanly deletes old internal traces (no double tracks)
+       and restores the original hand-drawn traces losslessly on Esc."""
+    from tools import smart_tab
+
+    monkeypatch.setenv("KICAD_PILOT_DATA_DIR", str(tmp_path))
+
+    # --- Part 1: Fixed 3 deterministic + cached Smart placement ---
+    b_place = _build_ldo_board()
+    ghost_tab.reset_ghost_state()
+    p1 = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=b_place, draw_overlay=False)
+    assert p1["candidate_count"] == 3
+    sid1 = p1["suggestion_id"]
+    cands_before = [dict(c) for c in ghost_tab._ACTIVE_GHOST[sid1]["candidates"]]
+    ghost_tab.dismiss_ghost_suggestion(suggestion_id=sid1, board=b_place)
+
+    # Second prediction on unchanged board must return the exact same 3 candidates (no dice rolling!)
+    p2 = ghost_tab.predict_ghost_suggestion(selected_refs=["U2"], board=b_place, draw_overlay=False, ignore_dismissals=True)
+    cands_after = ghost_tab._ACTIVE_GHOST[p2["suggestion_id"]]["candidates"]
+    assert len(cands_after) == 3
+    assert [c["moves"] for c in cands_after] == [c["moves"] for c in cands_before]
+
+    llm_place_calls = 0
+
+    def _fake_llm_place(prompt, **kwargs):
+        nonlocal llm_place_calls
+        llm_place_calls += 1
+        return {"moves": [{"ref": "C5", "x_mm": 43.0, "y_mm": 35.0, "rotation_deg": 0.0}]}, "mock_llm"
+
+    monkeypatch.setattr(smart_tab, "_call_fast_llm_json", _fake_llm_place)
+    sp1 = smart_tab.smart_preview_tab_suggestion(selected_refs=["U2"], board=b_place, data_dir=tmp_path)
+    assert sp1["ok"] is True
+    assert sp1["mode"] == "smart_llm"
+    assert llm_place_calls == 1
+    ghost_tab.dismiss_ghost_suggestion(suggestion_id=sp1["suggestion_id"], board=b_place)
+
+    # Re-trigger Smart Place on unchanged U2 -> served from persistent cache (0 extra LLM calls!)
+    sp2 = smart_tab.smart_preview_tab_suggestion(selected_refs=["U2"], board=b_place, data_dir=tmp_path)
+    assert sp2["ok"] is True
+    assert sp2["mode"] == "smart_llm_cached"
+    assert llm_place_calls == 1
+    ghost_tab.dismiss_ghost_suggestion(suggestion_id=sp2["suggestion_id"], board=b_place)
+
+    # --- Part 2 & 3: Atomic Route Swap + Persistent Smart Route cache + Respectful Reroute ---
+    b_rt = _MockBoard(width_mm=100.0, height_mm=80.0)
+    u1, u1_bb = _make_fp("U1", "MCU", 30.0, 40.0, [("1", 2.0, 0.0, "SIG_1")], w_mm=4.0, h_mm=4.0, locked=True)
+    r1, r1_bb = _make_fp("R1", "10k", 40.0, 40.0, [("1", -1.0, 0.0, "SIG_1"), ("2", 1.0, 0.0, "GND")], w_mm=2.0, h_mm=1.2)
+    b_rt.add_fp(u1, u1_bb)
+    b_rt.add_fp(r1, r1_bb)
+
+    def _fake_det_route(sugg, b, b_exp, *, mode_params=None):
+        # Planar draws y=40.0; Direct draws y=39.0
+        y_line = 40.0 if (mode_params and mode_params.get("via_cost", 0) >= 600) else 39.0
+        b.create_items([_make_track(32.0, y_line, 39.0, y_line, "SIG_1")])
+        return {"routed_nets": ["SIG_1"], "failed_nets": [], "tracks_created": 1, "vias_created": 0}
+
+    llm_route_calls = 0
+    saw_old_preview_during_llm = False
+
+    def _fake_llm_route(prompt, **kwargs):
+        nonlocal llm_route_calls, saw_old_preview_during_llm
+        llm_route_calls += 1
+        # Verify the old `planar` preview track is STILL visible on screen while the LLM is thinking!
+        if any(t.net.name == "SIG_1" for t in b_rt.get_tracks()):
+            saw_old_preview_during_llm = True
+        return {
+            "manual_traces": [
+                {"net": "SIG_1", "layer": "F.Cu", "width_mm": 0.25, "points": [[32.0, 40.0], [35.5, 42.0], [39.0, 40.0]]}
+            ],
+            "autoroute_order": ["SIG_1"],
+        }, "mock_llm"
+
+    monkeypatch.setattr(ghost_tab, "_route_local_nets_detailed", _fake_det_route)
+    monkeypatch.setattr(smart_tab, "_call_fast_llm_json", _fake_llm_route)
+
+    ghost_tab.reset_ghost_state()
+    r_p1 = ghost_tab.preview_route_candidate(selected_refs=["U1"], mode_id="planar", board=b_rt, data_dir=tmp_path)
+    assert r_p1["ok"] is True
+    assert len(b_rt.get_tracks()) == 1
+
+    # Switch to Smart Route -> old preview stays visible during LLM, then atomically swaps to Smart's 2 segments!
+    r_sm1 = ghost_tab.preview_route_candidate(selected_refs=["U1"], suggestion_id=r_p1["suggestion_id"], mode_id="smart", board=b_rt, data_dir=tmp_path)
+    assert r_sm1["ok"] is True
+    assert saw_old_preview_during_llm is True, "Old preview was wiped before Smart Route finished loading!"
+    assert llm_route_calls == 1
+    assert len(b_rt.get_tracks()) == 2  # 2 segments from Smart Route, 0 stale planar tracks left behind!
+
+    # Press Esc, then request Smart Route again on unchanged U1 -> instant persistent cache hit (0 LLM calls)!
+    ghost_tab.dismiss_ghost_suggestion(suggestion_id=r_sm1["suggestion_id"], board=b_rt)
+    assert len(b_rt.get_tracks()) == 0
+    r_sm2 = ghost_tab.preview_route_candidate(selected_refs=["U1"], mode_id="smart", board=b_rt, data_dir=tmp_path)
+    assert r_sm2["ok"] is True
+    assert llm_route_calls == 1, "Smart Route should have been served from persistent cache!"
+    assert len(b_rt.get_tracks()) == 2
+
+    # Commit Smart Route so U1/R1 is now 100% routed (2 tracks on board)
+    cm = ghost_tab.commit_tab_preview(suggestion_id=r_sm2["suggestion_id"], board=b_rt, data_dir=tmp_path)
+    assert cm["ok"] is True
+    assert len(b_rt.get_tracks()) == 2
+
+    # Explicitly press Shift+Tab on already-routed U1 -> respectful reroute rips old 2 tracks, previews 1 clean new track,
+    # and Esc restores the original 2 committed tracks losslessly!
+    ghost_tab._PERSISTENT_ROUTE_CACHE.clear()
+    rr = ghost_tab.preview_route_candidate(selected_refs=["U1"], mode_id="planar", board=b_rt, data_dir=tmp_path)
+    assert rr["ok"] is True
+    assert rr["kind"] == "cluster_reroute"
+    assert rr["ripped_stubs"] == 2
+    assert len(b_rt.get_tracks()) == 1  # old tracks deleted, zero double traces!
+
+    ghost_tab.dismiss_ghost_suggestion(suggestion_id=rr["suggestion_id"], board=b_rt)
+    assert len(b_rt.get_tracks()) == 2  # original drawn traces restored intact!

@@ -60,6 +60,11 @@ _GHOST_ITEMS_BY_BOARD: dict[int, list[Any]] = {}
 _GHOST_SHAPE_SIGS_BY_BOARD: dict[int, set[tuple[str, int, int, int, int]]] = {}
 # Last-seen footprint poses per board key for Elastic Move ("Drag + Tab to Heal")
 _LAST_KNOWN_FP_POSES: dict[str, dict[str, tuple[float, float, float]]] = {}
+# Persistent per-component candidate caches (keyed by unchanged cluster+obstacle pose fingerprint)
+# so Tab / Shift+Tab / Space+Tab NEVER reroll the dice or re-run Smart Route on an unchanged part!
+_MAX_PERSISTENT_CACHE = 64
+_PERSISTENT_PLACEMENT_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_PERSISTENT_ROUTE_CACHE: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
 
 _OVERLAY_LAYER_MAP: dict[str, int] = {
     "eco1.user": int(BoardLayer.BL_Eco1_User),
@@ -106,7 +111,7 @@ def _is_shared_bus_or_rail_net(net: str) -> bool:
 
 
 def reset_ghost_state() -> None:
-    """Clear all in-memory ghost suggestion, dismissal, and overlay tracking state."""
+    """Clear all in-memory ghost suggestion, dismissal, persistent caches, and overlay tracking state."""
     global _DISMISSED_SELECTION
     _ACTIVE_GHOST.clear()
     _DISMISSED_KEYS.clear()
@@ -115,6 +120,129 @@ def reset_ghost_state() -> None:
     _GHOST_ITEMS_BY_BOARD.clear()
     _GHOST_SHAPE_SIGS_BY_BOARD.clear()
     _LAST_KNOWN_FP_POSES.clear()
+    _PERSISTENT_PLACEMENT_CACHE.clear()
+    _PERSISTENT_ROUTE_CACHE.clear()
+
+
+def _placement_cache_key(
+    snap: dict[str, Any],
+    anchor_ref: str,
+    parts_list: list[str],
+) -> tuple[Any, ...]:
+    """Pose fingerprint for persistent per-component placement candidate caching."""
+    fp_meta = snap["fp_meta"]
+    am = fp_meta.get(anchor_ref) or {}
+    ax, ay = float(am.get("x_mm", 0.0)), float(am.get("y_mm", 0.0))
+    arot = round(float(am.get("rotation_deg", 0.0)) % 360.0, 1)
+    alayer = str(am.get("layer") or "F.Cu")
+    board = snap.get("board")
+    bkey = str(getattr(board, "name", "") or id(board))
+    parts_set = set(parts_list) | {anchor_ref}
+    nearby_obs = tuple(
+        sorted(
+            (r, round(m["x_mm"], 1), round(m["y_mm"], 1), round(m["rotation_deg"] % 360.0, 0), m["layer"])
+            for r, m in fp_meta.items()
+            if r not in parts_set
+            and not m["is_offboard"]
+            and abs(m["x_mm"] - ax) <= 24.0
+            and abs(m["y_mm"] - ay) <= 24.0
+        )
+    )
+    return (bkey, anchor_ref, tuple(sorted(parts_list)), round(ax, 1), round(ay, 1), arot, alayer, nearby_obs)
+
+
+def _route_cache_key(
+    board: Any,
+    cluster_refs: Iterable[str],
+    local_nets: Iterable[str],
+) -> tuple[Any, ...]:
+    """Pose fingerprint for persistent per-component route & Smart Route caching."""
+    bkey = str(getattr(board, "name", "") or id(board))
+    crefs = tuple(sorted({str(r) for r in cluster_refs if str(r).strip()}))
+    lnets = tuple(sorted({str(n) for n in local_nets if str(n).strip()}))
+    by_ref = fp_by_ref(board)
+    c_poses: list[tuple[str, float, float, float, int]] = []
+    xs: list[float] = []
+    ys: list[float] = []
+    for r in crefs:
+        fp = by_ref.get(r)
+        if fp is None:
+            continue
+        x = round(float(to_mm(fp.position.x)), 1)
+        y = round(float(to_mm(fp.position.y)), 1)
+        rot = round(float(getattr(getattr(fp, "orientation", None), "degrees", 0.0) or 0.0) % 360.0, 0)
+        lyr = int(getattr(fp, "layer", BoardLayer.BL_F_Cu))
+        c_poses.append((r, x, y, rot, lyr))
+        xs.append(x)
+        ys.append(y)
+    if xs and ys:
+        x0, x1 = min(xs) - 12.0, max(xs) + 12.0
+        y0, y1 = min(ys) - 12.0, max(ys) + 12.0
+    else:
+        x0 = y0 = x1 = y1 = 0.0
+    cref_set = set(crefs)
+    obs_poses: list[tuple[str, float, float, float]] = []
+    for r, fp in by_ref.items():
+        if r in cref_set:
+            continue
+        x = round(float(to_mm(fp.position.x)), 1)
+        y = round(float(to_mm(fp.position.y)), 1)
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            rot = round(float(getattr(getattr(fp, "orientation", None), "degrees", 0.0) or 0.0) % 360.0, 0)
+            obs_poses.append((r, x, y, rot))
+    obs_poses.sort()
+    return (bkey, crefs, lnets, tuple(c_poses), tuple(obs_poses))
+
+
+def cache_smart_placement_candidate(
+    pkey: tuple[Any, ...] | None,
+    smart_cand: dict[str, Any],
+) -> None:
+    """Persist a validated Smart Placement candidate for an unchanged component."""
+    if not pkey or not smart_cand or not smart_cand.get("moves"):
+        return
+    entry = _PERSISTENT_PLACEMENT_CACHE.setdefault(pkey, {"candidates": [], "smart_candidate": None})
+    entry["smart_candidate"] = {
+        "mode": "smart",
+        "label": "Smart",
+        "hint": str(smart_cand.get("hint") or "AI-optimized placement"),
+        "moves": [dict(m) for m in smart_cand["moves"]],
+        "routes": list(smart_cand.get("routes") or []),
+    }
+    while len(_PERSISTENT_PLACEMENT_CACHE) > _MAX_PERSISTENT_CACHE:
+        _PERSISTENT_PLACEMENT_CACHE.pop(next(iter(_PERSISTENT_PLACEMENT_CACHE)), None)
+
+
+def cache_route_candidate(
+    rkey: tuple[Any, ...] | None,
+    mode_id: str,
+    route_data: dict[str, Any],
+) -> None:
+    """Persist a solved route candidate (Planar/Direct/Aggressive/Smart) for an unchanged cluster."""
+    if not rkey or not mode_id or not route_data:
+        return
+    bucket = _PERSISTENT_ROUTE_CACHE.setdefault(rkey, {})
+    bucket[mode_id] = {
+        "mode": mode_id,
+        "segments": [dict(s) for s in (route_data.get("segments") or [])],
+        "vias": [dict(v) for v in (route_data.get("vias") or [])],
+        "routed_nets": list(route_data.get("routed_nets") or []),
+        "failed_nets": list(route_data.get("failed_nets") or []),
+    }
+    while len(_PERSISTENT_ROUTE_CACHE) > _MAX_PERSISTENT_CACHE:
+        _PERSISTENT_ROUTE_CACHE.pop(next(iter(_PERSISTENT_ROUTE_CACHE)), None)
+
+
+def get_cached_route_candidate(
+    rkey: tuple[Any, ...] | None,
+    mode_id: str,
+) -> dict[str, Any] | None:
+    if not rkey or not mode_id:
+        return None
+    bucket = _PERSISTENT_ROUTE_CACHE.get(rkey)
+    if not bucket:
+        return None
+    return bucket.get(mode_id)
 
 
 def _is_unconnected_net(net: str) -> bool:
@@ -2012,6 +2140,9 @@ def _seed_passive_near_anchor_pin(
     edge_margin_override: float | None = None,
     align_grid_mm: float = 0.0,
     target_layer: str | None = None,
+    sibling_poses: list[tuple[str, float, float, float]] | None = None,
+    side_order_shift: int = 0,
+    tangent_sign: float = 1.0,
 ) -> tuple[float, float, float, tuple[float, float, float, float], list[dict[str, Any]]] | None:
     """Find a fast, collision-free, space- and rotation-aware seed pose next to `anchor_meta`.
 
@@ -2077,6 +2208,9 @@ def _seed_passive_near_anchor_pin(
     if prefer_alternate_side and len(side_dists) >= 3:
         # Pareto "Open Edge" mode: prefer an orthogonal side (2nd/3rd closest) to leave the primary side open for bus escape
         side_dists = [side_dists[1], side_dists[2], side_dists[0], side_dists[3]]
+    elif side_order_shift and len(side_dists) == 4:
+        sh = int(side_order_shift) % 4
+        side_dists = side_dists[sh:] + side_dists[:sh]
     primary_nx, primary_ny = side_dists[0][1]
 
     # Space-aware clearances: leave real breakout channels around multi-pin/large footprints
@@ -2119,8 +2253,23 @@ def _seed_passive_near_anchor_pin(
         ):
             _add_c(tx + bdx, ty + bdy)
 
+    # Aligned column/row candidate centers from already-placed siblings (snaps passives into crisp EE banks!)
+    pm_pfx = _ref_prefix(pm["ref"])
+    sib_list = list(sibling_poses or ())
+    if sib_list and not is_backside:
+        step_x = max(pw, ph) + max(0.65, preferred_gap * 0.7)
+        step_y = min(pw, ph) + max(0.65, preferred_gap * 0.7)
+        for spfx, sx_s, sy_s, _srot in sib_list:
+            if spfx == pm_pfx:
+                _add_c(sx_s, ty)
+                _add_c(tx, sy_s)
+                _add_c(sx_s, sy_s + tangent_sign * step_y)
+                _add_c(sx_s, sy_s - tangent_sign * step_y)
+                _add_c(sx_s + tangent_sign * step_x, sy_s)
+                _add_c(sx_s - tangent_sign * step_x, sy_s)
+
     # Fast-mode flag for secondary Pareto candidate generation (fewer redundant outer rings)
-    fast_alt = prefer_alternate_side or is_backside or (min_gap_override is not None) or (align_grid_mm > 0.0)
+    fast_alt = prefer_alternate_side or is_backside or (min_gap_override is not None) or (align_grid_mm > 0.0) or bool(side_order_shift)
     gaps = (
         (max(1.2, preferred_gap + 0.15), 2.3, 3.6, 5.2, 7.2)
         if fast_alt and large_or_multipin
@@ -2130,7 +2279,8 @@ def _seed_passive_near_anchor_pin(
         if large_or_multipin
         else (max(0.85, preferred_gap + 0.1), 1.6, 2.5, 3.6, 5.0, 6.8)
     )
-    tangents = (0.0, -1.6, 1.6, -3.4, 3.4, -5.6, 5.6) if fast_alt else (0.0, -1.4, 1.4, -2.8, 2.8, -4.6, 4.6, -6.8, 6.8)
+    base_tangents = (0.0, -1.6, 1.6, -3.4, 3.4, -5.6, 5.6) if fast_alt else (0.0, -1.4, 1.4, -2.8, 2.8, -4.6, 4.6, -6.8, 6.8)
+    tangents = tuple(t * (1.0 if tangent_sign >= 0 else -1.0) for t in base_tangents)
     half_dims = (half_min,) if abs(half_max - half_min) < 0.25 else (half_min, half_max)
     for _, (nx, ny) in side_dists:
         for gap in gaps:
@@ -2245,7 +2395,7 @@ def _seed_passive_near_anchor_pin(
                                 # dot == +1 means input pins face anchor & output pins point straight outward!
                                 facing_penalty -= 2.5 * dot
 
-                # Optional destination-facing bonus (e.g. R5/R6 output pad pointing toward U3!)
+                # Destination-facing bonus (e.g. R5/R6 output pad pointing straight toward U3, or D3 toward U1!)
                 dest_bonus = 0.0
                 if dest_hint_xy is not None and other_pads:
                     dx_h, dy_h = dest_hint_xy
@@ -2255,7 +2405,29 @@ def _seed_passive_near_anchor_pin(
                         default=d_out,
                     )
                     if d_out + 0.1 < d_in:
-                        dest_bonus = -0.8
+                        dest_bonus -= 2.2
+                    elif d_in + 0.1 < d_out:
+                        dest_bonus += 1.4
+                    # Mild positional pull so series passives sit on the destination-facing side of the anchor
+                    d_anc_dest = math.hypot(tx - dx_h, ty - dy_h)
+                    d_cand_dest = math.hypot(cx - dx_h, cy - dy_h)
+                    dest_bonus += max(-1.2, min(1.2, 0.14 * (d_cand_dest - d_anc_dest)))
+
+                # Crisp EE row/column alignment reward with already-placed cluster siblings
+                align_bonus = 0.0
+                if sib_list:
+                    rot_axis = int(round(rot / 90.0)) % 2
+                    for spfx, sx_s, sy_s, srot_s in sib_list:
+                        if spfx != pm_pfx:
+                            continue
+                        s_axis = int(round(srot_s / 90.0)) % 2
+                        same_col = abs(cx - sx_s) <= 0.2 and abs(cy - sy_s) <= 8.0
+                        same_row = abs(cy - sy_s) <= 0.2 and abs(cx - sx_s) <= 8.0
+                        if (same_col or same_row) and rot_axis == s_axis:
+                            align_bonus = -1.6
+                            break
+                        if same_col or same_row:
+                            align_bonus = min(align_bonus, -0.7)
 
                 copper_penalty = 0.0
                 if local_copper is not None:
@@ -2268,10 +2440,10 @@ def _seed_passive_near_anchor_pin(
                 center_d = math.hypot(cx - tx, cy - ty)
                 out_dot = (cx - ax) * (tx - ax) + (cy - ay) * (ty - ay)
                 side_bonus = -0.5 if out_dot > 0 else 0.5
-                if prefer_alternate_side:
+                if prefer_alternate_side or side_order_shift:
                     # Reward placing along the chosen alternate side normal (primary_nx, primary_ny)
                     alt_dot = (cx - tx) * primary_nx + (cy - ty) * primary_ny
-                    side_bonus = -1.6 if alt_dot > 0.2 else 1.2
+                    side_bonus = -1.8 if alt_dot > 0.2 else 1.4
                 score = (
                     avg_pad_d
                     + 0.25 * center_d
@@ -2281,6 +2453,7 @@ def _seed_passive_near_anchor_pin(
                     + copper_penalty
                     + side_bonus
                     + dest_bonus
+                    + align_bonus
                 )
                 if best is None or score < best[0]:
                     best = (score, cx, cy, rot, cand_bb, cand_pads)
@@ -2293,10 +2466,12 @@ def _seed_passive_near_anchor_pin(
             return None
         return (best[1], best[2], best[3], best[4], best[5])
 
-    # Try space-aware gap first; fall back to compact gap only if board area is tightly packed
+    # Try space-aware gap first; relax progressively only if board area is tightly packed
     res = _search_with_gap(preferred_gap)
-    if res is None and preferred_gap > 0.5:
+    if res is None and preferred_gap > 0.45:
         res = _search_with_gap(0.45)
+    if res is None and preferred_gap > 0.28:
+        res = _search_with_gap(0.28)
     return res
 
 
@@ -2594,8 +2769,46 @@ def _detect_passive_autocomplete(
     local_copper = _local_copper_obstacles(snap, (ax, ay), radius_mm=18.0)
 
     # Build working poses sequentially in hop order so chained parts (J1->F1->D9->D1, L1->C6/C13/C22)
-    # seed right off their already-seeded parent's exit pad!
+    # seed right off their already-seeded parent's exit pad, with sibling alignment & downstream pull!
+    dest_hint_by_ref: dict[str, tuple[float, float]] = {}
+    for _sk, ref, shared_net, parent_ref, _hop_d, _dh, _ns in candidates:
+        pm = fp_meta[ref]
+        d_xy: tuple[float, float] | None = None
+        # Pass 1: non-global signal exit net -> downstream on-board IC/part
+        for other_net in pm["nets"]:
+            if other_net == shared_net or is_gnd_net(other_net) or _is_global_power_net(other_net):
+                continue
+            pts_d = [
+                (fp_meta[oref]["x_mm"], fp_meta[oref]["y_mm"])
+                for oref in net_to_refs.get(other_net, set())
+                if oref not in (ref, anchor_ref, parent_ref)
+                and oref in fp_meta
+                and not fp_meta[oref]["is_offboard"]
+            ]
+            if pts_d:
+                d_xy = (sum(p[0] for p in pts_d) / len(pts_d), sum(p[1] for p in pts_d) / len(pts_d))
+                break
+        # Pass 2: power-rail exit net (e.g. D3 -> +5V -> U1) -> nearest on-board IC/regulator on that rail
+        if d_xy is None:
+            for other_net in pm["nets"]:
+                if other_net == shared_net or is_gnd_net(other_net):
+                    continue
+                ic_pts = [
+                    (fp_meta[oref]["x_mm"], fp_meta[oref]["y_mm"])
+                    for oref in net_to_refs.get(other_net, set())
+                    if oref not in (ref, anchor_ref, parent_ref)
+                    and oref in fp_meta
+                    and not fp_meta[oref]["is_offboard"]
+                    and _ANCHOR_REF_RE.match(oref)
+                ]
+                if ic_pts:
+                    d_xy = min(ic_pts, key=lambda p: math.hypot(p[0] - ax, p[1] - ay))
+                    break
+        if d_xy is not None:
+            dest_hint_by_ref[ref] = d_xy
+
     working: dict[str, dict[str, Any]] = {}
+    base_siblings: list[tuple[str, float, float, float]] = []
     for _sk, ref, shared_net, parent_ref, _hop_d, dist_hint, _needs_snap in candidates:
         pm = fp_meta[ref]
         # Resolve parent geometry (live anchor OR already-seeded parent in `working`)
@@ -2613,21 +2826,7 @@ def _detect_passive_autocomplete(
             key=lambda ap: math.hypot(pm["x_mm"] - ap["x_mm"], pm["y_mm"] - ap["y_mm"]),
         )
         dist_pin = math.hypot(pm["x_mm"] - target_pad["x_mm"], pm["y_mm"] - target_pad["y_mm"])
-
-        # Optional downstream destination hint (e.g. R5/R6 output pads pointing toward U3!)
-        dest_hint_xy: tuple[float, float] | None = None
-        for other_net in pm["nets"]:
-            if other_net == shared_net or is_gnd_net(other_net) or _is_global_power_net(other_net):
-                continue
-            for oref in net_to_refs.get(other_net, set()):
-                if oref == ref or oref == anchor_ref or oref == parent_ref or oref not in fp_meta:
-                    continue
-                om = fp_meta[oref]
-                if not om["is_offboard"]:
-                    dest_hint_xy = (om["x_mm"], om["y_mm"])
-                    break
-            if dest_hint_xy is not None:
-                break
+        dest_hint_xy = dest_hint_by_ref.get(ref)
 
         if pm["is_offboard"] or dist_pin > 4.0:
             seeded = _seed_passive_near_anchor_pin(
@@ -2640,6 +2839,7 @@ def _detect_passive_autocomplete(
                 keepouts,
                 dest_hint_xy=dest_hint_xy,
                 local_copper=local_copper,
+                sibling_poses=base_siblings,
             )
             if seeded is None and parent_meta is not anchor_meta:
                 # Fallback to main anchor if parent's neighborhood is tightly packed
@@ -2655,10 +2855,12 @@ def _detect_passive_autocomplete(
                         keepouts,
                         dest_hint_xy=dest_hint_xy,
                         local_copper=local_copper,
+                        sibling_poses=base_siblings,
                     )
             if seeded is None:
                 continue
             sx, sy, srot, sbb, spads = seeded
+            base_siblings.append((_ref_prefix(ref), sx, sy, srot))
             working[ref] = {
                 "ref": ref,
                 "value": pm["value"],
@@ -2962,6 +3164,52 @@ def _detect_passive_autocomplete(
     except Exception:
         copper_layers_here = 2
 
+    # Persistent per-component cache check: if this anchor + cluster + local obstacles haven't moved,
+    # return the EXACT fixed 3 deterministic (+ cached Smart) candidate list — zero dice rolling!
+    pkey = _placement_cache_key(snap, anchor_ref, parts_list)
+    cached_entry = _PERSISTENT_PLACEMENT_CACHE.get(pkey)
+    if cached_entry and cached_entry.get("candidates"):
+        pareto_candidates = [
+            {
+                **c,
+                "moves": [dict(m) for m in c["moves"]],
+                "routes": list(c.get("routes") or routes),
+            }
+            for c in cached_entry["candidates"]
+            if len(c.get("moves") or []) == len(parts_list)
+        ]
+        if cached_entry.get("smart_candidate"):
+            sc = cached_entry["smart_candidate"]
+            if len(sc.get("moves") or []) == len(parts_list):
+                pareto_candidates.append(
+                    {
+                        **sc,
+                        "moves": [dict(m) for m in sc["moves"]],
+                        "routes": list(sc.get("routes") or routes),
+                    }
+                )
+        if pareto_candidates:
+            return {
+                "kind": "passive_autocomplete",
+                "title": f"{archetype} Placement",
+                "archetype": archetype,
+                "stage": "ready",
+                "summary": summary,
+                "anchor_ref": anchor_ref,
+                "anchor_xy": (ax, ay),
+                "parts": parts_list,
+                "moves": list(pareto_candidates[0]["moves"]),
+                "routes": routes,
+                "candidates": pareto_candidates,
+                "candidate_index": 0,
+                "candidate_mode": pareto_candidates[0]["mode"],
+                "candidate_label": pareto_candidates[0]["label"],
+                "candidate_hint": pareto_candidates[0]["hint"],
+                "local_nets": cluster_local_nets,
+                "placement_cache_key": pkey,
+                "dismissal_key": _make_dismissal_key("passive_autocomplete", parts_list, (ax, ay)),
+            }
+
     style_prof = load_style_profile()
     pareto_modes = ordered_placement_modes(style_prof)
     base_candidate = {
@@ -2989,16 +3237,31 @@ def _detect_passive_autocomplete(
 
     seen_sigs = {_moves_sig(moves)}
 
-    def _build_alt_mode_moves(mode_meta: dict[str, str]) -> list[dict[str, Any]]:
+    def _build_alt_mode_moves(
+        mode_meta: dict[str, str],
+        *,
+        cand_order: list[Any] | None = None,
+        side_order_shift: int = 0,
+        tangent_sign: float = 1.0,
+        gap_scale: float = 1.0,
+        force_backside: bool | None = None,
+        prefer_alt_override: bool | None = None,
+        align_grid_override: float | None = None,
+    ) -> list[dict[str, Any]]:
         mp = placement_params_for_mode(mode_meta["id"], style_prof)
-        want_backside = mp.get("target_layer") == "B.Cu"
+        want_backside = (mp.get("target_layer") == "B.Cu") if force_backside is None else bool(force_backside)
         if want_backside and copper_layers_here < 2:
             return []
+        eff_prefer_alt = bool(mp["prefer_alternate_side"]) if prefer_alt_override is None else bool(prefer_alt_override)
+        eff_gap = float(mp["min_gap_mm"]) * float(gap_scale)
+        eff_grid = float(mp["align_grid_mm"]) if align_grid_override is None else float(align_grid_override)
         alt_obs = list(all_onboard_obs) + [(ab[0], ab[1], ab[2], ab[3], set(anchor_meta["sides"]))]
         alt_working: dict[str, dict[str, Any]] = {}
+        alt_siblings: list[tuple[str, float, float, float]] = []
         alt_moves: list[dict[str, Any]] = []
         any_flipped_back = False
-        for _sk, ref, shared_net, parent_ref, _hop_d, _dh, _ns in candidates:
+        ordered_cands = list(cand_order if cand_order is not None else candidates)
+        for _sk, ref, shared_net, parent_ref, _hop_d, _dh, _ns in ordered_cands:
             pm = fp_meta[ref]
             p_meta = alt_working.get(parent_ref) or fp_meta.get(parent_ref, anchor_meta)
             p_pads = [p for p in p_meta["pads"] if p["net"] == shared_net] or [p for p in anchor_meta["pads"] if p["net"] == shared_net]
@@ -3017,6 +3280,7 @@ def _detect_passive_autocomplete(
             if can_flip_back:
                 any_flipped_back = True
             eff_sides = {"F.Cu", "B.Cu"} if pm.get("has_pth") else {eff_layer}
+            d_hint = dest_hint_by_ref.get(ref)
             seeded = _seed_passive_near_anchor_pin(
                 pm,
                 p_meta,
@@ -3025,12 +3289,16 @@ def _detect_passive_autocomplete(
                 board_bbox,
                 alt_obs,
                 keepouts,
+                dest_hint_xy=d_hint,
                 local_copper=local_copper,
-                prefer_alternate_side=bool(mp["prefer_alternate_side"]),
-                min_gap_override=float(mp["min_gap_mm"]),
+                prefer_alternate_side=eff_prefer_alt,
+                min_gap_override=eff_gap,
                 edge_margin_override=float(mp["edge_margin_mm"]),
-                align_grid_mm=float(mp["align_grid_mm"]),
+                align_grid_mm=eff_grid,
                 target_layer=eff_layer,
+                sibling_poses=alt_siblings,
+                side_order_shift=side_order_shift,
+                tangent_sign=tangent_sign,
             )
             if seeded is None and p_meta is not anchor_meta:
                 a_pads = [p for p in anchor_meta["pads"] if p["net"] == shared_net]
@@ -3043,16 +3311,21 @@ def _detect_passive_autocomplete(
                         board_bbox,
                         alt_obs,
                         keepouts,
+                        dest_hint_xy=d_hint,
                         local_copper=local_copper,
-                        prefer_alternate_side=bool(mp["prefer_alternate_side"]),
-                        min_gap_override=float(mp["min_gap_mm"]),
+                        prefer_alternate_side=eff_prefer_alt,
+                        min_gap_override=eff_gap,
                         edge_margin_override=float(mp["edge_margin_mm"]),
-                        align_grid_mm=float(mp["align_grid_mm"]),
+                        align_grid_mm=eff_grid,
                         target_layer=eff_layer,
+                        sibling_poses=alt_siblings,
+                        side_order_shift=side_order_shift,
+                        tangent_sign=tangent_sign,
                     )
             if seeded is None:
                 continue
             sx, sy, srot, sbb, spads = seeded
+            alt_siblings.append((_ref_prefix(ref), sx, sy, srot))
             alt_working[ref] = {
                 **pm,
                 "x_mm": sx,
@@ -3079,9 +3352,18 @@ def _detect_passive_autocomplete(
             return []
         return alt_moves
 
-    # Generate alt Pareto candidates & filter through strict full-board zero-overlap gate!
+    # Build a FIXED set of 3 genuinely distinct deterministic Pareto candidates (+ optional Smart slot #4).
+    # Prioritize maximally distinct modes first (Direct -> Open Edge -> Bottom Layer B.Cu -> DFM Grid),
+    # then synthesize clean structural reorder / alternate-side variants if tight edges collapse a mode!
     if any_needs_snap:
-        for alt_m in pareto_modes[1:]:
+        # Put `backside` ahead of `dfm_grid` among the alt modes so 2+ layer boards always get a true B.Cu option in the 3 slots!
+        alt_modes_ordered = sorted(
+            pareto_modes[1:],
+            key=lambda m: 0 if m["id"] == "open_edge" else (1 if m["id"] == "backside" else 2),
+        )
+        for alt_m in alt_modes_ordered:
+            if len(pareto_candidates) >= 3:
+                break
             am = _build_alt_mode_moves(alt_m)
             if len(am) == len(moves) and _candidate_moves_collision_free(am):
                 sig = _moves_sig(am)
@@ -3097,6 +3379,61 @@ def _detect_passive_autocomplete(
                         }
                     )
 
+        # Structural reorder & alternate-quadrant fallbacks to guarantee 3 distinct deterministic options
+        if len(pareto_candidates) < 3:
+            # Reorder siblings within each hop depth (keeps hop-1 parents before hop-2 children!)
+            by_hop: dict[int, list[Any]] = defaultdict(list)
+            for c_item in candidates:
+                by_hop[int(c_item[4])].append(c_item)
+            rev_order = [item for h in sorted(by_hop) for item in reversed(by_hop[h])]
+            small_first = [
+                item
+                for h in sorted(by_hop)
+                for item in sorted(by_hop[h], key=lambda x: fp_meta[x[1]]["bbox_w"] * fp_meta[x[1]]["bbox_h"])
+            ]
+            fallback_specs = [
+                ("reordered", "Reordered Bank", "Mirrored sibling order & orthogonal alignment", rev_order, 1, -1.0, 1.0, False, True, 0.5),
+                ("compact_alt", "Compact Alt", "Alternate side ordering & tight escape", small_first, 2, -1.0, 0.75, False, False, 0.25),
+                ("spread_alt", "Wide Escape", "Generous routing corridor & mirrored tangents", rev_order, 3, -1.0, 1.35, False, False, 0.5),
+            ]
+            for f_id, f_lbl, f_hint, f_ord, f_sh, f_ts, f_gs, f_bs, f_alt, f_gr in fallback_specs:
+                if len(pareto_candidates) >= 3:
+                    break
+                am = _build_alt_mode_moves(
+                    pareto_modes[0],
+                    cand_order=f_ord,
+                    side_order_shift=f_sh,
+                    tangent_sign=f_ts,
+                    gap_scale=f_gs,
+                    force_backside=f_bs,
+                    prefer_alt_override=f_alt,
+                    align_grid_override=f_gr,
+                )
+                if len(am) == len(moves) and _candidate_moves_collision_free(am):
+                    sig = _moves_sig(am)
+                    if sig not in seen_sigs:
+                        seen_sigs.add(sig)
+                        pareto_candidates.append(
+                            {
+                                "mode": f_id,
+                                "label": f_lbl,
+                                "hint": f_hint,
+                                "moves": am,
+                                "routes": routes,
+                            }
+                        )
+
+    # Persist the fixed deterministic 3-candidate set so Tab cycling is 100% consistent across Esc / re-select!
+    _PERSISTENT_PLACEMENT_CACHE[pkey] = {
+        "candidates": [
+            {**c, "moves": [dict(m) for m in c["moves"]]}
+            for c in pareto_candidates[:3]
+        ],
+        "smart_candidate": (cached_entry or {}).get("smart_candidate"),
+    }
+    while len(_PERSISTENT_PLACEMENT_CACHE) > _MAX_PERSISTENT_CACHE:
+        _PERSISTENT_PLACEMENT_CACHE.pop(next(iter(_PERSISTENT_PLACEMENT_CACHE)), None)
+
     return {
         "kind": "passive_autocomplete",
         "title": f"{archetype} Placement",
@@ -3108,12 +3445,13 @@ def _detect_passive_autocomplete(
         "parts": parts_list,
         "moves": moves,
         "routes": routes,
-        "candidates": pareto_candidates,
+        "candidates": pareto_candidates[:3],
         "candidate_index": 0,
         "candidate_mode": pareto_candidates[0]["mode"],
         "candidate_label": pareto_candidates[0]["label"],
         "candidate_hint": pareto_candidates[0]["hint"],
         "local_nets": cluster_local_nets,
+        "placement_cache_key": pkey,
         "dismissal_key": _make_dismissal_key("passive_autocomplete", parts_list, (ax, ay)),
     }
 
@@ -3397,6 +3735,110 @@ def _detect_cluster_route_ready(
         "routes": [],
         "local_nets": unrouted_nets,
         "dismissal_key": _make_dismissal_key("cluster_route_ready", [anchor_ref, *unrouted_nets], (ax, ay)),
+    }
+
+
+def _detect_cluster_reroute_candidate(
+    snap: dict[str, Any],
+    selected_refs: list[str],
+) -> dict[str, Any] | None:
+    """Explicit reroute detector (Shift+Tab / Smart Route ONLY) when the selected cluster is ALREADY 100% routed.
+
+    Computes the tight internal cluster bounding box (`reroute_window`) so ONLY internal cluster
+    traces are ripped atomically when previewing a reroute (never touching unrelated board traces),
+    and Right-Click / Esc restores the engineer's original drawn traces losslessly!
+    """
+    fp_meta = snap["fp_meta"]
+    net_to_refs = snap["net_to_refs"]
+    tracks_by_net = snap["tracks_by_net"]
+
+    sel_onboard = [
+        r for r in selected_refs if r in fp_meta and not fp_meta[r]["is_offboard"] and not fp_meta[r]["is_mech"]
+    ]
+    if not sel_onboard:
+        return None
+    sel_onboard.sort(
+        key=lambda r: (0 if _ANCHOR_REF_RE.match(r) else 1, -len(fp_meta[r]["pads"]), _ref_sort_key(r))
+    )
+    anchor_ref = sel_onboard[0]
+    anchor_meta = fp_meta[anchor_ref]
+    ax, ay = anchor_meta["x_mm"], anchor_meta["y_mm"]
+
+    cluster_refs: set[str] = set(sel_onboard)
+    frontier: list[tuple[str, int]] = [(r, 0) for r in sel_onboard]
+    visited_r: set[str] = set(sel_onboard)
+    while frontier:
+        cur_r, depth = frontier.pop(0)
+        if depth >= 2:
+            continue
+        for net in fp_meta[cur_r]["nets"]:
+            if _is_unconnected_net(net) or is_gnd_net(net):
+                continue
+            refs_on_net = net_to_refs.get(net, set())
+            is_wide = (_is_global_power_net(net) or is_power_net(net)) and len(refs_on_net) >= 4
+            if is_wide and depth >= 1:
+                continue
+            for nb in refs_on_net:
+                if nb in visited_r or nb not in fp_meta:
+                    continue
+                nm = fp_meta[nb]
+                if nm["is_offboard"] or nm["is_mech"]:
+                    continue
+                if math.hypot(nm["x_mm"] - ax, nm["y_mm"] - ay) > (14.0 if is_wide else 24.0):
+                    continue
+                if is_wide and _ref_prefix(nb) != "C":
+                    continue
+                visited_r.add(nb)
+                cluster_refs.add(nb)
+                if len(nm["pads"]) <= 6:
+                    frontier.append((nb, depth + 1))
+
+    if len(cluster_refs) < 2:
+        return None
+
+    net_refs_map: dict[str, set[str]] = defaultdict(set)
+    for cref in cluster_refs:
+        for pn in fp_meta[cref]["nets"]:
+            if not _is_unconnected_net(pn) and not is_gnd_net(pn):
+                net_refs_map[pn].add(cref)
+
+    routed_local: list[str] = []
+    participating: set[str] = set()
+    for net in sorted(net_refs_map.keys()):
+        rset = net_refs_map[net]
+        if len(rset) < 2:
+            continue
+        if not (rset & set(sel_onboard)) and (_is_global_power_net(net) or is_power_net(net)):
+            continue
+        if tracks_by_net.get(net):
+            routed_local.append(net)
+            participating.update(rset)
+
+    if not routed_local:
+        return None
+
+    bbs = [fp_meta[r]["bbox"] for r in participating if r in fp_meta]
+    reroute_window = (
+        round(min(b[0] for b in bbs) - 2.0, 2),
+        round(min(b[1] for b in bbs) - 2.0, 2),
+        round(max(b[2] for b in bbs) + 2.0, 2),
+        round(max(b[3] for b in bbs) + 2.0, 2),
+    )
+    neighbor_parts = sorted(participating - {anchor_ref}, key=_ref_sort_key)
+    summary = f"Reroute {len(routed_local)} nets around {anchor_ref} (replaces existing internal traces)"
+    return {
+        "kind": "cluster_reroute",
+        "title": "Reroute Cluster",
+        "stage": "placed",
+        "summary": summary,
+        "anchor_ref": anchor_ref,
+        "anchor_xy": (ax, ay),
+        "parts": neighbor_parts,
+        "moves": [],
+        "routes": [],
+        "local_nets": routed_local,
+        "reroute_window": reroute_window,
+        "dismissal_key": _make_dismissal_key("cluster_reroute", [anchor_ref, *routed_local], (ax, ay)),
     }
 
 
@@ -3988,8 +4430,8 @@ def _route_local_nets_detailed(
         # Elastic Move: route strictly the broken nets to reconnect the moved footprint's pads to the live copper
         local_nets = explicit_local
         pad_subsets = {}
-    elif suggestion.get("kind") in ("cluster_route_ready", "multiselect_route") and explicit_local:
-        # Route strictly the unrouted nets detected for this selection (avoid re-routing already-routed nets!)
+    elif suggestion.get("kind") in ("cluster_route_ready", "multiselect_route", "cluster_reroute") and explicit_local:
+        # Route strictly the unrouted (or explicitly rerouted) nets for this selection
         local_nets = explicit_local
         pad_subsets = {n: pad_subsets[n] for n in local_nets if n in pad_subsets}
     else:
@@ -4894,6 +5336,54 @@ def _restore_route_preview(board: Any, suggestion: dict[str, Any]) -> int:
     return changed
 
 
+def _copper_diff_to_cache_entry(
+    mode_id: str,
+    post_tr: list[dict[str, Any]],
+    post_v: list[dict[str, Any]],
+    pre_tr_sigs: set[tuple[Any, ...]],
+    pre_v_sigs: set[tuple[Any, ...]],
+    routed_nets: list[str],
+    failed_nets: list[str],
+) -> dict[str, Any]:
+    """Convert added copper records into a portable `{segments, vias}` persistent cache record."""
+    segs: list[dict[str, Any]] = []
+    for r in post_tr:
+        sig = (r["net"], r["layer"], r["sx"], r["sy"], r["ex"], r["ey"])
+        if sig in pre_tr_sigs:
+            continue
+        lname = "B.Cu" if int(r["layer"]) == int(BoardLayer.BL_B_Cu) else "F.Cu"
+        segs.append(
+            {
+                "net": r["net"],
+                "layer": lname,
+                "width_mm": round(float(to_mm(r["width_nm"])), 3),
+                "start_mm": [round(float(to_mm(r["sx"])), 4), round(float(to_mm(r["sy"])), 4)],
+                "end_mm": [round(float(to_mm(r["ex"])), 4), round(float(to_mm(r["ey"])), 4)],
+            }
+        )
+    vias: list[dict[str, Any]] = []
+    for r in post_v:
+        sig = (r["net"], r["x"], r["y"])
+        if sig in pre_v_sigs:
+            continue
+        vias.append(
+            {
+                "net": r["net"],
+                "x_mm": round(float(to_mm(r["x"])), 4),
+                "y_mm": round(float(to_mm(r["y"])), 4),
+                "size_mm": round(float(to_mm(r["diam_nm"])), 3),
+                "drill_mm": round(float(to_mm(r["drill_nm"])), 3),
+            }
+        )
+    return {
+        "mode": mode_id,
+        "routed_nets": list(routed_nets),
+        "failed_nets": list(failed_nets),
+        "segments": segs,
+        "vias": vias,
+    }
+
+
 def preview_route_candidate(
     selected_refs: list[str] | None = None,
     suggestion_id: str | None = None,
@@ -4902,9 +5392,13 @@ def preview_route_candidate(
     preferred_provider: str | None = None,
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Preview a reversible Pareto Route candidate (Shift+Tab: Planar -> Shortest -> 3W Clear -> Smart Route).
+    """Preview a reversible Pareto Route candidate (Shift+Tab: Planar -> Direct -> Aggressive -> Smart Route).
 
-    Press Shift+Tab (or Tab) again to cycle candidates, Enter to commit, or Esc to cleanly revert all preview copper!
+    - Atomic visual swap: NEVER wipes the currently displayed route preview until the next route is ready!
+    - Persistent per-component route cache: caches Planar/Direct/Aggressive AND Smart Route keyed by
+      unchanged cluster+obstacle poses so returning to a component swaps in <25 ms!
+    - Respects existing traces: preserves routed nets when partially routed, and cleanly rips/replaces
+      ONLY internal cluster traces (reversibly!) when explicitly rerouting an already-routed cluster.
     """
     from tools.style_profile import load_style_profile, ordered_routing_modes, routing_params_for_mode
 
@@ -4924,10 +5418,6 @@ def preview_route_candidate(
             if not selected_refs or set(selected_refs).issubset(cl_refs):
                 sid, suggestion = st_sid, st_sugg
 
-    # Revert any existing route preview first so each candidate routes from the exact same clean baseline
-    if suggestion is not None and suggestion.get("stage") == "route_previewed":
-        _restore_route_preview(board, suggestion)
-
     if suggestion is None:
         pred = predict_ghost_suggestion(
             selected_refs=selected_refs,
@@ -4936,19 +5426,29 @@ def preview_route_candidate(
             ignore_dismissals=True,
         )
         if not pred.get("has_suggestion"):
-            return {
-                "ok": True,
-                "stage": "noop",
-                "message": "No unrouted nets found for the selected component(s)",
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
-        sid = pred["suggestion_id"]
-        suggestion = _ACTIVE_GHOST.get(sid)
-        if suggestion is None:
-            return {"ok": False, "error": "Suggestion expired."}
-        # If parts were still unplaced, commit their placement first before routing
-        if suggestion.get("stage") in ("ready", "previewed") and suggestion.get("moves"):
-            place_tab_suggestion(suggestion_id=sid, board=board)
+            # Explicit Shift+Tab on an ALREADY-ROUTED cluster -> offer respectful reversible reroute!
+            resolved_rr = _resolve_selected_refs(board, selected_refs)
+            rr_cand = _detect_cluster_reroute_candidate(_extract_board_snapshot(board), resolved_rr) if resolved_rr else None
+            if rr_cand is None:
+                return {
+                    "ok": True,
+                    "stage": "noop",
+                    "message": "No routable nets found for the selected component(s)",
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            sid = uuid.uuid4().hex[:10]
+            rr_cand["suggestion_id"] = sid
+            rr_cand["selection_key"] = tuple(sorted(set(resolved_rr)))
+            _store_active_ghost(sid, rr_cand)
+            suggestion = rr_cand
+        else:
+            sid = pred["suggestion_id"]
+            suggestion = _ACTIVE_GHOST.get(sid)
+            if suggestion is None:
+                return {"ok": False, "error": "Suggestion expired."}
+            # If parts were still unplaced, commit their placement first before routing
+            if suggestion.get("stage") in ("ready", "previewed") and suggestion.get("moves"):
+                place_tab_suggestion(suggestion_id=sid, board=board)
     elif suggestion.get("stage") in ("ready", "previewed") and suggestion.get("moves"):
         place_tab_suggestion(suggestion_id=sid, board=board)
 
@@ -4980,46 +5480,137 @@ def preview_route_candidate(
         visited.append(m_id)
     suggestion["visited_route_modes"] = visited
 
-    # Snapshot copper BEFORE ripping/routing so Esc or next Shift+Tab restores cleanly
-    pre_tr, pre_v = _snapshot_copper_records(board)
-    pre_tr_uids = {r["uid"] for r in pre_tr if r["uid"]}
-    pre_v_uids = {r["uid"] for r in pre_v if r["uid"]}
-    pre_tr_sigs = {(r["net"], r["layer"], r["sx"], r["sy"], r["ex"], r["ey"]) for r in pre_tr}
-    pre_v_sigs = {(r["net"], r["x"], r["y"]) for r in pre_v}
+    # Compute persistent route cache key (cluster + local obstacle poses)
+    anchor_ref = str(suggestion.get("anchor_ref") or "")
+    cluster_refs = {anchor_ref} | {str(r) for r in (suggestion.get("parts") or [])}
+    cluster_refs.discard("")
+    local_nets_key = list(suggestion.get("local_nets") or [])
+    rkey = (
+        _route_cache_key(board, cluster_refs, local_nets_key)
+        if suggestion.get("kind") not in ("elastic_heal", "channel_replication") and local_nets_key
+        else None
+    )
 
-    ripped_tr: list[dict[str, Any]] = []
-    ripped_v: list[dict[str, Any]] = []
+    # Atomic swap manager: keeps the currently previewed route VISIBLE on screen while the next
+    # route is loading (waiting on background Rust worker or LLM!), swapping only once ready!
+    had_old_preview = suggestion.get("stage") == "route_previewed"
+    old_preview_undo = dict(suggestion.get("route_preview_undo") or {}) if had_old_preview else None
+    swapped_state: dict[str, Any] = {
+        "done": False,
+        "pre_tr": [],
+        "pre_v": [],
+        "pre_tr_uids": set(),
+        "pre_v_uids": set(),
+        "pre_tr_sigs": set(),
+        "pre_v_sigs": set(),
+        "ripped_tr": [],
+        "ripped_v": [],
+    }
+
+    def _ensure_swapped_baseline(*, rip_reroute: bool = True) -> None:
+        if swapped_state["done"]:
+            return
+        if had_old_preview:
+            _restore_route_preview(board, suggestion)
+        pre_tr, pre_v = _snapshot_copper_records(board)
+        swapped_state["pre_tr"] = pre_tr
+        swapped_state["pre_v"] = pre_v
+        swapped_state["pre_tr_uids"] = {r["uid"] for r in pre_tr if r["uid"]}
+        swapped_state["pre_v_uids"] = {r["uid"] for r in pre_v if r["uid"]}
+        swapped_state["pre_tr_sigs"] = {(r["net"], r["layer"], r["sx"], r["sy"], r["ex"], r["ey"]) for r in pre_tr}
+        swapped_state["pre_v_sigs"] = {(r["net"], r["x"], r["y"]) for r in pre_v}
+        if rip_reroute and suggestion.get("kind") == "cluster_reroute" and suggestion.get("reroute_window"):
+            r_tr, r_v = _rip_local_heal_stubs(
+                board,
+                list(suggestion.get("local_nets") or []),
+                suggestion["reroute_window"],
+            )
+            swapped_state["ripped_tr"] = r_tr
+            swapped_state["ripped_v"] = r_v
+        swapped_state["done"] = True
+
+    # Kick off background precomputation for sibling deterministic tiers (only when not rerouting/healing)
+    if suggestion.get("kind") not in ("elastic_heal", "cluster_reroute"):
+        _start_route_precompute_async(suggestion, board, board_was_explicit, data_dir=data_dir)
+
     stitched_nets: list[str] = []
     stitched_tracks = 0
     elastic_remaining: list[str] | None = None
-    if suggestion.get("kind") == "elastic_heal":
-        # Tier 1 (`planar`): try trace-preserving surgical 45-deg nudge/stitch FIRST so we respect
-        # the engineer's existing trace layout instead of ripping up their work!
+    routed_nets: list[str] = []
+    failed_nets: list[str] = []
+    tracks_created = 0
+    vias_created = 0
+    route_err = ""
+
+    # Fast path 0: Persistent cache hit for ANY mode (including cached Smart Route!) -> atomic <25ms swap!
+    persisted_hit = get_cached_route_candidate(rkey, m_id)
+    if persisted_hit is not None and (persisted_hit.get("segments") or persisted_hit.get("vias")):
+        _ensure_swapped_baseline()
+        inj_tr, inj_v = _inject_cached_route_preview(board, persisted_hit)
+        routed_nets = list(persisted_hit.get("routed_nets") or [])
+        failed_nets = list(persisted_hit.get("failed_nets") or [])
+        tracks_created = inj_tr
+        vias_created = inj_v
+    elif suggestion.get("kind") == "elastic_heal":
+        _ensure_swapped_baseline(rip_reroute=False)
         if m_id == "planar":
             stitched_nets, rem_nets, stitched_tracks = _surgical_elastic_stitch(board, suggestion)
             elastic_remaining = rem_nets
             if rem_nets and suggestion.get("heal_window"):
-                ripped_tr, ripped_v = _rip_local_heal_stubs(board, rem_nets, suggestion["heal_window"])
+                r_tr, r_v = _rip_local_heal_stubs(board, rem_nets, suggestion["heal_window"])
+                swapped_state["ripped_tr"].extend(r_tr)
+                swapped_state["ripped_v"].extend(r_v)
         elif suggestion.get("heal_window"):
-            ripped_tr, ripped_v = _rip_local_heal_stubs(
+            r_tr, r_v = _rip_local_heal_stubs(
                 board,
                 list(suggestion.get("broken_nets") or suggestion.get("local_nets") or []),
                 suggestion["heal_window"],
             )
+            swapped_state["ripped_tr"].extend(r_tr)
+            swapped_state["ripped_v"].extend(r_v)
+        routed_nets = list(stitched_nets)
+        tracks_created = stitched_tracks
+        if not (elastic_remaining == [] and stitched_nets):
+            if m_id == "smart":
+                from tools.smart_tab import smart_route_tab_suggestion
 
-    routed_nets: list[str] = list(stitched_nets)
-    failed_nets: list[str] = []
-    tracks_created = stitched_tracks
-    vias_created = 0
-    route_err = ""
+                sr = smart_route_tab_suggestion(
+                    selected_refs=selected_refs,
+                    suggestion_id=sid,
+                    board=board,
+                    data_dir=data_dir,
+                    preferred_provider=preferred_provider,
+                    preview=True,
+                )
+                if sid:
+                    _store_active_ghost(sid, suggestion)
+                routed_nets = list(sr.get("routed_nets") or [])
+                failed_nets = list(sr.get("failed_nets") or [])
+                tracks_created = int(sr.get("tracks_created") or 0)
+                vias_created = int(sr.get("vias_created") or 0)
+                route_err = str(sr.get("route_error") or sr.get("error") or "")
+            else:
+                base_clr = 0.2
+                try:
+                    from tools.design_rules import load_project_rules_dict
 
-    # Kick off background precomputation for sibling routing tiers if not already started
-    _start_route_precompute_async(suggestion, board, board_was_explicit, data_dir=data_dir)
-
-    if suggestion.get("kind") == "elastic_heal" and elastic_remaining == [] and stitched_nets:
-        # 100% healed via surgical trace-preserving stitch — zero rip-up needed!
-        pass
+                    base_clr = float((load_project_rules_dict(board).get("rules") or {}).get("min_clearance_mm") or 0.2)
+                except Exception:
+                    pass
+                m_params = routing_params_for_mode(m_id, prof, copper_layers=copper_layers, base_clearance_mm=base_clr)
+                route_target_sugg = (
+                    {**suggestion, "local_nets": elastic_remaining, "broken_nets": elastic_remaining}
+                    if elastic_remaining is not None
+                    else suggestion
+                )
+                r_res = _route_local_nets_detailed(route_target_sugg, board, board_was_explicit, mode_params=m_params)
+                routed_nets = list(stitched_nets) + [n for n in (r_res.get("routed_nets") or []) if n not in stitched_nets]
+                failed_nets = list(r_res.get("failed_nets") or [])
+                tracks_created = stitched_tracks + int(r_res.get("tracks_created") or 0)
+                vias_created = int(r_res.get("vias_created") or 0)
+                route_err = str(r_res.get("error") or "")
     elif suggestion.get("kind") == "channel_replication" and m_id != "smart":
+        _ensure_swapped_baseline()
         targets = (suggestion.get("channel_plan") or {}).get("target_channels") or []
         can_use_global = (not board_was_explicit) or bool(os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip())
         if targets and can_use_global:
@@ -5045,7 +5636,7 @@ def preview_route_candidate(
     elif m_id == "smart":
         from tools.smart_tab import smart_route_tab_suggestion
 
-        # Keep suggestion alive in _ACTIVE_GHOST during preview so Enter commits & Esc reverts!
+        # Keep the old route preview VISIBLE while the LLM thinks; swap atomically right before injecting!
         sr = smart_route_tab_suggestion(
             selected_refs=selected_refs,
             suggestion_id=sid,
@@ -5053,7 +5644,10 @@ def preview_route_candidate(
             data_dir=data_dir,
             preferred_provider=preferred_provider,
             preview=True,
+            pre_swap_callback=_ensure_swapped_baseline,
+            exclude_preview_undo=old_preview_undo,
         )
+        _ensure_swapped_baseline()
         if sid:
             _store_active_ghost(sid, suggestion)
         routed_nets = list(sr.get("routed_nets") or [])
@@ -5072,8 +5666,6 @@ def preview_route_candidate(
         except Exception:
             pass
 
-        # Run selected tier; if deterministic tier routes 0 nets OR produces the exact same track geometry
-        # as the previous previewed route, auto-escalate progressively (Planar -> Direct -> Aggressive)!
         prev_route_sig = suggestion.get("last_route_sig")
         tried_modes = [idx]
         while True:
@@ -5090,16 +5682,24 @@ def preview_route_candidate(
                 visited.append(m_id)
                 suggestion["visited_route_modes"] = visited
 
-            # Use instant pre-computed background route cache when available (<25ms swap!)
-            pre_map = suggestion.get("precomputed_routes") or {}
-            pre_evs = suggestion.get("precompute_events") or {}
-            cached_route = pre_map.get(m_id)
-            if cached_route is None and m_id in pre_evs and suggestion.get("kind") != "elastic_heal":
-                # If background worker is already mid-solve for this mode, wait briefly instead of duplicating work
-                pre_evs[m_id].wait(timeout=4.5)
+            # Check persistent cache OR background precomputed worker WHILE old preview stays visible!
+            cached_route = get_cached_route_candidate(rkey, m_id)
+            if cached_route is None:
+                pre_map = suggestion.get("precomputed_routes") or {}
+                pre_evs = suggestion.get("precompute_events") or {}
                 cached_route = pre_map.get(m_id)
+                if cached_route is None and m_id in pre_evs:
+                    pre_evs[m_id].wait(timeout=4.5)
+                    cached_route = pre_map.get(m_id)
 
-            if cached_route is not None and suggestion.get("kind") != "elastic_heal":
+            # Atomically swap out old preview ONLY once we are ready to inject or solve!
+            _ensure_swapped_baseline()
+            pre_tr_uids = swapped_state["pre_tr_uids"]
+            pre_v_uids = swapped_state["pre_v_uids"]
+            pre_tr_sigs = swapped_state["pre_tr_sigs"]
+            pre_v_sigs = swapped_state["pre_v_sigs"]
+
+            if cached_route is not None and (cached_route.get("segments") or cached_route.get("vias")):
                 inj_tr, inj_v = _inject_cached_route_preview(board, cached_route)
                 routed_nets = list(cached_route.get("routed_nets") or [])
                 failed_nets = list(cached_route.get("failed_nets") or [])
@@ -5108,19 +5708,13 @@ def preview_route_candidate(
                 route_err = ""
             else:
                 m_params = routing_params_for_mode(m_id, prof, copper_layers=copper_layers, base_clearance_mm=base_clr)
-                route_target_sugg = (
-                    {**suggestion, "local_nets": elastic_remaining, "broken_nets": elastic_remaining}
-                    if (suggestion.get("kind") == "elastic_heal" and elastic_remaining is not None)
-                    else suggestion
-                )
-                r_res = _route_local_nets_detailed(route_target_sugg, board, board_was_explicit, mode_params=m_params)
-                routed_nets = list(stitched_nets) + [n for n in (r_res.get("routed_nets") or []) if n not in stitched_nets]
+                r_res = _route_local_nets_detailed(suggestion, board, board_was_explicit, mode_params=m_params)
+                routed_nets = list(r_res.get("routed_nets") or [])
                 failed_nets = list(r_res.get("failed_nets") or [])
-                tracks_created = stitched_tracks + int(r_res.get("tracks_created") or 0)
+                tracks_created = int(r_res.get("tracks_created") or 0)
                 vias_created = int(r_res.get("vias_created") or 0)
                 route_err = str(r_res.get("error") or "")
 
-            # Check if we got real new distinct copper; if 0 nets routed or identical to previous, escalate!
             cand_post_tr, cand_post_v = _snapshot_copper_records(board)
             cand_added_tr = sorted(
                 (r["net"], r["layer"], r["sx"], r["sy"], r["ex"], r["ey"])
@@ -5134,11 +5728,18 @@ def preview_route_candidate(
             )
             cur_sig = (tuple(cand_added_tr), tuple(cand_added_v))
 
+            # Persist this tier's result into persistent cache so future Tab/Shift+Tab is instant!
+            if rkey is not None and (cand_added_tr or cand_added_v):
+                cache_route_candidate(
+                    rkey,
+                    m_id,
+                    _copper_diff_to_cache_entry(m_id, cand_post_tr, cand_post_v, pre_tr_sigs, pre_v_sigs, routed_nets, failed_nets),
+                )
+
             need_escalate = (
                 not mode_id
                 and (not routed_nets or (prev_route_sig is not None and cur_sig == prev_route_sig and len(cand_added_tr) > 0))
             )
-            # Only escalate to next deterministic (non-smart) tier if we haven't tried it yet
             next_idx = (idx + 1) % len(r_cands)
             if (
                 need_escalate
@@ -5146,7 +5747,6 @@ def preview_route_candidate(
                 and r_cands[next_idx]["id"] != "smart"
                 and (not board_was_explicit or bool(os.environ.get("KICAD_PILOT_HEADLESS_PCB", "").strip()))
             ):
-                # Roll back the empty/duplicate attempt before escalating to the next more aggressive tier
                 tmp_undo = {
                     "added_track_uids": [r["uid"] for r in cand_post_tr if r["uid"] and r["uid"] not in pre_tr_uids],
                     "added_via_uids": [r["uid"] for r in cand_post_v if r["uid"] and r["uid"] not in pre_v_uids],
@@ -5163,7 +5763,15 @@ def preview_route_candidate(
             suggestion["last_route_sig"] = cur_sig
             break
 
-    # Compute exact added copper diff for lossless rollback on next cycle or Esc
+    _ensure_swapped_baseline()
+    pre_tr_uids = swapped_state["pre_tr_uids"]
+    pre_v_uids = swapped_state["pre_v_uids"]
+    pre_tr_sigs = swapped_state["pre_tr_sigs"]
+    pre_v_sigs = swapped_state["pre_v_sigs"]
+    ripped_tr = swapped_state["ripped_tr"]
+    ripped_v = swapped_state["ripped_v"]
+
+    # Compute exact added copper diff for lossless rollback on next cycle or Right-Click/Esc
     post_tr, post_v = _snapshot_copper_records(board)
     added_tr_uids = [r["uid"] for r in post_tr if r["uid"] and r["uid"] not in pre_tr_uids]
     added_v_uids = [r["uid"] for r in post_v if r["uid"] and r["uid"] not in pre_v_uids]
@@ -5177,6 +5785,14 @@ def preview_route_candidate(
         for r in post_v
         if (r["net"], r["x"], r["y"]) not in pre_v_sigs
     ]
+
+    # Persist Smart Route (and any freshly solved tier!) into persistent per-component cache!
+    if rkey is not None and (added_tr_sigs or added_v_sigs):
+        cache_route_candidate(
+            rkey,
+            m_id,
+            _copper_diff_to_cache_entry(m_id, post_tr, post_v, pre_tr_sigs, pre_v_sigs, routed_nets, failed_nets),
+        )
 
     suggestion["route_preview_undo"] = {
         "added_track_uids": added_tr_uids,

@@ -925,6 +925,25 @@ def smart_preview_tab_suggestion(
     anchor_ref = sugg["anchor_ref"]
     seed_moves = list(sugg["moves"])
     part_refs = [m["ref"] for m in seed_moves]
+    pkey = sugg.get("placement_cache_key") or ghost_tab._placement_cache_key(snap, anchor_ref, part_refs)
+
+    # Check persistent per-component cache first: if Smart Placement was already computed for this
+    # unchanged component + local obstacle neighborhood, return it in <15ms with ZERO LLM call!
+    cached_smart = (ghost_tab._PERSISTENT_PLACEMENT_CACHE.get(pkey) or {}).get("smart_candidate")
+    if cached_smart and len(cached_smart.get("moves") or []) == len(seed_moves):
+        sugg["moves"] = [dict(m) for m in cached_smart["moves"]]
+        cands = [c for c in list(sugg.get("candidates") or []) if c.get("mode") != "smart"][:3]
+        cands.append({**cached_smart, "moves": [dict(m) for m in cached_smart["moves"]]})
+        sugg["candidates"] = cands
+        sugg["candidate_index"] = len(cands) - 1
+        sugg["candidate_mode"] = "smart"
+        sugg["candidate_label"] = "Smart"
+        sugg["candidate_hint"] = str(cached_smart.get("hint") or "Cached Smart placement")
+        prev = ghost_tab.preview_tab_suggestion(suggestion_id=sid, board=board)
+        prev["mode"] = "smart_llm_cached"
+        prev["llm_source"] = "cache"
+        prev["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return prev
 
     prompt = _build_compact_cluster_prompt(snap, anchor_ref, part_refs, seed_moves)
     llm_obj, llm_source = _call_fast_llm_json(prompt, data_dir=data_dir)
@@ -945,7 +964,7 @@ def smart_preview_tab_suggestion(
         if validated:
             sugg["moves"] = validated
             used_llm = True
-            cands = list(sugg.get("candidates") or [])
+            cands = [c for c in list(sugg.get("candidates") or []) if c.get("mode") != "smart"][:3]
             smart_entry = {
                 "mode": "smart",
                 "label": "Smart",
@@ -953,13 +972,13 @@ def smart_preview_tab_suggestion(
                 "moves": validated,
                 "routes": list(sugg.get("routes") or []),
             }
-            cands = [c for c in cands if c.get("mode") != "smart"]
             cands.append(smart_entry)
             sugg["candidates"] = cands
             sugg["candidate_index"] = len(cands) - 1
             sugg["candidate_mode"] = "smart"
             sugg["candidate_label"] = "Smart"
             sugg["candidate_hint"] = smart_entry["hint"]
+            ghost_tab.cache_smart_placement_candidate(pkey, smart_entry)
 
     prev = ghost_tab.preview_tab_suggestion(suggestion_id=sid, board=board)
     prev["mode"] = "smart_llm" if used_llm else "smart_deterministic"
@@ -1139,7 +1158,7 @@ def _validate_manual_traces(
             w_mm = round(max(rule_w, min(w_req, max(rule_w * 1.25, 1.5))), 3)
         except (TypeError, ValueError):
             w_mm = rule_w
-        raw_wps = item.get("waypoints")
+        raw_wps = item.get("waypoints") or item.get("points") or item.get("path") or item.get("coords")
         if not isinstance(raw_wps, list) or len(raw_wps) < 2:
             continue
         pts: list[tuple[float, float]] = []
@@ -1304,12 +1323,16 @@ def smart_route_tab_suggestion(
     data_dir: Path | None = None,
     preferred_provider: str | None = None,
     preview: bool = False,
+    pre_swap_callback: Any = None,
+    exclude_preview_undo: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Smart Tab Routing (`Space+Tab` when parts are already placed):
-    1) Single-shot fast LLM routing planner proposes clean planar `manual_traces` + priority `autoroute_order`.
-    2) Every manual trace is strictly validated against Edge.Cuts, other-net pads/NPTH, and existing copper.
-    3) Validated planar traces are injected directly; any remaining unrouted nets run via Rust A* in the
-       LLM's priority order (never injecting shorts!)."""
+    """Smart Tab Routing (`Space+Tab` or cycling to Smart Route):
+    1) Single-shot fast LLM routing planner proposes clean planar `manual_traces` + priority `autoroute_order`
+       WHILE keeping any existing preview visible on screen (`pre_swap_callback` runs right before swap!).
+    2) Only injects LLM manual traces for nets where they COMPLETELY connect the cluster pads (never leaves
+       partial stubs blocking A*!).
+    3) Routes all remaining nets via Aggressive multi-layer Rust A* in LLM priority order, followed by an
+       automatic Pass-2 Finer-Grid / Neck-Down Rescue on any stubborn congested nets!"""
     t0 = time.perf_counter()
     board_was_explicit = board is not None
     if board is None:
@@ -1335,31 +1358,88 @@ def smart_route_tab_suggestion(
             ignore_dismissals=True,
         )
         if not pred.get("has_suggestion"):
-            return {
-                "ok": False,
-                "error": "No unrouted nets found for the selected component(s).",
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
-        sid = pred["suggestion_id"]
-        sugg = ghost_tab._ACTIVE_GHOST.get(sid)
-        if sugg is None:
-            return {"ok": False, "error": "Suggestion expired."}
-        if sugg.get("stage") in ("ready", "previewed") and sugg.get("moves"):
-            ghost_tab.place_tab_suggestion(suggestion_id=sid, board=board)
+            resolved_rr = ghost_tab._resolve_selected_refs(board, selected_refs)
+            rr_cand = ghost_tab._detect_cluster_reroute_candidate(ghost_tab._extract_board_snapshot(board), resolved_rr) if resolved_rr else None
+            if rr_cand is None:
+                return {
+                    "ok": False,
+                    "error": "No routable nets found for the selected component(s).",
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            sid = uuid.uuid4().hex[:10] if "uuid" in globals() else "smartrr"
+            rr_cand["suggestion_id"] = sid
+            ghost_tab._store_active_ghost(sid, rr_cand)
+            sugg = rr_cand
+        else:
+            sid = pred["suggestion_id"]
+            sugg = ghost_tab._ACTIVE_GHOST.get(sid)
+            if sugg is None:
+                return {"ok": False, "error": "Suggestion expired."}
+            if sugg.get("stage") in ("ready", "previewed") and sugg.get("moves"):
+                ghost_tab.place_tab_suggestion(suggestion_id=sid, board=board)
 
     anchor_ref = str(sugg.get("anchor_ref") or "")
     cluster_refs = {anchor_ref} | {str(r) for r in (sugg.get("parts") or [])}
     cluster_refs.discard("")
+    # Expand cluster_refs to include any placed 2-hop nearby parts sharing local nets with cluster_refs
+    # so Smart Route NEVER misses a connected resistor/diode/cap in the subcircuit!
+    snap_raw = ghost_tab._extract_board_snapshot(board)
+    fp_raw = snap_raw["fp_meta"]
+    net_to_refs_raw = snap_raw["net_to_refs"]
+    if anchor_ref in fp_raw and sugg.get("kind") not in ("multiselect_route", "elastic_heal"):
+        ax_r, ay_r = fp_raw[anchor_ref]["x_mm"], fp_raw[anchor_ref]["y_mm"]
+        frontier_r = list(cluster_refs)
+        for _hop in range(2):
+            nxt_f: list[str] = []
+            for cr in frontier_r:
+                cm = fp_raw.get(cr)
+                if not cm:
+                    continue
+                for pn in cm["nets"]:
+                    if ghost_tab._is_unconnected_net(pn) or ghost_tab.is_gnd_net(pn):
+                        continue
+                    rset = net_to_refs_raw.get(pn, set())
+                    is_wide = (ghost_tab._is_global_power_net(pn) or ghost_tab.is_power_net(pn)) and len(rset) >= 4
+                    for nb in rset:
+                        if nb in cluster_refs or nb not in fp_raw:
+                            continue
+                        nm = fp_raw[nb]
+                        if nm["is_offboard"] or nm["is_mech"] or len(nm["pads"]) >= 12:
+                            continue
+                        if math.hypot(nm["x_mm"] - ax_r, nm["y_mm"] - ay_r) > (14.0 if is_wide else 24.0):
+                            continue
+                        if is_wide and ghost_tab._ref_prefix(nb) != "C":
+                            continue
+                        cluster_refs.add(nb)
+                        nxt_f.append(nb)
+            frontier_r = nxt_f
+
     pad_subsets = ghost_tab._build_cluster_pad_subsets(board, cluster_refs)
     explicit_local = [str(n) for n in (sugg.get("local_nets") or []) if str(n).strip()]
-    if sugg.get("kind") in ("cluster_route_ready", "multiselect_route", "elastic_heal") and explicit_local:
+    if sugg.get("kind") in ("multiselect_route", "elastic_heal", "cluster_reroute") and explicit_local:
         local_nets = explicit_local
         pad_subsets = {} if sugg.get("kind") == "elastic_heal" else {n: pad_subsets[n] for n in local_nets if n in pad_subsets}
     else:
-        local_nets = list(pad_subsets.keys()) if pad_subsets else explicit_local
+        # Merge explicit_local + ALL unrouted intra-cluster nets in `pad_subsets` so nothing in the cluster is missed!
+        merged: list[str] = list(explicit_local)
+        tr_raw = snap_raw["tracks_by_net"]
+        via_raw = snap_raw.get("vias_by_net") or {}
+        for n in pad_subsets:
+            if n in merged:
+                continue
+            pads_n = [
+                (p["x_mm"], p["y_mm"], p["radius_mm"], bool(p.get("is_pth", False)), fp_raw[cref]["layer"])
+                for cref in cluster_refs
+                if cref in fp_raw
+                for p in fp_raw[cref]["pads"]
+                if p["net"] == n
+            ]
+            if len(pads_n) >= 2 and not ghost_tab._cluster_net_is_fully_routed(pads_n, tr_raw.get(n, []), via_raw.get(n, [])):
+                merged.append(n)
+        local_nets = merged if merged else list(pad_subsets.keys())
 
     if not local_nets:
-        if sid:
+        if sid and not preview:
             ghost_tab._ACTIVE_GHOST.pop(sid, None)
         return {
             "ok": True,
@@ -1376,30 +1456,54 @@ def smart_route_tab_suggestion(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
-    # Resolve per-net NetClass width/clearance rules
+    # Resolve per-net NetClass width/clearance rules + board copper layer count
     net_rules: dict[str, tuple[float, float]] = {}
+    base_clr = 0.2
     try:
         from tools.design_rules import load_project_rules_dict, resolve_net_rule
 
         proj_rules = load_project_rules_dict(board)
+        base_clr = float((proj_rules.get("rules") or {}).get("min_clearance_mm") or 0.2)
     except Exception:
         proj_rules = None
+    try:
+        copper_layers = int(board.get_copper_layer_count())
+    except Exception:
+        copper_layers = 2
     for n in local_nets:
-        w, c = 0.2, 0.2
+        w, c = 0.2, base_clr
         if proj_rules is not None:
             try:
                 r = resolve_net_rule(proj_rules, n)
                 w = float(r.get("track_width_mm") or 0.2)
-                c = float(r.get("clearance_mm") or 0.2)
+                c = float(r.get("clearance_mm") or base_clr)
             except Exception:
                 pass
         net_rules[n] = (w, c)
 
-    snap = ghost_tab._extract_board_snapshot(board)
+    # Strip outgoing preview tracks from the snapshot passed to the LLM prompt so the old preview
+    # can stay 100% VISIBLE on screen while the LLM plans against the clean baseline!
+    snap = snap_raw
+    if isinstance(exclude_preview_undo, dict) and exclude_preview_undo.get("added_track_sigs"):
+        from kipy.util.units import from_mm as _fmm
+
+        excl_sigs = set(exclude_preview_undo.get("added_track_sigs") or ())
+        filtered_tracks: dict[str, list[dict[str, Any]]] = {}
+        for tnet, trs in (snap_raw.get("tracks_by_net") or {}).items():
+            kept = []
+            for tr in trs:
+                lid = 31 if tr.get("layer") == "B.Cu" else 0
+                sig = (tnet, lid, int(_fmm(tr["sx"])), int(_fmm(tr["sy"])), int(_fmm(tr["ex"])), int(_fmm(tr["ey"])))
+                if sig not in excl_sigs:
+                    kept.append(tr)
+            if kept:
+                filtered_tracks[tnet] = kept
+        snap = {**snap_raw, "tracks_by_net": filtered_tracks}
+
     dps, _ = ghost_tab._split_diff_pairs(local_nets, fp_meta=snap.get("fp_meta"), board=board)
     dp_net_set = {n for _, p, q in dps for n in (p, q)}
 
-    # 1) Single-shot fast LLM routing planner
+    # 1) Single-shot fast LLM routing planner (runs BEFORE pre_swap_callback so old preview stays visible!)
     r_prompt = _build_compact_route_prompt(snap, cluster_refs, local_nets, net_rules, dp_net_set)
     llm_obj, llm_source = _call_fast_llm_json(
         r_prompt,
@@ -1420,16 +1524,47 @@ def smart_route_tab_suggestion(
         elif llm_source in ("no_api_key", "no_config"):
             llm_source = cli_source
 
+    # Swap out the old preview atomically NOW that the LLM plan is ready!
+    if callable(pre_swap_callback):
+        pre_swap_callback()
+
+    # Re-snapshot clean baseline after atomic swap before validating & injecting manual traces
+    snap_clean = ghost_tab._extract_board_snapshot(board)
     manual_segs_added = 0
     used_llm = False
     llm_order: list[str] = []
     if isinstance(llm_obj, dict):
         raw_manual = llm_obj.get("manual_traces")
         if isinstance(raw_manual, list) and raw_manual:
-            validated = _validate_manual_traces(snap, set(local_nets), net_rules, raw_manual)
+            validated = _validate_manual_traces(snap_clean, set(local_nets), net_rules, raw_manual)
             if validated:
-                manual_segs_added = _inject_validated_manual_traces(board, validated)
-                used_llm = True
+                # ONLY inject manual traces for nets where they COMPLETELY connect all cluster pads
+                # (never inject partial broken stubs that block Rust A*!)
+                by_net_val: dict[str, list[dict[str, Any]]] = {}
+                for vt in validated:
+                    by_net_val.setdefault(vt["net"], []).append(vt)
+                complete_traces: list[dict[str, Any]] = []
+                fp_cl = snap_clean["fp_meta"]
+                tr_cl = snap_clean["tracks_by_net"]
+                via_cl = snap_clean.get("vias_by_net") or {}
+                for vnet, vlist in by_net_val.items():
+                    pads_v = [
+                        (p["x_mm"], p["y_mm"], p["radius_mm"], bool(p.get("is_pth", False)), fp_cl[cref]["layer"])
+                        for cref in cluster_refs
+                        if cref in fp_cl
+                        for p in fp_cl[cref]["pads"]
+                        if p["net"] == vnet
+                    ]
+                    sim_tracks = list(tr_cl.get(vnet, [])) + [
+                        {"sx": sx, "sy": sy, "ex": ex, "ey": ey, "width_mm": vt["width_mm"], "layer": vt["layer"]}
+                        for vt in vlist
+                        for sx, sy, ex, ey in vt["segments"]
+                    ]
+                    if len(pads_v) < 2 or ghost_tab._cluster_net_is_fully_routed(pads_v, sim_tracks, via_cl.get(vnet, [])):
+                        complete_traces.extend(vlist)
+                if complete_traces:
+                    manual_segs_added = _inject_validated_manual_traces(board, complete_traces)
+                    used_llm = True
         raw_ord = llm_obj.get("autoroute_order")
         if isinstance(raw_ord, list) and raw_ord:
             llm_order = [str(n).strip() for n in raw_ord if str(n).strip() in set(local_nets)]
@@ -1462,7 +1597,7 @@ def smart_route_tab_suggestion(
         order_idx = {n: idx for idx, n in enumerate(llm_order)}
         remaining_nets.sort(key=lambda n: (order_idx.get(n, 999), n))
 
-    # 3) Route remaining nets cleanly via Rust A* (one priority wave at a time if LLM ordered them, else 2-wave)
+    # 3) Route remaining nets cleanly via Aggressive multi-layer Rust A* (+ Pass-2 Fine-Grid Rescue!)
     routed_nets = list(already_routed)
     failed_nets: list[str] = []
     tracks_created = manual_segs_added
@@ -1470,16 +1605,21 @@ def smart_route_tab_suggestion(
     route_err = ""
 
     if remaining_nets:
-        from tools.style_profile import routing_params_for_mode
+        from tools.style_profile import load_style_profile, routing_params_for_mode
 
+        prof = load_style_profile(data_dir)
         sub_sugg = {
             **sugg,
             "kind": "elastic_heal" if sugg.get("kind") == "elastic_heal" else "cluster_route_ready",
+            "parts": sorted(cluster_refs - {anchor_ref}, key=ghost_tab._ref_sort_key),
             "local_nets": remaining_nets,
         }
-        # Smart Route finishes remaining nets with Aggressive multi-layer Rust A* (full budget, shove, under-body)
-        # so it actually closes tough congested nets that standard fast A* dropped!
-        agg_params = routing_params_for_mode("aggressive")
+        agg_params = routing_params_for_mode(
+            "aggressive",
+            prof,
+            copper_layers=copper_layers,
+            base_clearance_mm=base_clr,
+        )
         r_res = ghost_tab._route_local_nets_detailed(
             sub_sugg,
             board,
@@ -1491,6 +1631,32 @@ def smart_route_tab_suggestion(
         tracks_created += int(r_res.get("tracks_created") or 0)
         vias_created += int(r_res.get("vias_created") or 0)
         route_err = str(r_res.get("error") or "")
+
+        # Pass-2 Full-Budget / Under-Body Rescue on any stubborn congested nets (e.g. 0.5mm Type-C pitch!)
+        if failed_nets:
+            rescue_params = {
+                **agg_params,
+                "fast": False,
+                "body_keepouts": False,
+                "clearance_mm": round(max(0.15, base_clr * 0.85), 3),
+                "via_cost": min(120, int(agg_params.get("via_cost") or 180)),
+                "allow_blocker_shove": True,
+                "allow_escalation": True,
+                "negotiate": True,
+            }
+            rescue_sugg = {**sub_sugg, "local_nets": list(failed_nets)}
+            r_res2 = ghost_tab._route_local_nets_detailed(
+                rescue_sugg,
+                board,
+                board_was_explicit,
+                mode_params=rescue_params,
+            )
+            routed_nets.extend(n for n in (r_res2.get("routed_nets") or []) if n not in routed_nets)
+            failed_nets = [n for n in (r_res2.get("failed_nets") or []) if n not in routed_nets]
+            tracks_created += int(r_res2.get("tracks_created") or 0)
+            vias_created += int(r_res2.get("vias_created") or 0)
+            if not failed_nets:
+                route_err = ""
 
     if sid and not preview:
         ghost_tab._ACTIVE_GHOST.pop(sid, None)

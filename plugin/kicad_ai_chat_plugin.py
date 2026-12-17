@@ -1112,6 +1112,7 @@ class AIChatWebPanel(wx.Panel):
         self._cursor_attach: dict | None = None
         self._cursor_live_poses: list[dict] | None = None
         self._preview_started_ts: float = 0.0
+        self._last_right_cancel_ts: float = 0.0
         self._last_sel_push_ts: float = 0.0
 
         owner = wx.GetTopLevelParent(parent) or parent
@@ -1225,6 +1226,7 @@ class AIChatWebPanel(wx.Panel):
                     (wx.EVT_KEY_DOWN, self._on_char_hook),
                     (wx.EVT_LEFT_DOWN, self._on_canvas_left_down),
                     (wx.EVT_RIGHT_DOWN, self._on_canvas_right_down),
+                    (wx.EVT_RIGHT_UP, self._on_canvas_right_up),
                 ):
                     try:
                         cw.Unbind(ev_type, handler=hfn)
@@ -1763,16 +1765,14 @@ class AIChatWebPanel(wx.Panel):
                         ch.Bind(wx.EVT_KEY_DOWN, self._on_char_hook)
                         ch.Bind(wx.EVT_LEFT_DOWN, self._on_canvas_left_down)
                         ch.Bind(wx.EVT_RIGHT_DOWN, self._on_canvas_right_down)
+                        ch.Bind(wx.EVT_RIGHT_UP, self._on_canvas_right_up)
                         self._bound_canvas_wins.append(ch)
                         already.add(id(ch))
                     except Exception:
                         pass
 
     def _on_canvas_left_down(self, evt) -> None:
-        """Left-click on PCB canvas while previewing:
-        - Cursor-attached Channel Duplicate -> drop & commit right at cursor!
-        - Pinned Pareto Placement or Route preview -> cancel & restore cleanly!
-        """
+        """Left-click on PCB canvas while previewing -> COMMIT/SELECT (placements, routes, AND replicates)!"""
         try:
             if (
                 not self._destroyed
@@ -1785,21 +1785,20 @@ class AIChatWebPanel(wx.Panel):
                 and (time.monotonic() - self._preview_started_ts) > 0.18
                 and self._is_pcb_canvas_target(evt.GetEventObject())
             ):
-                if self._cursor_attach is not None and self._active_ghost.get("stage") == "previewed":
-                    poses = list(self._cursor_live_poses) if (self._cursor_attach.get("engaged") and self._cursor_live_poses) else None
-                    self._stop_cursor_attach()
-                    self._commit_tab_preview(final_poses=poses)
-                    return  # Swallow click so KiCad doesn't deselect or drag underneath!
-                # Pinned placement or route preview: clicking canvas cancels & restores!
+                poses = (
+                    list(self._cursor_live_poses)
+                    if (self._cursor_attach is not None and self._cursor_attach.get("engaged") and self._cursor_live_poses)
+                    else None
+                )
                 self._stop_cursor_attach()
-                self._dismiss_active_ghost()
-                return
+                self._commit_tab_preview(final_poses=poses)
+                return  # Swallow click so KiCad doesn't deselect or drag underneath!
         except Exception:
             pass
         evt.Skip()
 
     def _on_canvas_right_down(self, evt) -> None:
-        """Right-click on PCB canvas while previewing -> cancel & revert (same as Esc, no context menu)."""
+        """Right-click on PCB canvas while previewing -> ESCAPE/CANCEL & revert cleanly (no context menu)."""
         try:
             if (
                 not self._destroyed
@@ -1811,9 +1810,19 @@ class AIChatWebPanel(wx.Panel):
                 and self._active_ghost.get("stage") in ("previewed", "route_previewed")
                 and self._is_pcb_canvas_target(evt.GetEventObject())
             ):
+                self._last_right_cancel_ts = time.monotonic()
                 self._stop_cursor_attach()
                 self._dismiss_active_ghost()
                 return  # Swallow right-click so KiCad's context menu doesn't pop up!
+        except Exception:
+            pass
+        evt.Skip()
+
+    def _on_canvas_right_up(self, evt) -> None:
+        """Swallow matching EVT_RIGHT_UP right after a Right-Click cancel so KiCad's context menu stays closed."""
+        try:
+            if (time.monotonic() - self._last_right_cancel_ts) < 0.45:
+                return
         except Exception:
             pass
         evt.Skip()
@@ -1929,24 +1938,18 @@ class AIChatWebPanel(wx.Panel):
                         else:
                             self._cycle_tab_candidate(live_refs)
                     return
-                # Space+D -> Duplicate sibling channel (Stamp-and-Chain cursor carry; plain D = KiCad Drag!)
+                # Shift+D -> Replicate sibling channel (100% free in KiCad 10; leaves D=Drag and Cmd+D=Duplicate untouched!)
                 if (
                     code in (ord("D"), ord("d"))
+                    and evt.ShiftDown()
                     and not evt.CmdDown()
                     and not evt.AltDown()
-                    and not evt.ShiftDown()
                     and not is_ctrl
                 ):
-                    space_held_d = False
-                    try:
-                        space_held_d = bool(wx.GetKeyState(wx.WXK_SPACE))
-                    except Exception:
-                        space_held_d = False
-                    if space_held_d:
-                        self._last_char_hook_key = (code, now_ts)
-                        live_refs = _get_live_selected_refs()
-                        self._run_duplicate_tab(live_refs)
-                        return
+                    self._last_char_hook_key = (code, now_ts)
+                    live_refs = _get_live_selected_refs()
+                    self._run_duplicate_tab(live_refs)
+                    return
                 if (
                     code in (ord("R"), ord("r"))
                     and self._cursor_attach is not None
@@ -1971,8 +1974,13 @@ class AIChatWebPanel(wx.Panel):
                     self._last_char_hook_key = (code, now_ts)
                     self._flip_cursor_preview()
                     return
+                ukey = 0
+                try:
+                    ukey = int(evt.GetUnicodeKey())
+                except Exception:
+                    ukey = 0
                 if (
-                    code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER)
+                    (code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, 13, 10) or ukey in (13, 10))
                     and isinstance(self._active_ghost, dict)
                     and self._active_ghost.get("stage") in ("previewed", "route_previewed")
                     and not evt.CmdDown()
@@ -2017,6 +2025,9 @@ class AIChatWebPanel(wx.Panel):
     def _poll_ghost_tab_if_enabled(self, selected_refs: list[str]) -> None:
         """Off-thread debounced Tab Assist prediction poll via POST /ghost/predict (zero canvas clutter)."""
         if self._destroyed or _app_exiting or not self._ghost_enabled or self._editor != "pcb" or self._tab_busy:
+            return
+        # NEVER overwrite or race an active unconfirmed placement/route preview!
+        if isinstance(self._active_ghost, dict) and self._active_ghost.get("stage") in ("previewed", "route_previewed"):
             return
         self._ghost_req_seq += 1
         seq = self._ghost_req_seq
@@ -2129,7 +2140,7 @@ class AIChatWebPanel(wx.Panel):
             cnt = int(data.get("candidate_count") or 1)
             wx.CallAfter(
                 self._set_kicad_status,
-                f"KiCad Pilot: {idx}/{cnt} {lbl} — Tab to cycle, Enter to place, Click/Esc to cancel",
+                f"KiCad Pilot: {idx}/{cnt} {lbl} — Tab cycle · Left-Click/Enter place · Right-Click/Esc cancel",
             )
 
         threading.Thread(target=_worker, daemon=True).start()

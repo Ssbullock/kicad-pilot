@@ -2,7 +2,7 @@
 
 **Cursor-style Tab Autocomplete, `Cmd+K` Inline Edits, Stamp-and-Chain Channel Replication, and a 55-Tool KiCad 9/10 MCP Engineering Harness — natively docked inside KiCad's PCB & Schematic Editors.**
 
-Plug KiCad directly into **Claude Code**, **Cursor**, **OpenAI Codex**, **Antigravity**, or **Direct API (BYOK)** (Gemini / Anthropic / OpenAI / OpenRouter — no CLI required) — or use the native docked **AI Chat** panel and sub-second **Tab Assist** right inside KiCad with live **Accept / Reject** review diffs.
+Plug KiCad directly into **Claude Code**, **Cursor**, **OpenAI Codex**, **Antigravity**, or **Direct API (BYOK)** (Gemini / Anthropic / OpenAI / OpenRouter / TrustedRouter — no CLI required) — or use the native docked **AI Chat** panel and sub-second **Tab Assist** right inside KiCad with live **Accept / Reject** review diffs.
 
 ![KiCad Pilot live demo: group move with rerouting, multi-channel replication, and per-change diff review inside KiCad](docs/screenshots/demo.gif)
 
@@ -65,7 +65,7 @@ Before moving a single footprint or laying copper, Plan Mode analyzes schematic 
 
 - **Pure KiCad IPC MCP Server (`--mcp-only` = Zero SWIG):** `mcp_server.py` and all **55 consolidated tools** run purely over the KiCad 9/10 IPC API (`kicad-python`) + `kicad-cli` with **zero `pcbnew` / SWIG dependency** by default (only the opt-in headless mode, `KICAD_PILOT_HEADLESS_PCB`, used by `evals/`, drives a `pcbnew` subprocess), compatible with both `mcp` 1.x and 2.x.
 - **Non-Destructive Live IPC Editing:** Every PCB edit happens live in KiCad RAM via the KiCad 9/10 IPC API (`kicad-python`). Tools never overwrite your saved `.kicad_pcb` on disk — `Cmd+Z` / `Ctrl+Z` and **Discard Changes** always work cleanly.
-- **Direct API (BYOK) + BYO CLI Agents:** Paste an API key for **Gemini**, **Anthropic**, **OpenAI**, or **OpenRouter** right inside the docked `API` settings modal (zero CLI setup required), or switch between **Claude Code**, **OpenAI Codex**, and **Antigravity**.
+- **Direct API (BYOK) + BYO CLI Agents:** Paste an API key for **Gemini**, **Anthropic**, **OpenAI**, **OpenRouter**, or **TrustedRouter** right inside the docked `API` settings modal (zero CLI setup required), or switch between **Claude Code**, **OpenAI Codex**, and **Antigravity**.
 - **Hardened Local Backend & Least-Privilege Execution:** Strict `Host` allowlist (anti-DNS-rebinding), `Origin`/`Referer`/`Sec-Fetch-Site` enforcement (anti-CSRF), race-safe `0600` session token (`X-KiCad-Pilot-Token`, zero cookies on `127.0.0.1`), attachment path confinement + upload size caps, and sandboxed least-privilege CLI flags.
 - **Cursor-Style Review Changes & Staged Schematic Diffs:**
   - Click any change row or `@ref` / net chip in chat to highlight footprints, nets, tracks, or pins live across PCB and Schematic.
@@ -86,7 +86,7 @@ Before moving a single footprint or laying copper, Plan Mode analyzes schematic 
 - **Python 3.10+**
 - **Linux (Debian/Ubuntu) — for the docked `AI Chat` panel only:** `sudo apt install python3-wxgtk-webview4.0` *(not needed for `--mcp-only`)*
 - At least one AI backend:
-  - **Direct API (BYOK):** Gemini, Anthropic, OpenAI, or OpenRouter API key (configured inside the docked `API` button — no CLI needed)
+  - **Direct API (BYOK):** Gemini, Anthropic, OpenAI, OpenRouter, or TrustedRouter API key (configured inside the docked `API` button — no CLI needed)
   - **OR** an MCP client / CLI agent: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Cursor](https://cursor.com), [OpenAI Codex CLI](https://github.com/openai/codex) (`codex`), or Antigravity (`agy`)
 - *(Optional, recommended for Rust A\* & Dubins diff-pair autorouting)* [KiCadRoutingTools](https://github.com/Ssbullock/KiCadRoutingTools) — installed automatically with PCM or `--with-router`, at the exact commit pinned in [`router.lock`](router.lock) using prebuilt wheels (no Rust toolchain required).
 

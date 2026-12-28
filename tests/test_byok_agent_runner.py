@@ -108,8 +108,9 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     d = tmp_path / "kp_data"
     d.mkdir()
     monkeypatch.setattr(server, "DATA_DIR", d)
-    for env_k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"):
+    for env_k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "TRUSTEDROUTER_API_KEY"):
         monkeypatch.delenv(env_k, raising=False)
+    monkeypatch.setattr(agent_runner, "_MODEL_LIST_CACHE", {})
     return d
 
 
@@ -481,6 +482,88 @@ def test_agent_runner_openai_compatible_tool_loop(isolated_data_dir: Path, monke
     assert any(e["type"] == "token" and "1 footprint" in e["text"] for e in events)
 
 
+def test_agent_runner_trustedrouter_tool_loop(isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KICAD_PILOT_PLAN_STATE_FILE", str(isolated_data_dir / "plan_state.json"))
+    monkeypatch.setenv("TRUSTEDROUTER_API_KEY", "sk-tr-test-key-777777")
+    # A key saved for another provider must not follow the switch.
+    agent_runner.save_provider_config(
+        {"provider": "openai_compatible", "api_key": "sk-or-test-key-999999", "base_url": "http://localhost:11434/v1"},
+        data_dir=isolated_data_dir,
+    )
+    pub = agent_runner.save_provider_config({"provider": "trustedrouter"}, data_dir=isolated_data_dir)
+    assert pub["key_source"] == "env"
+    assert pub["model"] == "anthropic/claude-sonnet-5.5"
+    assert pub["base_url"] == "https://api.trustedrouter.com/v1"
+
+    box = {"reads": 0, "moves": [], "r1_x": 10.0}
+    seen: list[dict[str, Any]] = []
+    call = {"id": "call_1", "type": "function", "function": {"name": "get_board_summary", "arguments": "{}"}}
+    replies = [
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "assistant", "content": "Board has 1 footprint."},
+    ]
+
+    def fake_post(url, headers=None, params=None, json=None, timeout=None):
+        seen.append({"url": url, "headers": headers, "json": json})
+        return _FakeHTTPResp(200, {"choices": [{"message": replies.pop(0)}]})
+
+    convo: dict[str, Any] = {"local_id": "c-tr", "messages": [], "changes": []}
+    msg: dict[str, Any] = {"id": "m-tr", "role": "assistant", "text": "", "reasoning": "", "steps": []}
+
+    async def _run() -> None:
+        async for _ in agent_runner.stream_direct_api(
+            convo,
+            msg,
+            "Inspect board",
+            data_dir=isolated_data_dir,
+            system_prompt="System.",
+            tools=_make_demo_tools(box),
+        ):
+            pass
+
+    with mock.patch.object(agent_runner.requests, "post", side_effect=fake_post):
+        asyncio.run(_run())
+
+    assert box["reads"] == 1
+    assert msg["text"] == "Board has 1 footprint."
+    assert {s["url"] for s in seen} == {"https://api.trustedrouter.com/v1/chat/completions"}
+    headers = seen[0]["headers"]
+    assert headers["Authorization"] == "Bearer sk-tr-test-key-777777"
+    assert headers["X-Title"] == "KiCad Pilot"
+    assert headers["X-TrustedRouter-Lenient"] == "true"
+    assert "HTTP-Referer" not in headers
+    assert seen[0]["json"]["tools"][0]["type"] == "function"
+    assert [m["tool_call_id"] for m in seen[1]["json"]["messages"] if m["role"] == "tool"] == ["call_1"]
+
+
+def test_provider_models_endpoint_lists_live_tool_models_without_key(live_server) -> None:
+    port, host_hdr, tok, data_dir = live_server
+    auth = {"Host": host_hdr, server.TOKEN_HEADER: tok}
+    path = "/settings/provider/models?provider="
+    agent_runner.save_provider_config(
+        {"provider": "trustedrouter", "api_key": "sk-tr-test-key-777777"}, data_dir=data_dir
+    )
+    rows = [{"id": f"lab/model-{i}", "name": f"Model {i}", "supported_parameters": ["tools"]} for i in range(600)]
+    rows.append({"id": "lab/no-tools", "name": "No tools", "supported_parameters": ["max_tokens"]})
+    replies = [_FakeHTTPResp(503, "busy"), _FakeHTTPResp(200, {"data": rows})]
+
+    with mock.patch.object(agent_runner.requests, "get", side_effect=lambda *a, **k: replies.pop(0)) as fake_get:
+        assert _req(port, "GET", path + "trustedrouter", {"Host": host_hdr})[0] == 401
+        assert json.loads(_req(port, "GET", path + "anthropic", auth)[2])["models"] == []
+        assert fake_get.call_count == 0
+
+        assert _req(port, "GET", path + "trustedrouter", auth)[0] == 502
+        for _ in range(2):  # a failure is not kept, a list is
+            st, _, raw = _req(port, "GET", path + "trustedrouter", auth)
+            models = json.loads(raw)["models"]
+            assert st == 200 and len(models) == 600
+            assert models[0] == {"id": "lab/model-0", "label": "Model 0"}
+        assert fake_get.call_count == 2
+
+    assert fake_get.call_args.args == ("https://api.trustedrouter.com/v1/models?output_modalities=text",)
+    assert fake_get.call_args.kwargs["headers"] == {"X-Title": "KiCad Pilot"}
+
+
 def test_agent_runner_gemini_tool_loop(isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KICAD_PILOT_PLAN_STATE_FILE", str(isolated_data_dir / "plan_state.json"))
     agent_runner.save_provider_config(
@@ -809,9 +892,13 @@ def test_ui_html_script_passes_node_check_and_has_byok_controls() -> None:
         'id="apiModelInput"',
         'id="apiBaseUrlInput"',
         'id="byokBanner"',
+        'id="apiModelList"',
         "/settings/provider",
+        "/settings/provider/models",
     ):
         assert needle in html, f"Missing expected BYOK UI element {needle} in ui.html"
+    select = html.split('id="apiProviderSelect"', 1)[1].split("</select>", 1)[0]
+    assert re.findall(r'<option value="(\w+)"', select) == list(agent_runner.VALID_PROVIDERS)
 
     m = re.search(r"<script>([\s\S]*?)</script>", html)
     assert m is not None

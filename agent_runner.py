@@ -2,12 +2,13 @@
 
 Provides:
 - Secure provider configuration store (`DATA_DIR/.provider_config.json`, strict `0600` POSIX permissions)
-  with environment variable fallback (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`)
+  with environment variable fallback (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`,
+  `TRUSTEDROUTER_API_KEY`)
   and safe public redaction (never returns or logs raw API keys).
 - Lean in-process tool schema builder (prefers `tools.consolidated.CONSOLIDATED_TOOLS`, falls back to `tools.ALL_TOOLS`)
   with Plan Mode filtering (sends ONLY read-only + planning-safe tools when Plan Mode is active) and hard write-lock.
-- Direct HTTP clients via `requests.post` (`asyncio.to_thread`) for 4 providers:
-  `anthropic`, `openai`, `gemini`, and `openai_compatible` (OpenRouter / Ollama / vLLM / custom).
+- Direct HTTP clients via `requests.post` (`asyncio.to_thread`) for 5 providers:
+  `anthropic`, `openai`, `gemini`, `openai_compatible` (OpenRouter / Ollama / vLLM / custom), and `trustedrouter`.
 - Multi-turn agentic tool-calling loop with in-process before/after board & schematic snapshot capture,
   mid-loop cancellation, and SSE events compatible with `server.py` and `ui.html`.
 """
@@ -22,6 +23,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
@@ -48,6 +50,8 @@ DEFAULT_MAX_TURNS = 20
 FAST_MODE_MAX_TURNS = 6
 DEFAULT_CONNECT_TIMEOUT_S = 15
 DEFAULT_READ_TIMEOUT_S = 180
+MODEL_LIST_READ_TIMEOUT_S = 30
+MODEL_LIST_TTL_S = 3600.0
 MAX_TOOL_RESULT_CHARS = 60_000
 MAX_HISTORY_MESSAGES = 20
 
@@ -170,9 +174,40 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "trustedrouter": {
+        "id": "trustedrouter",
+        "label": "TrustedRouter",
+        "default_model": "anthropic/claude-sonnet-5.5",
+        "default_base_url": "https://api.trustedrouter.com/v1",
+        "models_url": "https://api.trustedrouter.com/v1/models?output_modalities=text",
+        "env_vars": ["TRUSTEDROUTER_API_KEY"],
+        "models": [
+            {
+                "id": "anthropic/claude-sonnet-5.5",
+                "label": "Claude Sonnet 5.5 (TrustedRouter)",
+                "description": "Anthropic via TrustedRouter",
+            },
+            {
+                "id": "openai/gpt-6.2-sol",
+                "label": "GPT-6.2 Sol (TrustedRouter)",
+                "description": "OpenAI via TrustedRouter",
+            },
+            {
+                "id": "google/gemini-3.8-flash",
+                "label": "Gemini 3.8 Flash (TrustedRouter)",
+                "description": "Google via TrustedRouter",
+            },
+            {
+                "id": "deepseek/deepseek-v4-flash",
+                "label": "DeepSeek V4 Flash (TrustedRouter)",
+                "description": "DeepSeek via TrustedRouter",
+            },
+        ],
+    },
 }
 
 VALID_PROVIDERS = tuple(PROVIDER_PRESETS.keys())
+OPENAI_WIRE_PROVIDERS = ("openai", "openai_compatible", "trustedrouter")
 
 
 # ---------------------------------------------------------------------------
@@ -618,7 +653,7 @@ def build_tool_schemas(
 ) -> list[dict[str, Any]]:
     """Build lean tool schemas filtered for Plan Mode / allowlist and formatted for the target provider.
 
-    `wire_format`: `"canonical" | "anthropic" | "openai" | "openai_compatible" | "gemini"`.
+    `wire_format`: `"canonical" | "anthropic" | "openai" | "openai_compatible" | "trustedrouter" | "gemini"`.
     """
     fns = list(tools_list) if tools_list is not None else _load_default_tools()
     if tool_allowlist is not None:
@@ -643,7 +678,7 @@ def build_tool_schemas(
             }
             for t in canonical
         ]
-    if wire_format in ("openai", "openai_compatible"):
+    if wire_format in OPENAI_WIRE_PROVIDERS:
         return [
             {
                 "type": "function",
@@ -834,7 +869,7 @@ def _execute_tool_sync(
 
 
 # ---------------------------------------------------------------------------
-# 4-Provider Direct HTTP Client (`anthropic`, `openai`, `gemini`, `openai_compatible`)
+# 5-Provider Direct HTTP Client (`anthropic`, `openai`, `gemini`, `openai_compatible`, `trustedrouter`)
 # ---------------------------------------------------------------------------
 
 
@@ -905,6 +940,45 @@ def _raise_for_provider_status(resp: requests.Response, provider: str, model: st
         f"API error (HTTP {code}) from {provider} ({model}){suffix}",
         status_code=code,
     )
+
+
+_MODEL_LIST_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
+
+
+def list_provider_models(provider: str) -> list[dict[str, str]]:
+    """Return `[{id, label}]` of a provider's tool-calling models from its public list (sends no API key)."""
+    preset = PROVIDER_PRESETS.get(provider) or {}
+    url = str(preset.get("models_url") or "")
+    if not url:
+        return []
+    cached = _MODEL_LIST_CACHE.get(provider)
+    if cached and time.monotonic() - cached[0] < MODEL_LIST_TTL_S:
+        return cached[1]
+
+    try:
+        resp = requests.get(
+            url,
+            headers={"X-Title": "KiCad Pilot"},
+            timeout=(DEFAULT_CONNECT_TIMEOUT_S, MODEL_LIST_READ_TIMEOUT_S),
+        )
+    except requests.RequestException as exc:
+        raise ProviderAPIError(f"Network error loading models from {provider}: {exc}") from exc
+    _raise_for_provider_status(resp, provider, "model list", "")
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise ProviderAPIError(f"Invalid model list from {provider}.") from exc
+
+    rows = data.get("data") if isinstance(data, dict) else None
+    models = [
+        {"id": str(m["id"]), "label": str(m.get("name") or m["id"])}
+        for m in (rows if isinstance(rows, list) else [])
+        if isinstance(m, dict) and m.get("id") and "tools" in (m.get("supported_parameters") or [])
+    ]
+    if not models:
+        raise ProviderAPIError(f"Invalid model list from {provider}.")
+    _MODEL_LIST_CACHE[provider] = (time.monotonic(), models)
+    return models
 
 
 def _post_json_sync(
@@ -1018,6 +1092,10 @@ def _call_openai_sync(
     if "openrouter.ai" in base_url.lower():
         headers["HTTP-Referer"] = "https://kicad-pilot.local"
         headers["X-Title"] = "KiCad Pilot"
+    elif provider == "trustedrouter":
+        headers["X-Title"] = "KiCad Pilot"
+        # Leave out `tool_choice` for models that do not list it, instead of refusing the request.
+        headers["X-TrustedRouter-Lenient"] = "true"
 
     wire_msgs: list[dict[str, Any]] = []
     if system_prompt:
@@ -1279,7 +1357,7 @@ class AgentRunner:
                         messages=messages,
                         tools=tool_schemas,
                     )
-                elif provider in ("openai", "openai_compatible"):
+                elif provider in OPENAI_WIRE_PROVIDERS:
                     resp = await asyncio.to_thread(
                         _call_openai_sync,
                         provider=provider,
@@ -1419,7 +1497,7 @@ class AgentRunner:
                         ],
                     }
                 )
-            elif provider in ("openai", "openai_compatible"):
+            elif provider in OPENAI_WIRE_PROVIDERS:
                 for tc, res_str, _is_err in tool_results_for_turn:
                     messages.append(
                         {

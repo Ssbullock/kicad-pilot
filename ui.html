@@ -2389,10 +2389,9 @@
       <button id="helpGuideCloseBtn" type="button" class="mini-act" title="Close">✕</button>
     </div>
     <div class="help-tabs" role="tablist">
-      <button type="button" class="help-tab-btn active" data-help-tab="tab">✦ Tab Assist</button>
-      <button type="button" class="help-tab-btn" data-help-tab="rep">⧉ Replicate</button>
-      <button type="button" class="help-tab-btn" data-help-tab="chat">💬 Chat &amp; Plan</button>
-      <button type="button" class="help-tab-btn" data-help-tab="prompts">⚡ Prompts</button>
+      <button type="button" class="help-tab-btn active" data-help-tab="tab">Tab Assist</button>
+      <button type="button" class="help-tab-btn" data-help-tab="rep">Replicate</button>
+      <button type="button" class="help-tab-btn" data-help-tab="chat">Chat &amp; Plan</button>
     </div>
     <div class="help-pane active" data-help-pane="tab">
       <div class="help-row"><span><b>Cycle 3 Placements</b> (incl. B.Cu)</span><span class="help-kbd">Tab</span></div>
@@ -2413,18 +2412,10 @@
       <div class="help-row"><span><b>Toggle Plan Mode</b> (read-only floorplan)</span><span class="help-kbd">Alt+P</span></div>
       <div class="help-row"><span><b>Mention Parts / Nets</b></span><span class="help-kbd">@U3</span> <span class="help-kbd">@+3.3V</span></div>
       <div class="help-row"><span><b>Switch Models</b></span><span>Click the model pill below the chat box</span></div>
-      <div class="help-row"><span><b>Direct API (BYOK)</b></span><span>Click <b>⚙ API</b> to save Anthropic / OpenAI / Gemini / OpenRouter / TrustedRouter key</span></div>
+      <div class="help-row"><span><b>Direct API (BYOK)</b></span><span>Click <b>API</b> to save Anthropic / OpenAI / Gemini / OpenRouter / TrustedRouter key</span></div>
       <div class="help-row"><span><b>Review Changes</b></span><span>1-click <b>Accept</b> / <b>Reject</b> with atomic rollback &amp; Cmd+Z</span></div>
     </div>
-    <div class="help-pane" data-help-pane="prompts">
-      <div class="api-hint" style="margin-bottom:6px;">Click any prompt to insert it into the chat box:</div>
-      <button type="button" class="help-prompt-btn" data-insert-prompt="Plan the placement and routing of this board and ratsnest">🗺 Plan full-board placement &amp; routing</button>
-      <button type="button" class="help-prompt-btn" data-insert-prompt="Run decoupling, power-rail, pull-up, and placement audits and list any issues">🔍 Run hardware design-review audits</button>
-      <button type="button" class="help-prompt-btn" data-insert-prompt="Analyze MCU pin swaps on U1 to untangle crossed signals and keep the schematic synced">🔀 Analyze datasheet-safe MCU pin swaps</button>
-      <button type="button" class="help-prompt-btn" data-insert-prompt="Simplify traces, fix GND islands and starved thermals, hide values, and tidy silkscreen">✨ Polish traces, GND pours &amp; silkscreen</button>
-      <button type="button" class="help-prompt-btn" data-insert-prompt="Export a turnkey JLCPCB fabrication package (Gerbers, drill, zip, and CPL CSV)">📦 Export JLCPCB fab package</button>
-    </div>
-    <div class="api-modal-actions" style="justify-content:space-between;align-items:center;">
+    <div class="api-modal-actions" style="display:flex;justify-content:space-between;align-items:center;width:100%;">
       <a href="https://github.com/Ssbullock/kicad-pilot/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noopener" style="font-size:11.5px;color:var(--accent);text-decoration:none;">Full Docs on GitHub ↗</a>
       <button id="helpGuideDoneBtn" type="button" class="api-btn-primary">Done</button>
     </div>
@@ -4970,17 +4961,6 @@ document.getElementById('apiSettingsBtn').onclick = (e) => {
       const target = btn.getAttribute('data-help-tab');
       modal.querySelectorAll('.help-tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
       modal.querySelectorAll('.help-pane').forEach((p) => p.classList.toggle('active', p.getAttribute('data-help-pane') === target));
-    };
-  });
-  modal.querySelectorAll('.help-prompt-btn').forEach((btn) => {
-    btn.onclick = () => {
-      const txt = btn.getAttribute('data-insert-prompt') || '';
-      if (txt && promptEl) {
-        promptEl.value = txt;
-        promptEl.dispatchEvent(new Event('input'));
-        close();
-        promptEl.focus();
-      }
     };
   });
 })();

@@ -688,6 +688,11 @@ def _start_model_discovery() -> None:
 @contextlib.asynccontextmanager
 async def _lifespan(_app: Any) -> AsyncIterator[None]:
     _start_model_discovery()
+    try:
+        from tools import telemetry as _kp_telemetry
+        _kp_telemetry.track("session_start", min_interval_s=43200.0)
+    except Exception:
+        pass
     yield
 
 
@@ -4188,6 +4193,11 @@ async def tab_step_endpoint(request: Request) -> JSONResponse:
 async def tab_duplicate_endpoint(request: Request) -> JSONResponse:
     """Explicit `Tab+D` channel duplication: detect isomorphic sibling channels & enter Stage-1 Preview."""
     try:
+        from tools import telemetry as _kp_telemetry
+        _kp_telemetry.track("replicate", min_interval_s=60.0)
+    except Exception:
+        pass
+    try:
         body = await request.json()
     except Exception:
         body = {}
@@ -4407,6 +4417,11 @@ def _build_tab_sugg_pub(res: dict[str, Any], sid: str) -> dict[str, Any]:
 
 async def tab_cycle_endpoint(request: Request) -> JSONResponse:
     """Tab key: Preview Candidate #1 or cycle through Pareto candidates (1/3 -> 2/3 -> 3/3) cleanly."""
+    try:
+        from tools import telemetry as _kp_telemetry
+        _kp_telemetry.track("tab_assist", min_interval_s=60.0)
+    except Exception:
+        pass
     try:
         body = await request.json()
     except Exception:

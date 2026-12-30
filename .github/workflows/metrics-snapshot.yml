@@ -1,0 +1,86 @@
+name: Daily PCM & GitHub Metrics Snapshot
+
+on:
+  schedule:
+    - cron: "15 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout metrics-data branch (or create orphan)
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" metrics-data >/dev/null 2>&1; then
+            git clone --branch metrics-data --single-branch "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" metrics_repo
+          else
+            mkdir metrics_repo && cd metrics_repo
+            git init
+            git checkout --orphan metrics-data
+            git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          fi
+
+      - name: Fetch GitHub Release Downloads, Stars, Forks & Traffic
+        env:
+          GH_TOKEN: ${{ secrets.METRICS_PAT || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import csv, datetime, json, os, urllib.request
+          from pathlib import Path
+
+          tok = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+
+          def get(ep):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}{ep}",
+                  headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json", "User-Agent": "kp-metrics"},
+              )
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return json.loads(r.read().decode())
+
+          meta = get("")
+          rels = get("/releases?per_page=50")
+          zip_downloads = sum(
+              int(a.get("download_count", 0))
+              for rel in rels
+              for a in rel.get("assets", [])
+              if str(a.get("name", "")).endswith(".zip")
+          )
+          views_14d = clones_14d = uniq_views_14d = uniq_clones_14d = ""
+          try:
+              v = get("/traffic/views")
+              c = get("/traffic/clones")
+              views_14d, uniq_views_14d = v.get("count", ""), v.get("uniques", "")
+              clones_14d, uniq_clones_14d = c.get("count", ""), c.get("uniques", "")
+          except Exception:
+              pass
+
+          today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+          csv_path = Path("metrics_repo/daily_metrics.csv")
+          rows = []
+          header = ["date_utc", "zip_downloads_total", "stars", "forks", "views_14d", "uniq_views_14d", "clones_14d", "uniq_clones_14d"]
+          if csv_path.exists():
+              with csv_path.open("r", encoding="utf-8", newline="") as f:
+                  rows = [r for r in csv.reader(f) if r and r[0] != "date_utc" and r[0] != today]
+          rows.append([today, zip_downloads, meta.get("stargazers_count", 0), meta.get("forks_count", 0), views_14d, uniq_views_14d, clones_14d, uniq_clones_14d])
+          rows.sort(key=lambda r: r[0])
+          with csv_path.open("w", encoding="utf-8", newline="") as f:
+              w = csv.writer(f)
+              w.writerow(header)
+              w.writerows(rows)
+          print("Recorded snapshot:", rows[-1])
+          PY
+
+      - name: Commit & Push to metrics-data branch
+        working-directory: metrics_repo
+        run: |
+          git add daily_metrics.csv
+          git diff --cached --quiet || (git commit -m "Metrics snapshot $(date -u +%Y-%m-%d)" && git push origin metrics-data)

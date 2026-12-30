@@ -1,6 +1,6 @@
 # KiCad Pilot
 
-**Cursor-style Tab Autocomplete, `Cmd+K` Inline Edits, Stamp-and-Chain Channel Replication, and a 55-Tool KiCad 9/10 MCP Engineering Harness — natively docked inside KiCad's PCB & Schematic Editors.**
+**Cursor-style Tab Autocomplete, Stamp-and-Chain Channel Replication, and a 55-Tool KiCad 9/10 MCP Engineering Harness — natively docked inside KiCad's PCB & Schematic Editors.**
 
 Plug KiCad directly into **Claude Code**, **Cursor**, **OpenAI Codex**, **Antigravity**, or **Direct API (BYOK)** (Gemini / Anthropic / OpenAI / OpenRouter / TrustedRouter — no CLI required) — or use the native docked **AI Chat** panel and sub-second **Tab Assist** right inside KiCad with live **Accept / Reject** review diffs.
 
@@ -21,7 +21,6 @@ Select any IC, connector, passive, or placed channel on the PCB canvas and drive
 | **`R`** / **`F`** *(while stamping)* | Rotate carried channel 90° CCW (`R`) or mirror & flip `F.Cu ↔ B.Cu` (`F`) |
 | **`Left-Click`** or **`Enter`** | **Accept / Commit** the active placement, route, or channel stamp preview |
 | **`Right-Click`** or **`Esc`** | **Cancel & Revert** cleanly to exact pre-preview poses, layers, and copper |
-| **`Cmd+K`** / **`Ctrl+K`** | Open the floating **Inline Edit** bar scoped to your live PCB selection |
 
 ### Built for Veteran EE Control
 - **Persistent Per-Component Caching:** Placements, routes, and Smart results stay cached for unchanged components so pressing `Esc` and returning never re-rolls the dice or burns extra LLM calls.
@@ -183,7 +182,7 @@ args = ["/ABSOLUTE/PATH/TO/kicad-pilot/mcp_server.py"]
 ```
 ┌──────────────────────────────────────────────────────────┐
 │ KiCad 9/10 PCB Editor & Schematic Editor                 │
-│  ├── Native Docked "AI Chat" Plugin (Tab Assist, Cmd+K,  │
+│  ├── Native Docked "AI Chat" Plugin (Tab Assist,        │
 │  │   Shift+D Stamp-and-Chain, wxAuiManager + WebView)    │
 │  └── KiCad IPC API (in-memory live board edits)          │
 └───────────────┬──────────────────────────────┬───────────┘

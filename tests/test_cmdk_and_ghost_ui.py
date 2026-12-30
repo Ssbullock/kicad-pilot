@@ -1,4 +1,4 @@
-"""Tests for Cursor-style Cmd+K inline command bar, Ghost Tab endpoints, UI controls, and KiCad plugin hotkeys."""
+"""Tests for Ghost Tab endpoints, UI controls, and KiCad plugin hotkeys."""
 
 from __future__ import annotations
 
@@ -122,14 +122,13 @@ def live_server():
 
 
 # ---------------------------------------------------------------------------
-# 1. Security middleware enforcement across /cmdk and /ghost/*
+# 1. Security middleware enforcement across /ghost/* and /tab/*
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     "path,payload",
     [
-        ("/cmdk", {"prompt": "align C5 and C7", "selected_refs": ["C5", "C7"]}),
         ("/ghost/predict", {"selected_refs": ["U2"], "draw_overlay": True}),
         ("/ghost/accept", {"suggestion_id": "g1", "route": True}),
         ("/ghost/dismiss", {"suggestion_id": "g1"}),
@@ -199,163 +198,7 @@ def test_cmdk_and_ghost_endpoints_enforce_security(live_server, path: str, paylo
 
 
 # ---------------------------------------------------------------------------
-# 2. POST /cmdk selection context, SSE streaming, Review Changes & CLI fallback
-# ---------------------------------------------------------------------------
-
-
-def test_cmdk_selection_context_sse_and_review_changes(live_server) -> None:
-    port, host_hdr, tok = live_server
-    headers = {"Host": host_hdr, "Content-Type": "application/json", server.TOKEN_HEADER: tok}
-
-    # Empty prompt -> 400
-    st, _, raw = _req(port, "POST", "/cmdk", headers, json.dumps({"prompt": "   "}))
-    assert st == 400 and json.loads(raw)["ok"] is False
-
-    captured: dict = {}
-
-    async def _fake_stream_direct_api(
-        convo,
-        assistant_msg,
-        prompt,
-        model=None,
-        *,
-        system_prompt="",
-        data_dir=None,
-        is_cancelled=None,
-        on_board_change=None,
-        max_turns=20,
-        tool_verb_label=None,
-        tools=None,
-    ):
-        captured["prompt"] = prompt
-        captured["system_prompt"] = system_prompt
-        captured["model"] = model
-        captured["max_turns"] = max_turns
-        captured["tools"] = tools
-        captured["prior_msgs_len"] = len(convo.get("messages") or [])
-
-        yield f"data: {json.dumps({'type': 'step', 'tool': 'move_footprints', 'label': 'Moving C5', 'status': 'done'})}\n\n"
-        if on_board_change is not None:
-            rev = {"fp_restore": {"C5": [10.0, 20.0, 0.0, False]}}
-            pub = on_board_change("move_footprints", {"moves": [{"reference": "C5", "x_mm": 12.0, "y_mm": 20.0}]}, rev)
-            yield f"data: {json.dumps({'type': 'changes_updated', 'local_id': convo.get('local_id'), 'changes': pub})}\n\n"
-        assistant_msg["text"] = "Aligned C5 2mm east of U2."
-        yield f"data: {json.dumps({'type': 'token', 'text': assistant_msg['text']})}\n\n"
-
-    fake_ctx = json.dumps({"footprints": [{"ref": "U2", "x": 10.0, "y": 20.0}, {"ref": "C5", "x": 14.0, "y": 20.0}]})
-
-    with (
-        mock.patch.object(agent_runner, "get_public_provider_config", return_value={"provider": "anthropic", "model": "claude-sonnet-4-20250514", "has_key": True, "base_url": "https://api.anthropic.com/v1"}),
-        mock.patch.object(agent_runner, "stream_direct_api", side_effect=_fake_stream_direct_api),
-        mock.patch("tools.placement.inspect_subcircuit_context", return_value=fake_ctx) as mock_ctx,
-        mock.patch.object(server, "_capture_board_snapshot", return_value=None),
-    ):
-        st, hdrs, raw = _req(
-            port,
-            "POST",
-            "/cmdk",
-            headers,
-            json.dumps({"prompt": "move C5 2mm closer to U2", "selected_refs": ["U2", "C5"]}),
-        )
-
-    assert st == 200
-    assert "text/event-stream" in hdrs.get("content-type", "")
-    mock_ctx.assert_called_once_with(references=["U2", "C5"])
-    assert "[Cmd+K Selection: U2, C5]" in captured["prompt"]
-    assert "Turn-0 Subcircuit Context" in captured["prompt"]
-    assert '"ref": "U2"' in captured["prompt"]
-    assert captured["system_prompt"] == server.CMDK_SYSTEM_PREAMBLE
-    assert captured["max_turns"] == 4
-    assert captured["prior_msgs_len"] == 0
-    assert captured["tools"] is not None and len(captured["tools"]) <= 10
-
-    events = _parse_sse(raw)
-    ev_types = [e["type"] for e in events]
-    assert "cmdk_context" in ev_types
-    assert "step" in ev_types
-    assert "token" in ev_types
-    assert "done" in ev_types
-
-    ctx_ev = next(e for e in events if e["type"] == "cmdk_context")
-    assert ctx_ev["selected_refs"] == ["U2", "C5"]
-    assert ctx_ev["has_context"] is True
-
-    done_ev = next(e for e in events if e["type"] == "done")
-    assert len(done_ev["change_ids"]) == 1
-    assert "Aligned C5" in done_ev["summary"]
-    assert len(server._conversations["testconvo"]["changes"]) == 1
-    assert server._conversations["testconvo"]["changes"][0]["status"] == "pending"
-
-
-def test_cmdk_reads_live_board_selection_when_refs_omitted(live_server) -> None:
-    port, host_hdr, tok = live_server
-    headers = {"Host": host_hdr, "Content-Type": "application/json", server.TOKEN_HEADER: tok}
-
-    fake_fp = SimpleNamespace(reference_field=SimpleNamespace(text=SimpleNamespace(value="R7")))
-    fake_board = SimpleNamespace(get_selection=lambda: [fake_fp])
-    seen_prompt = {}
-
-    async def _fake_stream_direct_api(convo, assistant_msg, prompt, model=None, **kwargs):
-        seen_prompt["prompt"] = prompt
-        assistant_msg["text"] = "Done."
-        yield f"data: {json.dumps({'type': 'token', 'text': 'Done.'})}\n\n"
-
-    with (
-        mock.patch.object(agent_runner, "get_public_provider_config", return_value={"provider": "anthropic", "model": "claude-sonnet-4-20250514", "has_key": True, "base_url": "https://api.anthropic.com/v1"}),
-        mock.patch.object(agent_runner, "stream_direct_api", side_effect=_fake_stream_direct_api),
-        mock.patch.object(server, "connect", return_value=(None, fake_board)),
-        mock.patch("tools.placement.inspect_subcircuit_context", return_value='{"ref":"R7"}') as mock_ctx,
-        mock.patch.object(server, "_capture_board_snapshot", return_value=None),
-    ):
-        st, _, raw = _req(
-            port,
-            "POST",
-            "/cmdk",
-            headers,
-            json.dumps({"prompt": "rotate R7 90 deg", "selected_refs": None}),
-        )
-
-    assert st == 200
-    mock_ctx.assert_called_once_with(references=["R7"])
-    assert "[Cmd+K Selection: R7]" in seen_prompt["prompt"]
-    events = _parse_sse(raw)
-    ctx_ev = next(e for e in events if e["type"] == "cmdk_context")
-    assert ctx_ev["selected_refs"] == ["R7"]
-
-
-def test_cmdk_falls_back_to_cli_agent_when_no_byok_key(live_server) -> None:
-    port, host_hdr, tok = live_server
-    headers = {"Host": host_hdr, "Content-Type": "application/json", server.TOKEN_HEADER: tok}
-    cli_calls: list[dict] = []
-
-    async def _fake_stream_claude(convo, assistant_msg, prompt_text, model_id, effort=None, *, system_preamble=None):
-        cli_calls.append({"prompt": prompt_text, "model": model_id, "preamble": system_preamble})
-        assistant_msg["text"] = "Routed via Claude CLI."
-        yield f"data: {json.dumps({'type': 'token', 'text': assistant_msg['text']})}\n\n"
-
-    with (
-        mock.patch.object(agent_runner, "get_public_provider_config", return_value={"provider": "anthropic", "model": "claude-sonnet-4-20250514", "has_key": False, "base_url": "https://api.anthropic.com/v1"}),
-        mock.patch.object(server, "_stream_claude", side_effect=_fake_stream_claude),
-        mock.patch.object(server, "_capture_board_snapshot", return_value=None),
-    ):
-        st, _, raw = _req(
-            port,
-            "POST",
-            "/cmdk",
-            headers,
-            json.dumps({"prompt": "tidy R1", "selected_refs": [], "agent": "claude:haiku"}),
-        )
-
-    assert st == 200
-    assert len(cli_calls) == 1
-    assert cli_calls[0]["model"] == "haiku"
-    assert cli_calls[0]["preamble"] == server.CMDK_SYSTEM_PREAMBLE
-    events = _parse_sse(raw)
-    assert any(e["type"] == "done" and "Routed via Claude CLI" in e["summary"] for e in events)
-
-
-# ---------------------------------------------------------------------------
-# 3. Ghost Tab endpoints (/ghost/predict, /ghost/accept, /ghost/dismiss)
+# 2. Ghost Tab endpoints (/ghost/predict, /ghost/accept, /ghost/dismiss)
 # ---------------------------------------------------------------------------
 
 
@@ -499,8 +342,8 @@ def test_plugin_ast_cmdk_dialog_and_ghost_tab_wiring() -> None:
     tree = ast.parse(src)
 
     class_names = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
-    assert "CmdKDialog" in class_names
-    assert "AIChatCmdKPlugin" in class_names
+    assert "CmdKDialog" not in class_names
+    assert "AIChatCmdKPlugin" not in class_names
 
     # Ensure zero owned wx.Timer(owner) calls were introduced
     owned_timers = [
@@ -516,7 +359,6 @@ def test_plugin_ast_cmdk_dialog_and_ghost_tab_wiring() -> None:
     assert not owned_timers, f"Unsafe owned wx.Timer calls: {owned_timers}"
 
     for expected in (
-        "/cmdk",
         "/ghost/predict",
         "/tab/cycle",
         "/tab/route-preview",
@@ -532,14 +374,13 @@ def test_plugin_ast_cmdk_dialog_and_ghost_tab_wiring() -> None:
         "_commit_tab_preview",
         "_poll_ghost_tab_if_enabled",
         "EVT_CHAR_HOOK",
-        "Ask KiCad Pilot to edit selection... (Enter to run, Esc to close)",
         "X-KiCad-Pilot-Token",
     ):
         assert expected in src, f"Missing expected plugin wiring: {expected}"
 
 
 # ---------------------------------------------------------------------------
-# 5. ui.html JS syntax (`node --check`) & Cmd+K / Ghost Tab UI controls
+# 5. ui.html JS syntax (`node --check`) & Ghost Tab UI controls
 # ---------------------------------------------------------------------------
 
 
@@ -547,12 +388,10 @@ def test_ui_html_script_valid_js_and_cmdk_ghost_controls() -> None:
     ui_path = ROOT / "ui.html"
     html = ui_path.read_text(encoding="utf-8")
 
+    for removed in ('id="cmdkBtn"', 'id="cmdkOverlay"', "'/cmdk'"):
+        assert removed not in html, f"Removed Cmd+K marker still present: {removed}"
+
     for marker in (
-        'id="cmdkBtn"',
-        'id="cmdkOverlay"',
-        'id="cmdkInput"',
-        'id="cmdkAcceptBtn"',
-        'id="cmdkRejectBtn"',
         'id="ghostTabToggle"',
         'id="ghostBanner"',
         'id="ghostAcceptBtn"',
@@ -565,7 +404,6 @@ def test_ui_html_script_valid_js_and_cmdk_ghost_controls() -> None:
         "kicad_ghost_tab_enabled",
         "kicad_plan_hidden_ver",
         "planHideBtn",
-        "'/cmdk'",
         "'/ghost/predict'",
         "'/tab/cycle'",
         "'/tab/route-preview'",

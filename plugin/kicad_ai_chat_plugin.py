@@ -838,7 +838,14 @@ class AIChatWebPanel(wx.Panel):
         evt.Skip()
 
     def _on_destroy(self, evt) -> None:
-        """Stop all timers immediately before C++ destroys this panel, and notify backend on discard."""
+        """Stop all timers immediately before C++ destroys this panel, and notify backend on discard.
+
+        IMPORTANT: When triggered from `~PCB_EDIT_FRAME() -> DestroyChildren()`, `self._owner_frame`
+        and sibling canvas windows in `self._bound_canvas_wins` may ALREADY be freed/mid-destructor in C++.
+        Calling ANY wx C++ method (even `IsBeingDeleted()` or `Unbind()`) on them causes EXC_BAD_ACCESS
+        (SIGSEGV) on macOS KiCad 10! wxWidgets automatically cleans up event tables on destroyed windows;
+        we only unbind global `wx.GetApp()` handlers and drop Python references here.
+        """
         if evt.GetEventObject() is not self:
             evt.Skip()
             return
@@ -846,16 +853,6 @@ class AIChatWebPanel(wx.Panel):
             self._sel_timer.stop_safely()
         except Exception:
             pass
-        if _is_wx_alive(self._owner_frame):
-            try:
-                self._owner_frame.Unbind(wx.EVT_CLOSE, handler=self._on_owner_frame_close)
-            except Exception:
-                pass
-            if self._editor == "pcb":
-                try:
-                    self._owner_frame.Unbind(wx.EVT_CHAR_HOOK, handler=self._on_char_hook)
-                except Exception:
-                    pass
         if self._app_char_hook_bound:
             self._app_char_hook_bound = False
             try:
@@ -873,19 +870,7 @@ class AIChatWebPanel(wx.Panel):
                     app_inst.Unbind(wx.EVT_RIGHT_DOWN, handler=self._on_canvas_right_down)
             except Exception:
                 pass
-        for cw in list(self._bound_canvas_wins):
-            if _is_wx_alive(cw):
-                for ev_type, hfn in (
-                    (wx.EVT_CHAR_HOOK, self._on_char_hook),
-                    (wx.EVT_KEY_DOWN, self._on_char_hook),
-                    (wx.EVT_LEFT_DOWN, self._on_canvas_left_down),
-                    (wx.EVT_RIGHT_DOWN, self._on_canvas_right_down),
-                    (wx.EVT_RIGHT_UP, self._on_canvas_right_up),
-                ):
-                    try:
-                        cw.Unbind(ev_type, handler=hfn)
-                    except Exception:
-                        pass
+        self._owner_frame = None
         self._bound_canvas_wins.clear()
         if not self._destroyed:
             self._destroyed = True

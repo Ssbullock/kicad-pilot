@@ -3,12 +3,12 @@
 Provides:
 - Secure provider configuration store (`DATA_DIR/.provider_config.json`, strict `0600` POSIX permissions)
   with environment variable fallback (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`,
-  `TRUSTEDROUTER_API_KEY`)
+  `TRUSTEDROUTER_API_KEY`, `MARTLLM_API_KEY`)
   and safe public redaction (never returns or logs raw API keys).
 - Lean in-process tool schema builder (prefers `tools.consolidated.CONSOLIDATED_TOOLS`, falls back to `tools.ALL_TOOLS`)
   with Plan Mode filtering (sends ONLY read-only + planning-safe tools when Plan Mode is active) and hard write-lock.
-- Direct HTTP clients via `requests.post` (`asyncio.to_thread`) for 5 providers:
-  `anthropic`, `openai`, `gemini`, `openai_compatible` (OpenRouter / Ollama / vLLM / custom), and `trustedrouter`.
+- Direct HTTP clients via `requests.post` (`asyncio.to_thread`) for 6 providers:
+  `anthropic`, `openai`, `gemini`, `openai_compatible` (OpenRouter / Ollama / vLLM / custom), `trustedrouter`, and `martllm`.
 - Multi-turn agentic tool-calling loop with in-process before/after board & schematic snapshot capture,
   mid-loop cancellation, and SSE events compatible with `server.py` and `ui.html`.
 """
@@ -204,10 +204,40 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "martllm": {
+        "id": "martllm",
+        "label": "MartLLM",
+        "default_model": "google/gemini-3.8-flash",
+        "default_base_url": "https://api.martllm.com/v1",
+        "models_url": "https://api.martllm.com/v1/models",
+        "env_vars": ["MARTLLM_API_KEY"],
+        "models": [
+            {
+                "id": "google/gemini-3.8-flash",
+                "label": "Gemini 3.8 Flash (MartLLM)",
+                "description": "Google via MartLLM",
+            },
+            {
+                "id": "deepseek/deepseek-v4-pro",
+                "label": "DeepSeek V4 Pro (MartLLM)",
+                "description": "DeepSeek via MartLLM",
+            },
+            {
+                "id": "moonshotai/kimi-k3",
+                "label": "Kimi K3 (MartLLM)",
+                "description": "Moonshot AI via MartLLM",
+            },
+            {
+                "id": "qwen/qwen3.5-397b-a17b",
+                "label": "Qwen 3.5 397B (MartLLM)",
+                "description": "Qwen via MartLLM",
+            },
+        ],
+    },
 }
 
 VALID_PROVIDERS = tuple(PROVIDER_PRESETS.keys())
-OPENAI_WIRE_PROVIDERS = ("openai", "openai_compatible", "trustedrouter")
+OPENAI_WIRE_PROVIDERS = ("openai", "openai_compatible", "trustedrouter", "martllm")
 
 
 # ---------------------------------------------------------------------------
@@ -653,7 +683,7 @@ def build_tool_schemas(
 ) -> list[dict[str, Any]]:
     """Build lean tool schemas filtered for Plan Mode / allowlist and formatted for the target provider.
 
-    `wire_format`: `"canonical" | "anthropic" | "openai" | "openai_compatible" | "trustedrouter" | "gemini"`.
+    `wire_format`: `"canonical" | "anthropic" | "openai" | "openai_compatible" | "trustedrouter" | "martllm" | "gemini"`.
     """
     fns = list(tools_list) if tools_list is not None else _load_default_tools()
     if tool_allowlist is not None:
@@ -869,7 +899,7 @@ def _execute_tool_sync(
 
 
 # ---------------------------------------------------------------------------
-# 5-Provider Direct HTTP Client (`anthropic`, `openai`, `gemini`, `openai_compatible`, `trustedrouter`)
+# 6-Provider Direct HTTP Client (`anthropic`, `openai`, `gemini`, `openai_compatible`, `trustedrouter`, `martllm`)
 # ---------------------------------------------------------------------------
 
 
@@ -971,7 +1001,7 @@ def list_provider_models(provider: str) -> list[dict[str, str]]:
 
     rows = data.get("data") if isinstance(data, dict) else None
     models = [
-        {"id": str(m["id"]), "label": str(m.get("name") or m["id"])}
+        {"id": str(m["id"]), "label": str(m.get("name") or m.get("display_name") or m["id"])}
         for m in (rows if isinstance(rows, list) else [])
         if isinstance(m, dict) and m.get("id") and "tools" in (m.get("supported_parameters") or [])
     ]
@@ -1096,6 +1126,8 @@ def _call_openai_sync(
         headers["X-Title"] = "KiCad Pilot"
         # Leave out `tool_choice` for models that do not list it, instead of refusing the request.
         headers["X-TrustedRouter-Lenient"] = "true"
+    elif provider == "martllm":
+        headers["X-Title"] = "KiCad Pilot"
 
     wire_msgs: list[dict[str, Any]] = []
     if system_prompt:

@@ -536,6 +536,65 @@ def test_agent_runner_trustedrouter_tool_loop(isolated_data_dir: Path, monkeypat
     assert [m["tool_call_id"] for m in seen[1]["json"]["messages"] if m["role"] == "tool"] == ["call_1"]
 
 
+def test_agent_runner_martllm_tool_loop(isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KICAD_PILOT_PLAN_STATE_FILE", str(isolated_data_dir / "plan_state.json"))
+    monkeypatch.setenv("MARTLLM_API_KEY", "mart_test-key-555555")
+    pub = agent_runner.save_provider_config({"provider": "martllm"}, data_dir=isolated_data_dir)
+    assert pub["key_source"] == "env"
+    assert pub["model"] == "google/gemini-3.8-flash"
+    assert pub["base_url"] == "https://api.martllm.com/v1"
+
+    box = {"reads": 0, "moves": [], "r1_x": 10.0}
+    seen: list[dict[str, Any]] = []
+    call = {"id": "call_1", "type": "function", "function": {"name": "get_board_summary", "arguments": "{}"}}
+    replies = [
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "assistant", "content": "Board has 1 footprint."},
+    ]
+
+    def fake_post(url, headers=None, params=None, json=None, timeout=None):
+        seen.append({"url": url, "headers": headers, "json": json})
+        return _FakeHTTPResp(200, {"choices": [{"message": replies.pop(0)}]})
+
+    convo: dict[str, Any] = {"local_id": "c-mart", "messages": [], "changes": []}
+    msg: dict[str, Any] = {"id": "m-mart", "role": "assistant", "text": "", "reasoning": "", "steps": []}
+
+    async def _run() -> None:
+        async for _ in agent_runner.stream_direct_api(
+            convo,
+            msg,
+            "Inspect board",
+            data_dir=isolated_data_dir,
+            system_prompt="System.",
+            tools=_make_demo_tools(box),
+        ):
+            pass
+
+    with mock.patch.object(agent_runner.requests, "post", side_effect=fake_post):
+        asyncio.run(_run())
+
+    assert box["reads"] == 1
+    assert msg["text"] == "Board has 1 footprint."
+    assert {s["url"] for s in seen} == {"https://api.martllm.com/v1/chat/completions"}
+    headers = seen[0]["headers"]
+    assert headers["Authorization"] == "Bearer mart_test-key-555555"
+    assert headers["X-Title"] == "KiCad Pilot"
+    assert "X-TrustedRouter-Lenient" not in headers
+    assert seen[0]["json"]["tools"][0]["type"] == "function"
+
+
+def test_martllm_model_list_uses_display_name(isolated_data_dir: Path) -> None:
+    rows = [
+        {"id": "google/gemini-3.8-flash", "display_name": "Gemini 3.8 Flash", "supported_parameters": ["tool_choice", "tools"]},
+        {"id": "lab/no-tools", "display_name": "No tools", "supported_parameters": ["max_tokens"]},
+    ]
+    with mock.patch.object(agent_runner.requests, "get", return_value=_FakeHTTPResp(200, {"data": rows})) as fake_get:
+        models = agent_runner.list_provider_models("martllm")
+    assert models == [{"id": "google/gemini-3.8-flash", "label": "Gemini 3.8 Flash"}]
+    assert fake_get.call_args.args == ("https://api.martllm.com/v1/models",)
+    assert "Authorization" not in fake_get.call_args.kwargs["headers"]
+
+
 def test_provider_models_endpoint_lists_live_tool_models_without_key(live_server) -> None:
     port, host_hdr, tok, data_dir = live_server
     auth = {"Host": host_hdr, server.TOKEN_HEADER: tok}

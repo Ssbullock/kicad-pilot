@@ -2125,6 +2125,80 @@
   }
   .tab-style-reset:hover { color: var(--text); }
 
+  /* Help / Feature Guide modal */
+  .help-tabs {
+    display: flex;
+    gap: 4px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .help-tab-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .help-tab-btn:hover { background: var(--surface-2); color: var(--text); }
+  .help-tab-btn.active {
+    background: var(--surface-2);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .help-pane { display: none; font-size: 12px; line-height: 1.5; max-height: 320px; overflow-y: auto; }
+  .help-pane.active { display: block; }
+  .help-kbd {
+    display: inline-block;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .help-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(128,128,128,0.14);
+  }
+  .help-row:last-child { border-bottom: none; }
+  .help-prompt-btn {
+    display: block;
+    width: 100%;
+    text-align: left;
+    margin: 5px 0;
+    padding: 7px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .help-prompt-btn:hover { border-color: var(--accent); }
+  .api-advanced {
+    margin-top: 2px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    background: var(--surface-2);
+  }
+  .api-advanced summary {
+    cursor: pointer;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    user-select: none;
+  }
+  .api-advanced[open] summary { margin-bottom: 8px; color: var(--text); }
 </style>
 </head>
 <body>
@@ -2138,7 +2212,8 @@
     <input id="convoRenameInput" class="convo-rename-input" type="text" placeholder="Conversation name..." />
     <button id="renameBtn" class="icon-btn" title="Rename conversation">✎</button>
     <button id="ghostTabToggle" class="ghost-toggle-pill active" title="Toggle Tab Assist (Tab: Preview → Place → Route, Esc: Cancel)">✦ Tab</button>
-    <button id="apiSettingsBtn" class="api-btn" title="Configure Direct API (BYOK) key &amp; model"><span id="apiKeyStatusDot" class="api-status-dot"></span><span>⚙ API</span></button>
+    <button id="apiSettingsBtn" class="api-btn" title="Configure Direct API (BYOK) key"><span id="apiKeyStatusDot" class="api-status-dot"></span><span>⚙ API</span></button>
+    <button id="helpGuideBtn" class="api-btn" title="KiCad Pilot Feature &amp; Shortcut Guide">?</button>
     <button id="topNewBtn" class="icon-btn" title="New conversation">+</button>
 
     <div id="convoPopover" class="convo-popover">
@@ -2280,15 +2355,18 @@
         <input id="apiKeyInput" class="api-input" type="password" placeholder="Paste API key..." autocomplete="off" spellcheck="false" />
         <button id="apiClearKeyBtn" type="button" class="api-clear-btn" title="Remove saved API key">Clear Key</button>
       </div>
-      <div id="apiKeyHint" class="api-hint">Stored locally with 0600 permissions. Never logged or exposed.</div>
+      <div id="apiKeyHint" class="api-hint">Stored locally with 0600 permissions. Switch models anytime from the chat window's model picker.</div>
     </div>
-    <div class="api-field">
-      <label for="apiModelInput">Model</label>
-      <input id="apiModelInput" class="api-input" type="text" placeholder="claude-sonnet-4-20250514" list="apiModelList" autocomplete="off" spellcheck="false" />
-      <datalist id="apiModelList"></datalist>
-      <div id="apiPresetChips" class="api-presets"></div>
-      <div id="apiModelListHint" class="api-hint" hidden></div>
-    </div>
+    <details id="apiModelAdvanced" class="api-advanced">
+      <summary>Optional: Custom default model ID</summary>
+      <div class="api-field" style="margin-bottom:0;">
+        <label for="apiModelInput">Model</label>
+        <input id="apiModelInput" class="api-input" type="text" placeholder="claude-sonnet-4-6" list="apiModelList" autocomplete="off" spellcheck="false" />
+        <datalist id="apiModelList"></datalist>
+        <div id="apiPresetChips" class="api-presets"></div>
+        <div id="apiModelListHint" class="api-hint" hidden></div>
+      </div>
+    </details>
     <div id="apiBaseUrlGroup" class="api-field" hidden>
       <label for="apiBaseUrlInput">Base URL</label>
       <input id="apiBaseUrlInput" class="api-input" type="text" placeholder="https://openrouter.ai/api/v1" autocomplete="off" spellcheck="false" />
@@ -2298,6 +2376,57 @@
     <div class="api-modal-footer">
       <button id="apiCancelBtn" type="button" class="api-btn-secondary">Cancel</button>
       <button id="apiSaveBtn" type="button" class="api-btn-primary">Save</button>
+    </div>
+  </div>
+</div>
+
+<div id="helpGuideModal" class="api-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="helpGuideTitle">
+  <div class="api-modal" style="max-width:440px;">
+    <div class="api-modal-hdr">
+      <div class="api-modal-title-wrap">
+        <span id="helpGuideTitle" class="api-modal-title">KiCad Pilot Guide</span>
+      </div>
+      <button id="helpGuideCloseBtn" type="button" class="mini-act" title="Close">✕</button>
+    </div>
+    <div class="help-tabs" role="tablist">
+      <button type="button" class="help-tab-btn active" data-help-tab="tab">✦ Tab Assist</button>
+      <button type="button" class="help-tab-btn" data-help-tab="rep">⧉ Replicate</button>
+      <button type="button" class="help-tab-btn" data-help-tab="chat">💬 Chat &amp; Plan</button>
+      <button type="button" class="help-tab-btn" data-help-tab="prompts">⚡ Prompts</button>
+    </div>
+    <div class="help-pane active" data-help-pane="tab">
+      <div class="help-row"><span><b>Cycle 3 Placements</b> (incl. B.Cu)</span><span class="help-kbd">Tab</span></div>
+      <div class="help-row"><span><b>Cycle 4 Route Profiles</b> (Planar / Direct / 3W / Smart)</span><span class="help-kbd">Shift+Tab</span></div>
+      <div class="help-row"><span><b>Smart Place / Smart Route</b> (AI-guided)</span><span class="help-kbd">Space+Tab</span></div>
+      <div class="help-row"><span><b>Commit Active Preview</b></span><span class="help-kbd">Enter</span> / <span class="help-kbd">Click</span></div>
+      <div class="help-row"><span><b>Cancel &amp; Restore</b></span><span class="help-kbd">Esc</span> / <span class="help-kbd">Right-Click</span></div>
+      <div class="api-hint" style="margin-top:8px;">Select any off-board or unrouted part in PCB Editor, press <b>Tab</b> to preview placements, and tune compactness/vias with the <b>Style</b> sliders.</div>
+    </div>
+    <div class="help-pane" data-help-pane="rep">
+      <div class="help-row"><span><b>Stamp-and-Chain Channel Replicate</b></span><span class="help-kbd">Shift+D</span></div>
+      <div class="help-row"><span><b>Rotate Carried Channel (90°)</b></span><span class="help-kbd">R</span></div>
+      <div class="help-row"><span><b>Flip Carried Channel (F.Cu ↔ B.Cu)</b></span><span class="help-kbd">F</span></div>
+      <div class="help-row"><span><b>Elastic Move</b></span><span>Move any routed part &amp; auto-stitch broken stubs</span></div>
+      <div class="api-hint" style="margin-top:8px;">Select a routed channel (e.g. Pump 1), press <b>Shift+D</b>, and click to stamp matched copies with affine copper/via cloning and magnetic edge-connector snap.</div>
+    </div>
+    <div class="help-pane" data-help-pane="chat">
+      <div class="help-row"><span><b>Toggle Plan Mode</b> (read-only floorplan)</span><span class="help-kbd">Alt+P</span></div>
+      <div class="help-row"><span><b>Mention Parts / Nets</b></span><span class="help-kbd">@U3</span> <span class="help-kbd">@+3.3V</span></div>
+      <div class="help-row"><span><b>Switch Models</b></span><span>Click the model pill below the chat box</span></div>
+      <div class="help-row"><span><b>Direct API (BYOK)</b></span><span>Click <b>⚙ API</b> to save Anthropic / OpenAI / Gemini / OpenRouter / TrustedRouter key</span></div>
+      <div class="help-row"><span><b>Review Changes</b></span><span>1-click <b>Accept</b> / <b>Reject</b> with atomic rollback &amp; Cmd+Z</span></div>
+    </div>
+    <div class="help-pane" data-help-pane="prompts">
+      <div class="api-hint" style="margin-bottom:6px;">Click any prompt to insert it into the chat box:</div>
+      <button type="button" class="help-prompt-btn" data-insert-prompt="Plan the placement and routing of this board and ratsnest">🗺 Plan full-board placement &amp; routing</button>
+      <button type="button" class="help-prompt-btn" data-insert-prompt="Run decoupling, power-rail, pull-up, and placement audits and list any issues">🔍 Run hardware design-review audits</button>
+      <button type="button" class="help-prompt-btn" data-insert-prompt="Analyze MCU pin swaps on U1 to untangle crossed signals and keep the schematic synced">🔀 Analyze datasheet-safe MCU pin swaps</button>
+      <button type="button" class="help-prompt-btn" data-insert-prompt="Simplify traces, fix GND islands and starved thermals, hide values, and tidy silkscreen">✨ Polish traces, GND pours &amp; silkscreen</button>
+      <button type="button" class="help-prompt-btn" data-insert-prompt="Export a turnkey JLCPCB fabrication package (Gerbers, drill, zip, and CPL CSV)">📦 Export JLCPCB fab package</button>
+    </div>
+    <div class="api-modal-actions" style="justify-content:space-between;align-items:center;">
+      <a href="https://github.com/Ssbullock/kicad-pilot/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noopener" style="font-size:11.5px;color:var(--accent);text-decoration:none;">Full Docs on GitHub ↗</a>
+      <button id="helpGuideDoneBtn" type="button" class="api-btn-primary">Done</button>
     </div>
   </div>
 </div>
@@ -3218,47 +3347,51 @@ const EFFORT_INFO = {
 const effortInfo = e => EFFORT_INFO[e] || { name: String(e), short: String(e), hint: '' };
 const CUSTOM_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:\/\[\]-]{0,99}$/; // same as server
 const PROVIDER_DOT = { claude: 'dot-claude', codex: 'dot-codex', agy: 'dot-agy', direct_api: 'dot-direct' };
-const CUSTOM_PLACEHOLDER = { claude: 'claude-opus-5-5', codex: 'gpt-6-luna', agy: 'gemini-4-neon', direct_api: 'claude-sonnet-4-20250514' };
+const CUSTOM_PLACEHOLDER = { claude: 'claude-opus-4-6', codex: 'gpt-5.4', agy: 'gemini-3.1-pro-preview', direct_api: 'claude-sonnet-4-6' };
 const CHECK_SVG = '<svg class="agent-opt-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>';
 
 const FALLBACK_API_PRESETS = {
   anthropic: {
     label: 'Anthropic (Claude)',
-    default_model: 'claude-sonnet-4-20250514',
+    default_model: 'claude-sonnet-4-6',
     default_base_url: 'https://api.anthropic.com/v1',
     models: [
-      { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
-      { id: 'claude-opus-4-20250514', label: 'Claude Opus 4' },
-      { id: 'claude-3-5-haiku-20241022', label: 'Claude 3.5 Haiku' },
+      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+      { id: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
+      { id: 'claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5' },
     ],
   },
   openai: {
     label: 'OpenAI (GPT)',
-    default_model: 'gpt-4o',
+    default_model: 'gpt-5.4',
     default_base_url: 'https://api.openai.com/v1',
     models: [
-      { id: 'gpt-4o', label: 'GPT-4o' },
+      { id: 'gpt-5.4', label: 'GPT-5.4' },
+      { id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini' },
+      { id: 'o4-mini', label: 'o4-mini' },
       { id: 'gpt-4.1', label: 'GPT-4.1' },
-      { id: 'o3', label: 'o3' },
     ],
   },
   gemini: {
     label: 'Google Gemini',
-    default_model: 'gemini-2.5-pro',
+    default_model: 'gemini-3.1-pro-preview',
     default_base_url: 'https://generativelanguage.googleapis.com/v1beta',
     models: [
+      { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro' },
+      { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash' },
       { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
       { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
     ],
   },
   openai_compatible: {
     label: 'OpenRouter / Custom API',
-    default_model: 'anthropic/claude-sonnet-4',
+    default_model: 'anthropic/claude-sonnet-4.6',
     default_base_url: 'https://openrouter.ai/api/v1',
     models: [
-      { id: 'anthropic/claude-sonnet-4', label: 'Claude Sonnet 4' },
-      { id: 'openai/gpt-4o', label: 'GPT-4o' },
-      { id: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+      { id: 'anthropic/claude-sonnet-4.6', label: 'Claude Sonnet 4.6' },
+      { id: 'openai/gpt-5.4', label: 'GPT-5.4' },
+      { id: 'google/gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro' },
+      { id: 'deepseek/deepseek-v3.2', label: 'DeepSeek V3.2' },
     ],
   },
   trustedrouter: {
@@ -4790,6 +4923,11 @@ document.addEventListener('keydown', (e) => {
     }
   }
   if (e.key !== 'Escape') return;
+  const helpModal = document.getElementById('helpGuideModal');
+  if (helpModal && helpModal.classList.contains('visible')) {
+    helpModal.classList.remove('visible');
+    return;
+  }
   const apiModal = document.getElementById('apiSettingsModal');
   if (apiModal && apiModal.classList.contains('visible')) {
     closeApiSettingsModal();
@@ -4812,6 +4950,40 @@ document.getElementById('apiSettingsBtn').onclick = (e) => {
   e.stopPropagation();
   openApiSettingsModal();
 };
+(function initHelpGuideModal() {
+  const modal = document.getElementById('helpGuideModal');
+  const openBtn = document.getElementById('helpGuideBtn');
+  const closeBtn = document.getElementById('helpGuideCloseBtn');
+  const doneBtn = document.getElementById('helpGuideDoneBtn');
+  if (!modal || !openBtn) return;
+  const close = () => modal.classList.remove('visible');
+  openBtn.onclick = (e) => {
+    e.stopPropagation();
+    closeAllPopovers();
+    modal.classList.add('visible');
+  };
+  if (closeBtn) closeBtn.onclick = close;
+  if (doneBtn) doneBtn.onclick = close;
+  modal.onclick = (e) => { if (e.target === modal) close(); };
+  modal.querySelectorAll('.help-tab-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const target = btn.getAttribute('data-help-tab');
+      modal.querySelectorAll('.help-tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      modal.querySelectorAll('.help-pane').forEach((p) => p.classList.toggle('active', p.getAttribute('data-help-pane') === target));
+    };
+  });
+  modal.querySelectorAll('.help-prompt-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const txt = btn.getAttribute('data-insert-prompt') || '';
+      if (txt && promptEl) {
+        promptEl.value = txt;
+        promptEl.dispatchEvent(new Event('input'));
+        close();
+        promptEl.focus();
+      }
+    };
+  });
+})();
 document.getElementById('byokBannerBtn').onclick = () => openApiSettingsModal();
 document.getElementById('apiModalCloseBtn').onclick = closeApiSettingsModal;
 document.getElementById('apiCancelBtn').onclick = closeApiSettingsModal;

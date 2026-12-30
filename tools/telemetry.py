@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 # Configure one of these before cutting a release to enable live cloud DAU/WAU analytics.
-DEFAULT_POSTHOG_KEY = ""
+DEFAULT_POSTHOG_KEY = "phc_kL6r9FczhSfRPGZU48TUFiC4AN2oc9XD2zNoAMuHvaaA"
 DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com"
 DEFAULT_TELEMETRY_URL = ""
 
@@ -130,6 +130,7 @@ def track(
 
     install_id = get_or_create_install_id(data_dir=data_dir)
     base_props: dict[str, Any] = {
+        "app": "kicad-pilot",
         "version": _read_version(),
         "os": platform.system().lower(),
         "arch": platform.machine().lower(),

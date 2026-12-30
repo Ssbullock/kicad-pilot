@@ -441,15 +441,17 @@ def fp_to_dict(fp: FootprintInstance, board=None, include_pads: bool = False) ->
         pads_out = []
         for p in fp.definition.pads:
             net_name = p.net.name if p.net and p.net.name else ""
-            if not p.number and not net_name:
-                continue
             pads_out.append(
                 {
-                    "pad": p.number,
+                    "pad": p.number if p.number else "(unnumbered)",
                     "net": net_name,
                     "x_mm": round(to_mm(p.position.x), 3),
                     "y_mm": round(to_mm(p.position.y), 3),
                 }
             )
-        info["pads"] = pads_out[:80]
+        max_pads = 256
+        info["pad_count"] = len(pads_out)
+        if len(pads_out) > max_pads:
+            info["pads_truncated"] = True
+        info["pads"] = pads_out[:max_pads]
     return info

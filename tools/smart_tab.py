@@ -100,12 +100,14 @@ def _call_fast_llm_json(
         import agent_runner
 
         dd = data_dir or Path(os.environ.get("KICAD_PILOT_DATA_DIR") or Path(__file__).resolve().parent.parent)
-        cfg = agent_runner.load_provider_config(dd)
+        cfg = agent_runner._load_raw_provider_config(dd)
+        eff_key, _ = agent_runner._resolve_effective_key(cfg)
     except Exception:
-        return None, "no_config"
+        cfg = {}
+        eff_key = ""
 
     provider = str(cfg.get("provider") or "").strip().lower()
-    api_key = str(cfg.get("api_key") or "").strip()
+    api_key = str(eff_key or cfg.get("api_key") or "").strip()
     if not provider or not api_key:
         # Also check standard env vars for zero-friction fast calls
         for env_k, prov in (
@@ -113,6 +115,7 @@ def _call_fast_llm_json(
             ("ANTHROPIC_API_KEY", "anthropic"),
             ("OPENAI_API_KEY", "openai"),
             ("OPENROUTER_API_KEY", "openrouter"),
+            ("TRUSTEDROUTER_API_KEY", "trustedrouter"),
         ):
             val = os.environ.get(env_k, "").strip()
             if val:

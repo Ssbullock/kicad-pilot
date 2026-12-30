@@ -2396,6 +2396,7 @@
         <option value="openai">OpenAI (GPT)</option>
         <option value="gemini">Google Gemini</option>
         <option value="openai_compatible">OpenRouter / Custom API</option>
+        <option value="trustedrouter">TrustedRouter</option>
       </select>
     </div>
     <div class="api-field">
@@ -2408,8 +2409,10 @@
     </div>
     <div class="api-field">
       <label for="apiModelInput">Model</label>
-      <input id="apiModelInput" class="api-input" type="text" placeholder="claude-sonnet-4-20250514" autocomplete="off" spellcheck="false" />
+      <input id="apiModelInput" class="api-input" type="text" placeholder="claude-sonnet-4-20250514" list="apiModelList" autocomplete="off" spellcheck="false" />
+      <datalist id="apiModelList"></datalist>
       <div id="apiPresetChips" class="api-presets"></div>
+      <div id="apiModelListHint" class="api-hint" hidden></div>
     </div>
     <div id="apiBaseUrlGroup" class="api-field" hidden>
       <label for="apiBaseUrlInput">Base URL</label>
@@ -3409,6 +3412,17 @@ const FALLBACK_API_PRESETS = {
       { id: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
     ],
   },
+  trustedrouter: {
+    label: 'TrustedRouter',
+    default_model: 'anthropic/claude-sonnet-5.5',
+    default_base_url: 'https://api.trustedrouter.com/v1',
+    models: [
+      { id: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5' },
+      { id: 'openai/gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+      { id: 'google/gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+      { id: 'deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash' },
+    ],
+  },
 };
 
 function loadEffortMap() {
@@ -3571,7 +3585,7 @@ function renderAgentSelector(focusSel) {
     if (p && p.id === 'direct_api' && !p.has_key) {
       html.push(`<div class="agent-empty">
         <div class="agent-empty-title">Direct API (BYOK)</div>
-        <div class="agent-empty-sub">Use Anthropic, OpenAI, Gemini, or OpenRouter directly — no CLI needed.</div>
+        <div class="agent-empty-sub">Use Anthropic, OpenAI, Gemini, OpenRouter, or TrustedRouter directly — no CLI needed.</div>
         <div style="margin-top:10px;"><button type="button" class="api-btn-primary" id="agentPopConfigApiBtn">⚙ Configure API Key</button></div>
       </div>`);
     } else if (p && !p.available) {
@@ -4236,6 +4250,30 @@ function renderApiPresetChips(providerId, currentModel) {
   });
 }
 
+// Providers with a public model list offer all of it while typing. The chips stay as shortcuts.
+async function loadApiModelList(providerId, info) {
+  const list = document.getElementById('apiModelList');
+  const hint = document.getElementById('apiModelListHint');
+  if (!list || !hint) return;
+  list.innerHTML = '';
+  hint.hidden = true;
+  if (!info.models_url) return;
+  let text = 'Could not load the model list. You can still type a model id.';
+  let models = [];
+  try {
+    const resp = await apiFetch(`/settings/provider/models?provider=${encodeURIComponent(providerId)}`);
+    const data = await resp.json();
+    if (resp.ok && data.ok) {
+      models = data.models;
+      text = `${models.length} models with tool calling. Type to search.`;
+    }
+  } catch (_) {}
+  if (document.getElementById('apiProviderSelect').value !== providerId) return; // switched meanwhile
+  list.innerHTML = models.map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  hint.textContent = text;
+  hint.hidden = false;
+}
+
 function syncApiProviderFields(providerId, resetDefaults = false) {
   const presets = _apiPresetsMap();
   const info = presets[providerId] || FALLBACK_API_PRESETS[providerId] || FALLBACK_API_PRESETS.anthropic;
@@ -4252,6 +4290,7 @@ function syncApiProviderFields(providerId, resetDefaults = false) {
   }
   if (modelInp) modelInp.placeholder = info.default_model || 'model-id';
   renderApiPresetChips(providerId, modelInp ? modelInp.value.trim() : '');
+  loadApiModelList(providerId, info);
 }
 
 function populateApiSettingsForm(cfg) {

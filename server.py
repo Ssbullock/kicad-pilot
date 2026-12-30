@@ -1280,6 +1280,16 @@ async def update_provider_settings(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, **pub})
 
 
+async def get_provider_models(request: Request) -> JSONResponse:
+    """Return the live model list of a Direct API provider (empty for providers without a public list)."""
+    provider = str(request.query_params.get("provider") or "").strip().lower()
+    try:
+        models = await asyncio.to_thread(agent_runner.list_provider_models, provider)
+    except agent_runner.ProviderAPIError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+    return JSONResponse({"ok": True, "provider": provider, "models": models})
+
+
 async def list_agents(_request: Request) -> JSONResponse:
     legacy = {}
     for p in AGENT_PROFILES:
@@ -5008,6 +5018,7 @@ app = Starlette(
         Route("/agents", list_agents, methods=["GET"]),
         Route("/settings/provider", get_provider_settings, methods=["GET"]),
         Route("/settings/provider", update_provider_settings, methods=["POST"]),
+        Route("/settings/provider/models", get_provider_models, methods=["GET"]),
         Route("/settings/style", get_style_settings, methods=["GET"]),
         Route("/settings/style", update_style_settings, methods=["POST"]),
         Route("/mentions", get_mentions, methods=["GET"]),

@@ -44,7 +44,7 @@ Select any off-board or unrouted footprint in KiCad PCB Editor, then use:
 
 You can use KiCad Pilot with **either** Direct API keys (zero CLI setup) **or** your installed CLI agents:
 
-- **Direct API (BYOK):** Click **`⚙ API`** in the topbar, pick your provider (**Anthropic**, **OpenAI**, **Google Gemini**, **OpenRouter / Custom API**, or **TrustedRouter**), paste your API key (stored locally with `0600` permissions), and click **Save**.
+- **Direct API (BYOK):** Click **`⚙ API`** in the topbar, pick your provider (**Anthropic**, **OpenAI**, **Google Gemini**, **OpenRouter / Custom API**, **TrustedRouter**, or **AI API (aiapi.network)**), paste your API key (stored locally with `0600` permissions), and click **Save**.
 - **Switching Models:** Click the **model picker pill** at the bottom of the chat window anytime to switch between models (e.g., `Claude Sonnet 4.6`, `Claude Opus 4.6`, `GPT-5.4`, `Gemini 3.1 Pro`, `Gemini 3 Flash`, or any custom model ID).
 - **CLI Agents:** If you have **Claude Code**, **OpenAI Codex**, or **Antigravity** installed, they appear as tabs in the same chat-window model picker automatically.
 

@@ -121,6 +121,10 @@ def _call_fast_llm_json(
             if val:
                 provider = prov
                 api_key = val
+                # The saved URL and model belong to the saved provider, so this key must not go there.
+                cfg = {}
+                if prov == "trustedrouter":
+                    cfg = {"base_url": "https://api.trustedrouter.com/v1", "model": "anthropic/claude-sonnet-5.5"}
                 break
     if not provider or not api_key:
         return None, "no_api_key"

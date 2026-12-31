@@ -3,12 +3,13 @@
 Provides:
 - Secure provider configuration store (`DATA_DIR/.provider_config.json`, strict `0600` POSIX permissions)
   with environment variable fallback (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`,
-  `TRUSTEDROUTER_API_KEY`)
+  `TRUSTEDROUTER_API_KEY`, `AIAPI_NETWORK_API_KEY`)
   and safe public redaction (never returns or logs raw API keys).
 - Lean in-process tool schema builder (prefers `tools.consolidated.CONSOLIDATED_TOOLS`, falls back to `tools.ALL_TOOLS`)
   with Plan Mode filtering (sends ONLY read-only + planning-safe tools when Plan Mode is active) and hard write-lock.
-- Direct HTTP clients via `requests.post` (`asyncio.to_thread`) for 5 providers:
-  `anthropic`, `openai`, `gemini`, `openai_compatible` (OpenRouter / Ollama / vLLM / custom), and `trustedrouter`.
+- Direct HTTP clients via `requests.post` (`asyncio.to_thread`) for 6 providers:
+  `anthropic`, `openai`, `gemini`, `openai_compatible` (OpenRouter / Ollama / vLLM / custom), `trustedrouter`,
+  and `aiapi_network`.
 - Multi-turn agentic tool-calling loop with in-process before/after board & schematic snapshot capture,
   mid-loop cancellation, and SSE events compatible with `server.py` and `ui.html`.
 """
@@ -224,10 +225,34 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "aiapi_network": {
+        "id": "aiapi_network",
+        "label": "AI API (aiapi.network)",
+        "default_model": "deepseek-v4.1-flash",
+        "default_base_url": "https://api.aiapi.network/v1",
+        "env_vars": ["AIAPI_NETWORK_API_KEY"],
+        "models": [
+            {
+                "id": "deepseek-v4.1-flash",
+                "label": "DeepSeek V4.1 Flash (AI API)",
+                "description": "DeepSeek via AI API",
+            },
+            {
+                "id": "glm-5.3-flash",
+                "label": "GLM 5.3 Flash (AI API)",
+                "description": "Z.ai via AI API",
+            },
+            {
+                "id": "gpt-6.1-terra",
+                "label": "GPT-6.1 Terra (AI API)",
+                "description": "OpenAI via AI API",
+            },
+        ],
+    },
 }
 
 VALID_PROVIDERS = tuple(PROVIDER_PRESETS.keys())
-OPENAI_WIRE_PROVIDERS = ("openai", "openai_compatible", "trustedrouter")
+OPENAI_WIRE_PROVIDERS = ("openai", "openai_compatible", "trustedrouter", "aiapi_network")
 
 
 # ---------------------------------------------------------------------------
@@ -673,7 +698,8 @@ def build_tool_schemas(
 ) -> list[dict[str, Any]]:
     """Build lean tool schemas filtered for Plan Mode / allowlist and formatted for the target provider.
 
-    `wire_format`: `"canonical" | "anthropic" | "openai" | "openai_compatible" | "trustedrouter" | "gemini"`.
+    `wire_format`: `"canonical" | "anthropic" | "openai" | "openai_compatible" | "trustedrouter" |
+    "aiapi_network" | "gemini"`.
     """
     fns = list(tools_list) if tools_list is not None else _load_default_tools()
     if tool_allowlist is not None:
@@ -889,7 +915,7 @@ def _execute_tool_sync(
 
 
 # ---------------------------------------------------------------------------
-# 5-Provider Direct HTTP Client (`anthropic`, `openai`, `gemini`, `openai_compatible`, `trustedrouter`)
+# 6-Provider Direct HTTP Client (`anthropic`, `openai`, `gemini`, `openai_compatible`, `trustedrouter`, `aiapi_network`)
 # ---------------------------------------------------------------------------
 
 
@@ -1116,6 +1142,8 @@ def _call_openai_sync(
         headers["X-Title"] = "KiCad Pilot"
         # Leave out `tool_choice` for models that do not list it, instead of refusing the request.
         headers["X-TrustedRouter-Lenient"] = "true"
+    elif provider == "aiapi_network":
+        headers["X-Title"] = "KiCad Pilot"
 
     wire_msgs: list[dict[str, Any]] = []
     if system_prompt:

@@ -2347,6 +2347,7 @@
         <option value="gemini">Google Gemini</option>
         <option value="openai_compatible">OpenRouter / Custom API</option>
         <option value="trustedrouter">TrustedRouter</option>
+        <option value="martllm">MartLLM</option>
       </select>
     </div>
     <div class="api-field">
@@ -3396,6 +3397,17 @@ const FALLBACK_API_PRESETS = {
       { id: 'deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash' },
     ],
   },
+  martllm: {
+    label: 'MartLLM',
+    default_model: 'google/gemini-3.8-flash',
+    default_base_url: 'https://api.martllm.com/v1',
+    models: [
+      { id: 'google/gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+      { id: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+      { id: 'moonshotai/kimi-k3', label: 'Kimi K3' },
+      { id: 'qwen/qwen3.5-397b-a17b', label: 'Qwen 3.5 397B' },
+    ],
+  },
 };
 
 function loadEffortMap() {
@@ -3558,7 +3570,7 @@ function renderAgentSelector(focusSel) {
     if (p && p.id === 'direct_api' && !p.has_key) {
       html.push(`<div class="agent-empty">
         <div class="agent-empty-title">Direct API (BYOK)</div>
-        <div class="agent-empty-sub">Use Anthropic, OpenAI, Gemini, OpenRouter, or TrustedRouter directly — no CLI needed.</div>
+        <div class="agent-empty-sub">Use Anthropic, OpenAI, Gemini, OpenRouter, TrustedRouter, or MartLLM directly — no CLI needed.</div>
         <div style="margin-top:10px;"><button type="button" class="api-btn-primary" id="agentPopConfigApiBtn">⚙ Configure API Key</button></div>
       </div>`);
     } else if (p && !p.available) {

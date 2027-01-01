@@ -199,6 +199,9 @@ def _call_fast_llm_json(
                 {"role": "user", "content": prompt},
             ],
         }
+        if provider == "aiapi_network" and model in ("deepseek-v4.1-flash", "glm-5.3-flash", "gpt-6.1-terra"):
+            # These think by default, and the thinking used up max_tokens before the JSON started.
+            payload["reasoning_effort"] = "none"
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),

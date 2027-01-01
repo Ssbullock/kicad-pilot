@@ -134,3 +134,22 @@ def test_smart_tab_uses_the_saved_aiapi_network_provider(tmp_path: Path, monkeyp
     assert req.full_url == "https://api.aiapi.network/v1/chat/completions"
     assert req.get_header("Authorization") == "Bearer aiapi-test-key-555555"
     assert json.loads(req.data)["model"] == "deepseek-v4.1-flash"
+    assert json.loads(req.data)["reasoning_effort"] == "none"
+
+
+def test_smart_tab_leaves_thinking_alone_for_other_models_and_providers(tmp_path: Path, monkeypatch):
+    import agent_runner
+    from tools import smart_tab
+
+    for k in ("AIAPI_NETWORK_API_KEY", "TRUSTEDROUTER_API_KEY"):
+        monkeypatch.setenv(k, "test-key-555555")
+    for cfg in (
+        {"provider": "aiapi_network", "model": "another-model"},
+        {"provider": "trustedrouter", "model": "deepseek-v4.1-flash"},
+    ):
+        agent_runner.save_provider_config(cfg, data_dir=tmp_path)
+        with mock.patch("urllib.request.urlopen", side_effect=OSError) as m_open:
+            smart_tab._call_fast_llm_json("test prompt", data_dir=tmp_path)
+        body = json.loads(m_open.call_args.args[0].data)
+        assert body["model"] == cfg["model"]
+        assert "reasoning_effort" not in body

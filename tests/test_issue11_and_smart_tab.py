@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -71,7 +72,7 @@ def test_smart_tab_loads_saved_byok_provider_config(tmp_path: Path, monkeypatch)
     import agent_runner
     from tools import smart_tab
 
-    for k in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "TRUSTEDROUTER_API_KEY"):
+    for k in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "TRUSTEDROUTER_API_KEY", "AIAPI_NETWORK_API_KEY"):
         monkeypatch.delenv(k, raising=False)
 
     agent_runner.save_provider_config(
@@ -95,3 +96,60 @@ def test_smart_tab_loads_saved_byok_provider_config(tmp_path: Path, monkeypatch)
     assert tag != "no_config" and tag != "no_api_key"
     assert m_open.called
     assert res == {"ok": True}
+
+
+def test_smart_tab_never_sends_another_providers_env_key_to_the_saved_provider(tmp_path: Path, monkeypatch):
+    """A provider saved without a key must not receive the key Smart Tab finds for a different provider."""
+    import agent_runner
+    from tools import smart_tab
+
+    urls = {
+        "GEMINI_API_KEY": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "ANTHROPIC_API_KEY": "https://api.anthropic.com/v1/messages",
+        "OPENAI_API_KEY": "https://api.openai.com/v1/chat/completions",
+        "OPENROUTER_API_KEY": "https://openrouter.ai/api/v1/chat/completions",
+        "TRUSTEDROUTER_API_KEY": "https://api.trustedrouter.com/v1/chat/completions",
+    }
+    for k in (*urls, "GOOGLE_API_KEY", "AIAPI_NETWORK_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    agent_runner.save_provider_config({"provider": "aiapi_network"}, data_dir=tmp_path)
+
+    for name, url in urls.items():
+        with monkeypatch.context() as env, mock.patch("urllib.request.urlopen", side_effect=OSError) as m_open:
+            env.setenv(name, "other-service-key")
+            smart_tab._call_fast_llm_json("test prompt", data_dir=tmp_path)
+        assert m_open.call_args.args[0].full_url.partition("?")[0] == url
+
+
+def test_smart_tab_uses_the_saved_aiapi_network_provider(tmp_path: Path, monkeypatch):
+    import agent_runner
+    from tools import smart_tab
+
+    monkeypatch.setenv("AIAPI_NETWORK_API_KEY", "aiapi-test-key-555555")
+    agent_runner.save_provider_config({"provider": "aiapi_network"}, data_dir=tmp_path)
+    with mock.patch("urllib.request.urlopen", side_effect=OSError) as m_open:
+        smart_tab._call_fast_llm_json("test prompt", data_dir=tmp_path)
+
+    req = m_open.call_args.args[0]
+    assert req.full_url == "https://api.aiapi.network/v1/chat/completions"
+    assert req.get_header("Authorization") == "Bearer aiapi-test-key-555555"
+    assert json.loads(req.data)["model"] == "deepseek-v4.1-flash"
+    assert json.loads(req.data)["reasoning_effort"] == "none"
+
+
+def test_smart_tab_leaves_thinking_alone_for_other_models_and_providers(tmp_path: Path, monkeypatch):
+    import agent_runner
+    from tools import smart_tab
+
+    for k in ("AIAPI_NETWORK_API_KEY", "TRUSTEDROUTER_API_KEY"):
+        monkeypatch.setenv(k, "test-key-555555")
+    for cfg in (
+        {"provider": "aiapi_network", "model": "another-model"},
+        {"provider": "trustedrouter", "model": "deepseek-v4.1-flash"},
+    ):
+        agent_runner.save_provider_config(cfg, data_dir=tmp_path)
+        with mock.patch("urllib.request.urlopen", side_effect=OSError) as m_open:
+            smart_tab._call_fast_llm_json("test prompt", data_dir=tmp_path)
+        body = json.loads(m_open.call_args.args[0].data)
+        assert body["model"] == cfg["model"]
+        assert "reasoning_effort" not in body

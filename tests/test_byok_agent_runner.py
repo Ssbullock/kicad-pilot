@@ -108,7 +108,7 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     d = tmp_path / "kp_data"
     d.mkdir()
     monkeypatch.setattr(server, "DATA_DIR", d)
-    for env_k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "TRUSTEDROUTER_API_KEY"):
+    for env_k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "TRUSTEDROUTER_API_KEY", "AIAPI_NETWORK_API_KEY"):
         monkeypatch.delenv(env_k, raising=False)
     monkeypatch.setattr(agent_runner, "_MODEL_LIST_CACHE", {})
     return d
@@ -533,6 +533,59 @@ def test_agent_runner_trustedrouter_tool_loop(isolated_data_dir: Path, monkeypat
     assert headers["X-TrustedRouter-Lenient"] == "true"
     assert "HTTP-Referer" not in headers
     assert seen[0]["json"]["tools"][0]["type"] == "function"
+    assert [m["tool_call_id"] for m in seen[1]["json"]["messages"] if m["role"] == "tool"] == ["call_1"]
+
+
+def test_agent_runner_aiapi_network_tool_loop(isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KICAD_PILOT_PLAN_STATE_FILE", str(isolated_data_dir / "plan_state.json"))
+    monkeypatch.setenv("AIAPI_NETWORK_API_KEY", "aiapi-test-key-555555")
+    # The variable alone must not switch the provider, and a key saved for another one must not follow the switch.
+    assert agent_runner.get_public_provider_config(isolated_data_dir)["key_source"] == "none"
+    agent_runner.save_provider_config(
+        {"provider": "trustedrouter", "api_key": "sk-tr-test-key-777777"}, data_dir=isolated_data_dir
+    )
+    pub = agent_runner.save_provider_config({"provider": "aiapi_network"}, data_dir=isolated_data_dir)
+    assert pub["key_source"] == "env"
+    assert pub["model"] == "deepseek-v4.1-flash"
+    assert pub["base_url"] == "https://api.aiapi.network/v1"
+
+    box = {"reads": 0, "moves": [], "r1_x": 10.0}
+    seen: list[dict[str, Any]] = []
+    call = {"id": "call_1", "type": "function", "function": {"name": "get_board_summary", "arguments": "{}"}}
+    replies = [
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "assistant", "content": "Board has 1 footprint."},
+    ]
+
+    def fake_post(url, headers=None, params=None, json=None, timeout=None):
+        seen.append({"url": url, "headers": headers, "json": json})
+        return _FakeHTTPResp(200, {"choices": [{"message": replies.pop(0)}]})
+
+    convo: dict[str, Any] = {"local_id": "c-aiapi", "messages": [], "changes": []}
+    msg: dict[str, Any] = {"id": "m-aiapi", "role": "assistant", "text": "", "reasoning": "", "steps": []}
+
+    async def _run() -> None:
+        async for _ in agent_runner.stream_direct_api(
+            convo,
+            msg,
+            "Inspect board",
+            data_dir=isolated_data_dir,
+            system_prompt="System.",
+            tools=_make_demo_tools(box),
+        ):
+            pass
+
+    with mock.patch.object(agent_runner.requests, "post", side_effect=fake_post):
+        asyncio.run(_run())
+
+    assert box["reads"] == 1
+    assert msg["text"] == "Board has 1 footprint."
+    assert {s["url"] for s in seen} == {"https://api.aiapi.network/v1/chat/completions"}
+    headers = seen[0]["headers"]
+    assert headers["Authorization"] == "Bearer aiapi-test-key-555555"
+    assert headers["X-Title"] == "KiCad Pilot"
+    assert "X-TrustedRouter-Lenient" not in headers
+    assert "HTTP-Referer" not in headers
     assert [m["tool_call_id"] for m in seen[1]["json"]["messages"] if m["role"] == "tool"] == ["call_1"]
 
 

@@ -121,6 +121,10 @@ def _call_fast_llm_json(
             if val:
                 provider = prov
                 api_key = val
+                # The saved URL and model belong to the saved provider, so this key must not go there.
+                cfg = {}
+                if prov == "trustedrouter":
+                    cfg = {"base_url": "https://api.trustedrouter.com/v1", "model": "anthropic/claude-sonnet-5.5"}
                 break
     if not provider or not api_key:
         return None, "no_api_key"
@@ -195,6 +199,9 @@ def _call_fast_llm_json(
                 {"role": "user", "content": prompt},
             ],
         }
+        if provider == "aiapi_network" and model in ("deepseek-v4.1-flash", "glm-5.3-flash", "gpt-6.1-terra"):
+            # These think by default, and the thinking used up max_tokens before the JSON started.
+            payload["reasoning_effort"] = "none"
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
